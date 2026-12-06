@@ -1,0 +1,9 @@
+# Lite profile Compose overlay — publishes ONLY noVNC (6080).
+# Prevents unoccupied 8080 (code-server) and 20128 (OmniRoute) host ports from being
+# forwarded into the lite container where unprivileged processes could bind them.
+# Usage (handled automatically by run-env.sh / run-env.ps1 when profile=lite):
+#   docker compose -f docker-compose.yaml -f docker-compose.headless.yaml -f docker-compose.lite.yaml up -d
+services:
+  ubuntu-dev:
+    ports: !override
+      - "${BIND_HOST:-127.0.0.1}:${NOVNC_PORT:-6901}:6080"

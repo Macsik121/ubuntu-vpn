@@ -1,0 +1,46 @@
+# developer-infra dunst notification configuration
+# Prevents Ubuntu default urgency_critical timeout=0 (forever-sticky red card)
+# and enables clean stack-tag replacement.
+[global]
+    monitor = 0
+    follow = none
+    width = (260, 380)
+    origin = top-right
+    offset = 12x12
+    notification_limit = 2
+    transparency = 10
+    separator_height = 2
+    padding = 10
+    horizontal_padding = 12
+    frame_width = 2
+    corner_radius = 6
+    font = Sans 10
+    markup = full
+    format = "<b>%s</b>\n%b"
+    sort = yes
+    idle_threshold = 0
+    show_age_threshold = 60
+    word_wrap = yes
+    stack_duplicates = true
+    hide_duplicate_count = false
+    mouse_left_click = close_current
+    mouse_middle_click = close_all
+    mouse_right_click = close_current
+
+[urgency_low]
+    background = "#1e293b"
+    foreground = "#e2e8f0"
+    frame_color = "#475569"
+    timeout = 4
+
+[urgency_normal]
+    background = "#0f172a"
+    foreground = "#f8fafc"
+    frame_color = "#22c55e"
+    timeout = 5
+
+[urgency_critical]
+    background = "#7f1d1d"
+    foreground = "#fef2f2"
+    frame_color = "#ef4444"
+    timeout = 8

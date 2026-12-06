@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# NetworkManager dispatcher hook (/etc/NetworkManager/dispatcher.d/90-devinfra-vpn)
+# Re-heals TUN CIDR / Docker exclusions and re-arms DNS on Wi-Fi roaming or DHCP change.
+set -euo pipefail
+
+IFACE="${1:-}"
+ACTION="${2:-}"
+TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
+
+[[ "$IFACE" != "$TUN_IFACE" && "$IFACE" != "lo" ]] || exit 0
+
+case "$ACTION" in
+    up|dhcp4-change|connectivity-change)
+        if [[ -r /run/devinfra-vpn/mode ]]; then
+            MODE="$(tr -d '\r\n' < /run/devinfra-vpn/mode)"
+            [[ "$MODE" == "direct" ]] && exit 0
+        fi
+        if [[ -x /usr/local/bin/vpn-ctl ]]; then
+            /usr/local/bin/vpn-ctl init >/dev/null 2>&1 || true
+        fi
+        if [[ -f /usr/local/lib/devinfra-vpn/vpn-sub-updater.py ]]; then
+            /usr/bin/python3 /usr/local/lib/devinfra-vpn/vpn-sub-updater.py --once >/dev/null 2>&1 &
+        fi
+        ;;
+esac
