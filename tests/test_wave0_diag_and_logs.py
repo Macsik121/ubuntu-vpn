@@ -281,6 +281,100 @@ class TestWave0DiagRedactionAndBundle(unittest.TestCase):
             self.assertNotEqual(res_sym.returncode, 0)
             self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE\n")
 
+    def test_vpn_ctl_logs_targets_redaction_and_save(self):
+        canaries = [
+            "CANARY_LOGS_URL_SECRET_7711",
+            "12345678-9abc-4def-8123-456789abcdef",
+            "CANARY_LOGS_HWID_889900",
+            "CANARY_LOGS_BEARER_JWT_4433",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            etc_dir = base / "etc"
+            state_dir = base / "state"
+            run_dir = base / "run"
+            user_state = base / "user_state"
+            mock_bin = base / "bin"
+            for d in (etc_dir, state_dir, run_dir, user_state, mock_bin):
+                d.mkdir(parents=True)
+
+            mock_jctl = mock_bin / "journalctl"
+            mock_jctl.write_text(
+                "#!/usr/bin/env bash\n"
+                f'echo "JCTL_ARGS: $*"\n'
+                f'echo "line1 url=https://panel.secret.tld/{canaries[0]} uuid={canaries[1]} '
+                f'x-hwid: {canaries[2]} Authorization: Bearer {canaries[3]}"\n',
+                encoding="utf-8",
+            )
+            os.chmod(mock_jctl, 0o755)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOST_VPN_ETC_DIR": str(etc_dir),
+                    "HOST_VPN_STATE_DIR": str(state_dir),
+                    "HOST_VPN_RUN_DIR": str(run_dir),
+                    "XDG_STATE_HOME": str(user_state),
+                    "PATH": f"{mock_bin}:{env.get('PATH', '')}",
+                }
+            )
+
+            ctl = str(ROOT / "lib" / "vpn-ctl.sh")
+
+            # 1. Default ('all', -n 100) queries all 4 units and redacts every canary
+            r_all = subprocess.run(["bash", ctl, "logs"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_all.returncode, 0, r_all.stderr + r_all.stdout)
+            for unit in (
+                "devinfra-sing-box.service",
+                "devinfra-vpn-updater.service",
+                "devinfra-vpn-watchdog.service",
+                "devinfra-vpn-status.service",
+            ):
+                self.assertIn(unit, r_all.stdout)
+            for sec in canaries:
+                self.assertNotIn(sec, r_all.stdout)
+
+            # 2. Specific service + -n 25 + --save persists 0600 redacted log snapshot
+            r_save = subprocess.run(
+                ["bash", ctl, "logs", "updater", "-n", "25", "--save"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_save.returncode, 0, r_save.stderr + r_save.stdout)
+            self.assertIn("devinfra-vpn-updater.service", r_save.stdout)
+            self.assertIn("-n 25", r_save.stdout)
+            for sec in canaries:
+                self.assertNotIn(sec, r_save.stdout)
+
+            latest = user_state / "ubuntu-vpn" / "diag" / "latest" / "diag-report.txt"
+            self.assertTrue(latest.is_file(), f"Expected saved log report; stdout={r_save.stdout}")
+            self.assertEqual(stat.S_IMODE(latest.stat().st_mode), 0o600)
+            saved_txt = latest.read_text(encoding="utf-8")
+            for sec in canaries:
+                self.assertNotIn(sec, saved_txt)
+
+            # 3. Follow flag (-f) passes -f through stream redactor (mock journalctl exits cleanly after 1 print)
+            r_follow = subprocess.run(
+                ["bash", ctl, "logs", "sing-box", "-n", "10", "-f"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_follow.returncode, 0, r_follow.stderr + r_follow.stdout)
+            self.assertIn("-f", r_follow.stdout)
+            for sec in canaries:
+                self.assertNotIn(sec, r_follow.stdout)
+
+            # 4. Invalid service target fails cleanly
+            r_bad = subprocess.run(
+                ["bash", ctl, "logs", "unknown-unit"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_bad.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1509,6 +1509,122 @@ cmd_diag() {
     fi
 }
 
+cmd_logs() {
+    local target="all"
+    local target_set=0
+    local lines="100"
+    local follow=0
+    local save_logs=0
+    local out_path=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -n|--lines)
+                lines="${2:?Option $1 requires a positive integer}"
+                shift 2
+                ;;
+            -n=*|--lines=*)
+                lines="${1#*=}"
+                shift
+                ;;
+            -f|--follow)
+                follow=1
+                shift
+                ;;
+            --save)
+                save_logs=1
+                shift
+                ;;
+            --out)
+                save_logs=1
+                out_path="${2:?Option --out requires a file path}"
+                shift 2
+                ;;
+            --out=*)
+                save_logs=1
+                out_path="${1#*=}"
+                shift
+                ;;
+            -h|--help)
+                echo "Usage: vpn-ctl logs [sing-box|updater|watchdog|status|all] [-n N] [-f] [--save] [--out <path>]"
+                return 0
+                ;;
+            -*)
+                echo "[vpn-ctl] ERROR: Unknown logs option '$1'." >&2
+                exit 1
+                ;;
+            *)
+                if [[ "$target_set" -eq 0 ]]; then
+                    target="$1"
+                    target_set=1
+                    shift
+                else
+                    echo "[vpn-ctl] ERROR: Unexpected extra argument '$1'." >&2
+                    exit 1
+                fi
+                ;;
+        esac
+    done
+
+    if [[ ! "$lines" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[vpn-ctl] ERROR: Invalid line count '${lines}' (must be a positive integer)." >&2
+        exit 1
+    fi
+    if [[ "$follow" -eq 1 && "$save_logs" -eq 1 ]]; then
+        echo "[vpn-ctl] ERROR: Cannot combine -f/--follow with --save." >&2
+        exit 1
+    fi
+
+    local units=()
+    local sb_unit="${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}"
+    case "$target" in
+        sing-box|singbox) units=("$sb_unit") ;;
+        updater)          units=("devinfra-vpn-updater.service") ;;
+        watchdog)         units=("devinfra-vpn-watchdog.service") ;;
+        status)           units=("devinfra-vpn-status.service") ;;
+        all)              units=("$sb_unit" "devinfra-vpn-updater.service" "devinfra-vpn-watchdog.service" "devinfra-vpn-status.service") ;;
+        *)
+            echo "[vpn-ctl] ERROR: Unknown log target '${target}'. Expected: sing-box | updater | watchdog | status | all" >&2
+            exit 1
+            ;;
+    esac
+
+    local jctl_args=()
+    local u
+    for u in "${units[@]}"; do
+        jctl_args+=(-u "$u")
+    done
+    jctl_args+=(-n "$lines" -o short-iso)
+    if [[ "$follow" -eq 1 ]]; then
+        jctl_args+=(-f)
+    else
+        jctl_args+=(--no-pager)
+    fi
+
+    if command -v journalctl >/dev/null 2>&1; then
+        if [[ "$save_logs" -eq 1 ]]; then
+            local fin_args=(--finalize-diag)
+            [[ -n "$out_path" ]] && fin_args+=(--diag-out "$out_path")
+            { journalctl "${jctl_args[@]}" 2>&1 || true; } | python3 "$UPDATER_BIN" "${fin_args[@]}"
+        else
+            journalctl "${jctl_args[@]}" 2>&1 | python3 "$UPDATER_BIN" --redact-stream
+        fi
+    else
+        local log_dir="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
+        local tail_args=(-n "$lines")
+        [[ "$follow" -eq 1 ]] && tail_args+=(-f)
+        if [[ "$save_logs" -eq 1 ]]; then
+            local fin_args=(--finalize-diag)
+            [[ -n "$out_path" ]] && fin_args+=(--diag-out "$out_path")
+            { tail "${tail_args[@]}" "${log_dir}"/*.log 2>&1 || echo "[vpn-ctl] journalctl and ${log_dir}/*.log unavailable"; } \
+                | python3 "$UPDATER_BIN" "${fin_args[@]}"
+        else
+            { tail "${tail_args[@]}" "${log_dir}"/*.log 2>&1 || echo "[vpn-ctl] journalctl and ${log_dir}/*.log unavailable"; } \
+                | python3 "$UPDATER_BIN" --redact-stream
+        fi
+    fi
+}
+
 cmd_export_sfa() {
     require_root "export-sfa"
     local out_path="${1:-}"
@@ -1537,7 +1653,9 @@ Usage: vpn-ctl <command> [args]
 Read-only commands (no root required):
   status                      Show detailed server card (protocol, endpoint, IP reputation, TZ check)
   check-ip                    Live non-cached IP reputation (VPN/Proxy/Hosting/Tor/Mobile) & TZ check
-  diag                        Run full 7-step sequential network diagnostic suite
+  diag [--fast|--full]        Run 7-step network diagnostics & save redacted report bundle
+  logs [unit] [-n N] [-f] [--save]
+                              View/follow redacted logs (sing-box|updater|watchdog|status|all)
 
 Administrative commands (sudo):
   init                        Arm host-safe kill-switch according to current mode
@@ -1592,6 +1710,7 @@ case "$CMD" in
     bootstrap-allow)  cmd_bootstrap_allow "$@" ;;
     bootstrap-revoke) cmd_bootstrap_revoke "$@" ;;
     diag)             cmd_diag "$@" ;;
+    logs)             cmd_logs "$@" ;;
     export-sfa)       cmd_export_sfa "$@" ;;
     -h|--help|help)   usage ;;
     *)                echo "[vpn-ctl] Unknown command: ${CMD}" >&2; usage >&2; exit 1 ;;
