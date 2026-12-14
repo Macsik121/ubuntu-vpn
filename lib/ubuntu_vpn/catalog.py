@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from ubuntu_vpn import SCHEMA_VERSION
 from ubuntu_vpn.locking import LockTimeoutError, acquire_metrics_lock
 from ubuntu_vpn.config import (
     ACTIVE_NODE_META_FILENAME,
@@ -34,6 +35,7 @@ def save_node_catalog(nodes: List[Dict[str, Any]], state_dir: Optional[str] = No
     os.makedirs(base_state, exist_ok=True)
     updated_at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
     payload = {
+        "schema_version": SCHEMA_VERSION,
         "updated_at": updated_at,
         "total": len(nodes),
         "nodes": nodes,
@@ -97,6 +99,7 @@ def extract_node_metadata(
         transport = str(transport_cfg.get("type") or "tcp")
 
     return {
+        "schema_version": SCHEMA_VERSION,
         "tag": tag,
         "catalog_index": int(catalog_index),
         "catalog_total": int(catalog_total),
@@ -384,6 +387,7 @@ def save_node_metrics(metrics: Dict[str, Dict[str, Any]], state_dir: Optional[st
             path = os.path.join(base_state, METRICS_FILENAME)
             tmp = f"{path}.tmp.{os.getpid()}"
             payload = {
+                "schema_version": SCHEMA_VERSION,
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
                 "nodes": metrics,
             }

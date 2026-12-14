@@ -1,0 +1,113 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "lib") not in sys.path:
+    sys.path.insert(0, str(ROOT / "lib"))
+
+
+class TestWave2MultiSubscription(unittest.TestCase):
+    def test_w21_sources_registry_subscriptions_conf_env_urls_and_legacy_compat(self):
+        from ubuntu_vpn.sources import load_configured_sources
+
+        with tempfile.TemporaryDirectory() as tmp:
+            etc_dir = Path(tmp) / "etc"
+            etc_dir.mkdir()
+
+            # 1. Legacy single VPN_SUBSCRIPTION_URL zero-config upgrade
+            env_legacy = {
+                "VPN_SUBSCRIPTION_URL": "happ://add/https://happ-legacy.example.com/sub/tok1",
+                "VPN_SUB_SEND_HWID": "1",
+                "VPN_ALLOW_PINNED_TLS_COMPAT": "1",
+                "VPN_ALLOW_INSECURE": "0",
+            }
+            sources_legacy = load_configured_sources(etc_dir=str(etc_dir), env=env_legacy)
+            self.assertEqual(len(sources_legacy), 1)
+            self.assertEqual(sources_legacy[0].url, "https://happ-legacy.example.com/sub/tok1")
+            self.assertTrue(sources_legacy[0].is_legacy_single)
+            self.assertEqual(sources_legacy[0].hwid, "on")
+            self.assertTrue(sources_legacy[0].pinned_tls_compat)
+            self.assertFalse(sources_legacy[0].allow_insecure)
+
+            # 2. subscriptions.conf + VPN_SUBSCRIPTION_URLS (including bare URLs with ?token= query '=', deduplicating legacy)
+            subs_conf = etc_dir / "subscriptions.conf"
+            subs_conf.write_text(
+                "# Primary Happ + Secondary NekoBox\n"
+                "happ|https://happ.example.com/abc123|happ|hwid=on,pinned_tls_compat=on,allow_insecure=0\n"
+                "neko|https://neko.example.net/api/v1/client/subscribe?token=xyz987|nekobox|hwid=off,pinned_tls_compat=off\n",
+                encoding="utf-8",
+            )
+            os.chmod(subs_conf, 0o600)
+
+            env_multi = {
+                "VPN_SUBSCRIPTION_URLS": (
+                    "extra_sb=https://sb.example.org/feed.json, "
+                    "https://bare.example.io/sub?token=eq_in_query&flag=1"
+                ),
+                # Same URL as 'happ' in subscriptions.conf -> must not be duplicated
+                "VPN_SUBSCRIPTION_URL": "https://happ.example.com/abc123",
+            }
+            sources_multi = load_configured_sources(etc_dir=str(etc_dir), env=env_multi)
+            self.assertEqual(len(sources_multi), 4)
+            by_name = {s.name: s for s in sources_multi}
+            self.assertEqual(set(by_name.keys()), {"happ", "neko", "extra_sb", "sub4"})
+            self.assertEqual(by_name["happ"].profile, "happ")
+            self.assertEqual(by_name["happ"].hwid, "on")
+            self.assertEqual(by_name["neko"].profile, "nekobox")
+            self.assertEqual(by_name["neko"].hwid, "off")
+            self.assertFalse(by_name["neko"].pinned_tls_compat)
+            self.assertEqual(by_name["sub4"].url, "https://bare.example.io/sub?token=eq_in_query&flag=1")
+            self.assertFalse(any(s.is_legacy_single for s in sources_multi))
+
+            # 3. Group/world-writable subscriptions.conf is rejected securely
+            os.chmod(subs_conf, 0o666)
+            sources_insecure_file = load_configured_sources(etc_dir=str(etc_dir), env={})
+            self.assertEqual(sources_insecure_file, [])
+
+    def test_w21_all_state_json_files_include_schema_version_and_read_legacy_v2(self):
+        from ubuntu_vpn import SCHEMA_VERSION, catalog, config
+        from ubuntu_vpn.sources import load_sources_state, save_sources_state
+
+        self.assertEqual(SCHEMA_VERSION, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            run_dir = Path(tmp) / "run"
+            state_dir.mkdir()
+            run_dir.mkdir()
+
+            sample_nodes = [{"type": "vless", "tag": "DE-1", "server": "de.example.com", "server_port": 443, "uuid": "u1"}]
+            catalog.save_node_catalog(sample_nodes, state_dir=str(state_dir))
+            catalog.save_node_metrics({"DE-1": {"latency_ms": 42, "reachable": True}}, state_dir=str(state_dir))
+            meta = catalog.extract_node_metadata(sample_nodes[0], catalog_index=1, catalog_total=1)
+            catalog.write_active_node_metadata(meta, run_vpn_dir=str(run_dir))
+            with mock.patch.object(config, "RUN_VPN_DIR", str(run_dir)):
+                config.write_policy_state({"policy": "open", "presets": [], "exact_domains": [], "suffix_domains": []})
+            save_sources_state({"happ:happ.example.com": {"ua": "Happ/2.4.0", "format": "xray-json"}}, state_dir=str(state_dir))
+
+            for json_path in (
+                state_dir / "nodes.catalog.json",
+                state_dir / "nodes.metrics.json",
+                run_dir / "active_node.json",
+                run_dir / "policy.json",
+                state_dir / "sources.state.json",
+            ):
+                raw = json.loads(json_path.read_text(encoding="utf-8"))
+                self.assertEqual(raw.get("schema_version"), 1, f"Missing schema_version in {json_path}")
+
+            # Legacy unversioned v2 catalog & metrics still load seamlessly
+            (state_dir / "nodes.catalog.json").write_text(json.dumps({"nodes": sample_nodes}), encoding="utf-8")
+            (state_dir / "nodes.metrics.json").write_text(json.dumps({"DE-1": {"latency_ms": 55}}), encoding="utf-8")
+            loaded_cat, _ = catalog.load_node_catalog(str(state_dir))
+            loaded_met = catalog.load_node_metrics(str(state_dir))
+            self.assertEqual(len(loaded_cat), 1)
+            self.assertEqual(loaded_met["DE-1"]["latency_ms"], 55)
+            self.assertIn("happ:happ.example.com", load_sources_state(str(state_dir)))
+
+
+if __name__ == "__main__":
+    unittest.main()

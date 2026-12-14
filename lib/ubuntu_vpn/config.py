@@ -13,6 +13,8 @@ import time
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
+from ubuntu_vpn import SCHEMA_VERSION
+
 
 MAX_SUB_BYTES = 5 * 1024 * 1024  # 5 MB cap
 FETCH_TIMEOUT = 15  # seconds
@@ -517,6 +519,15 @@ def write_policy_state(policy_info: Dict[str, Any]) -> None:
             f.write(policy_info.get("summary", "open") + "\n")
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
+
+        json_path = os.path.join(RUN_VPN_DIR, "policy.json")
+        json_tmp = json_path + ".tmp"
+        payload = {"schema_version": SCHEMA_VERSION, **policy_info}
+        with open(json_tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.chmod(json_tmp, 0o644)
+        os.replace(json_tmp, json_path)
     except OSError:
         pass
 

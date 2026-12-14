@@ -277,9 +277,16 @@ done < <(find "${SCRIPT_DIR}/lib/ubuntu_vpn" -type f -name '*.py' -not -path '*/
 ln -sfn "${LIB_DIR}/vpn-ctl.sh" "${BIN_DIR}/vpn-ctl"
 ln -sfn "${LIB_DIR}/vpn-diag.sh" "${BIN_DIR}/vpn-diag"
 
-# 6. Install configuration templates (never overwrite existing user vpn.env)
+# 6. Install configuration templates (never overwrite existing user vpn.env or subscriptions.conf)
 install -m 0644 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/config/vpn.env.example" "${ETC_DIR}/vpn.env.example"
 install -m 0644 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/config/config.json.example" "${ETC_DIR}/config.json.example"
+if [[ -f "${SCRIPT_DIR}/config/subscriptions.conf.example" ]]; then
+    install -m 0644 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/config/subscriptions.conf.example" "${ETC_DIR}/subscriptions.conf.example"
+fi
+if [[ -f "${ETC_DIR}/subscriptions.conf" ]]; then
+    chmod 0600 "${ETC_DIR}/subscriptions.conf"
+    [[ "$(id -u)" -eq 0 ]] && chown root:root "${ETC_DIR}/subscriptions.conf"
+fi
 if [[ ! -f "${ETC_DIR}/vpn.env" ]]; then
     install -m 0600 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/config/vpn.env.example" "${ETC_DIR}/vpn.env"
     echo "[install] Created ${ETC_DIR}/vpn.env (0600 root:root) — add your VPN_SUBSCRIPTION_URL before starting."

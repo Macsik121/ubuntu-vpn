@@ -171,6 +171,7 @@ from ubuntu_vpn import (  # noqa: E402
     prober as _m_prober,
     redaction as _m_redaction,
     reputation as _m_reputation,
+    sources as _m_sources,
 )
 from ubuntu_vpn.parsers import (  # noqa: E402
     singbox_json as _m_sb_json,
@@ -187,6 +188,7 @@ _SYNC_MODULES = (
     _m_sb_json,
     _m_parsers,
     _m_fetcher,
+    _m_sources,
     _m_reputation,
     _m_catalog,
     _m_builder,

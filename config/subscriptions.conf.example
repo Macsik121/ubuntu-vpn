@@ -1,0 +1,20 @@
+# ==============================================================================
+# ubuntu-vpn — Multi-Subscription Sources Registry (/etc/devinfra-vpn/subscriptions.conf)
+#
+# Install permissions MUST be: root:root 0600 (contains secret subscription URLs).
+# Format:
+#   name|url|profile|options
+#
+# Profiles:
+#   auto | happ | nekobox | singbox | xray
+#
+# Options (comma-separated):
+#   hwid=on|off                  (strict isolation: x-hwid is NEVER sent when hwid=off or profile=nekobox)
+#   pinned_tls_compat=on|off     (Xray decoy-SNI + pinnedPeerCertSha256 bridge for Happ/Remnawave)
+#   allow_insecure=0|1           (keep 0 to reject unpinned allowInsecure=true servers)
+#   ua=<Custom-User-Agent>       (optional explicit User-Agent override)
+# ==============================================================================
+
+# Example simultaneous Happ + NekoBox configuration (uncomment and replace URLs):
+# happ|https://your-happ-panel.example.com/sub/TOKEN|happ|hwid=on,pinned_tls_compat=on,allow_insecure=0
+# nekobox|https://your-neko-provider.example.net/api/v1/client/subscribe?token=TOKEN|nekobox|hwid=off,allow_insecure=0
