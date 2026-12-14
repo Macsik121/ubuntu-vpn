@@ -1,0 +1,8 @@
+#profile-title: NekoBox Golden Multi-Protocol
+vless://22222222-2222-4222-8222-222222222201@de-reality.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.example.com&fp=chrome&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&sid=0123456789abcdef&type=tcp#Neko-DE-VLESS-Reality
+hy2://neko-hy2-secret@nl-hy2.example.com:8443/?sni=nl-hy2.example.com&obfs=salamander&obfs-password=neko-obfs-key#Neko-NL-Hysteria2
+trojan://neko-trojan-secret@fi-trojan.example.com:443?security=tls&sni=fi-trojan.example.com&type=ws&host=fi-trojan.example.com&path=%2Fws-neko#Neko-FI-Trojan
+ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpuZWtvLXNzLXNlY3JldA@se-ss.example.com:8388#Neko-SE-Shadowsocks
+vmess://eyJ2IjoiMiIsInBzIjoiTmVrby1VUy1WTWVzcyIsImFkZCI6InVzLXZtZXNzLmV4YW1wbGUuY29tIiwicG9ydCI6IjQ0MyIsImlkIjoiMjIyMjIyMjItMjIyMi00MjIyLTgyMjItMjIyMjIyMjIyMjA1IiwiYWlkIjoiMCIsInNjeSI6ImF1dG8iLCJuZXQiOiJ3cyIsInR5cGUiOiJub25lIiwiaG9zdCI6InVzLXZtZXNzLmV4YW1wbGUuY29tIiwicGF0aCI6Ii92bWVzcyIsInRscyI6InRscyIsInNuaSI6InVzLXZtZXNzLmV4YW1wbGUuY29tIn0=
+tuic://22222222-2222-4222-8222-222222222206:neko-tuic-pass@ch-tuic.example.com:443?congestion_control=bbr&alpn=h3&sni=ch-tuic.example.com&udp_relay_mode=native#Neko-CH-TUIC
+wireguard://AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI%3D@at-wg.example.com:51820?publickey=AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM%3D&address=10.77.0.2%2F32&mtu=1280&reserved=1%2C2%2C3#Neko-AT-WireGuard

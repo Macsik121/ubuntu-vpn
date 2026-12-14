@@ -1,0 +1,2 @@
+# Response-Headers: x-hwid-max-devices-reached=true; profile-title=Happ-HWID-Limit
+vless://00000000-0000-0000-0000-000000000000@0.0.0.0:1?encryption=none&type=tcp#%E2%9A%A0%EF%B8%8F%20Device%20limit%20reached%20%28x-hwid-max-devices-reached%29%20%E2%80%94%20reset%20HWID%20in%20panel

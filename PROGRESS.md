@@ -9,7 +9,7 @@ BASELINE: v2.1.4
 ---
 
 ## Wave 0 (P0) — Страховочная сетка, золотые фикстуры и новый `vpn-ctl diag`
-- [ ] **W0.1** Создать золотой набор анонимизированных фикстур в `tests/fixtures/` (`happ_xray_pinned.json`, `happ_hwid_notice.txt`, `nekobox_base64.txt`, `nekobox_plain.txt`, `singbox_sub.json`, `adversarial_payloads.txt`) и покрыть их unit-тестами.
+- [x] **W0.1** Создать золотой набор анонимизированных фикстур в `tests/fixtures/` (`happ_xray_pinned.json`, `happ_hwid_notice.txt`, `nekobox_base64.txt`, `nekobox_plain.txt`, `singbox_sub.json`, `adversarial_payloads.txt`) и покрыть их unit-тестами.
 - [ ] **W0.2** Добавить реальную валидацию `sing-box check -c` в `tests/` и `.github/workflows/ci.yml` (pinned `sing-box 1.12.8` с SHA256; локально кэшировать в `.tools/sing-box` если доступен интернет) + `ruff`/`shellcheck` в CI.
 - [ ] **W0.3** Переработать `lib/vpn-diag.sh`: автосохранение в `/var/log/devinfra-vpn/diag/diag-YYYYMMDD-HHMMSS/diag-report.txt` (+ symlink `latest`, без `sudo` — `~/.local/state/ubuntu-vpn/diag/`), ротация последних 10, `O_NOFOLLOW` + `0600` + безопасная выдача чтения `$SUDO_USER`, сбор 7 шагов + `journalctl` 4 юнитов + redacted `vpn.env`/`config.active.json`/`ip route`/`iptables -S DEVINFRA_*`, двухслойная редакция + канареечный unit-тест, флаги `--fast` (по умолчанию, ≤ 5 с), `--full` (параллельный `ping`), `--no-save`, `--out`.
 - [ ] **W0.4** Добавить команду `vpn-ctl logs [sing-box|updater|watchdog|status|all] [-n N] [-f] [--save]` через единый фильтр редакции + тесты.
@@ -48,6 +48,7 @@ BASELINE: v2.1.4
 | Дата (UTC) | Шаг | Результат `./scripts/verify-all.sh` | Коммит |
 | :--- | :--- | :--- | :--- |
 | baseline | v2.1.4 | PASS (initial baseline) | baseline |
+| 2026-12-14 | W0.1 | PASS (PASS=7, WARN=0, FAIL=0; 39 tests) | wave0(w0.1) |
 
 ## Blockers
 *(Пока нет. Заполняется только при срабатывании Circuit Breaker после 3 попыток.)*

@@ -186,7 +186,8 @@ for p in Path("lib").rglob("*"):
         txt = p.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         continue
-    if re.search(r'\b(ip6?tables[^\n]*-F[[:space:]]+OUTPUT|ip6?tables[^\n]*--flush[[:space:]]+OUTPUT)\b', txt):
+    code_lines = "\n".join(ln for ln in txt.splitlines() if not ln.lstrip().startswith("#"))
+    if re.search(r'\b(ip6?tables[^\n]*-F\s+OUTPUT|ip6?tables[^\n]*--flush\s+OUTPUT)\b', code_lines):
         errors.append(f"Forbidden host OUTPUT chain flush found in {p}")
 
 # 2. Static config.json.example must never include 'direct' in proxy-select

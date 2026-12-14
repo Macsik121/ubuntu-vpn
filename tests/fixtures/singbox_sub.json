@@ -1,0 +1,76 @@
+{
+  "outbounds": [
+    {
+      "type": "selector",
+      "tag": "select",
+      "outbounds": ["sb-de-vless", "sb-nl-hy2", "sb-ch-tuic", "sb-at-wg"]
+    },
+    {
+      "type": "vless",
+      "tag": "sb-de-vless",
+      "server": "sb-de.example.org",
+      "server_port": 443,
+      "uuid": "33333333-3333-4333-8333-333333333301",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.example.org",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+          "short_id": "fedcba9876543210"
+        }
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "sb-nl-hy2",
+      "server": "sb-nl.example.org",
+      "server_port": 8443,
+      "password": "sb-hy2-password",
+      "tls": {
+        "enabled": true,
+        "server_name": "sb-nl.example.org"
+      }
+    },
+    {
+      "type": "tuic",
+      "tag": "sb-ch-tuic",
+      "server": "sb-ch.example.org",
+      "server_port": 443,
+      "uuid": "33333333-3333-4333-8333-333333333303",
+      "password": "sb-tuic-password",
+      "congestion_control": "bbr",
+      "tls": {
+        "enabled": true,
+        "server_name": "sb-ch.example.org",
+        "alpn": ["h3"]
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "sb-at-wg",
+      "address": ["10.88.0.2/32"],
+      "private_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+      "mtu": 1280,
+      "peers": [
+        {
+          "address": "sb-at.example.org",
+          "port": 51820,
+          "public_key": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=",
+          "allowed_ips": ["0.0.0.0/0", "::/0"]
+        }
+      ]
+    }
+  ]
+}

@@ -101,8 +101,8 @@
         },
         "reality": {
           "enabled": true,
-          "public_key": "REPLACE_WITH_REALITY_PUBLIC_KEY",
-          "short_id": "REPLACE_WITH_SHORT_ID"
+          "public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+          "short_id": "0123456789abcdef"
         }
       }
     },

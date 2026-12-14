@@ -226,7 +226,7 @@ def is_ssrf_host(host: str) -> bool:
 
 
 PROXY_URI_SCHEME_RE = re.compile(
-    r"^(?:vless|hysteria2|hy2|trojan|ss|vmess|tuic|wireguard|happ)://",
+    r"^(?:vless|hysteria2|hy2|trojan|ss|vmess|tuic|wireguard|wg|happ)://",
     re.IGNORECASE,
 )
 
@@ -399,6 +399,10 @@ def parse_vless_uri(
             if hosts:
                 transport["host"] = hosts
         outbound["transport"] = transport
+    elif net_type in {"xhttp", "splithttp"}:
+        stats["skipped_xhttp"] = stats.get("skipped_xhttp", 0) + 1
+        stats["skipped_unsupported"] = stats.get("skipped_unsupported", 0) + 1
+        return None
     elif net_type not in {"tcp", "raw", ""}:
         stats["skipped_unsupported"] += 1
         return None
@@ -541,6 +545,10 @@ def parse_trojan_uri(
         if q.get("host"):
             transport["host"] = q["host"]
         outbound["transport"] = transport
+    elif net_type in {"xhttp", "splithttp"}:
+        stats["skipped_xhttp"] = stats.get("skipped_xhttp", 0) + 1
+        stats["skipped_unsupported"] = stats.get("skipped_unsupported", 0) + 1
+        return None
     elif net_type not in {"tcp", "raw", ""}:
         stats["skipped_unsupported"] += 1
         return None
@@ -692,10 +700,171 @@ def parse_vmess_uri(
         if data.get("host"):
             transport["host"] = str(data["host"])
         outbound["transport"] = transport
+    elif net_type in {"xhttp", "splithttp"}:
+        stats["skipped_xhttp"] = stats.get("skipped_xhttp", 0) + 1
+        stats["skipped_unsupported"] = stats.get("skipped_unsupported", 0) + 1
+        return None
     elif net_type not in {"tcp", "raw", ""}:
         stats["skipped_unsupported"] += 1
         return None
     return outbound
+
+
+def parse_tuic_uri(
+    uri: str, allow_insecure: bool, stats: Dict[str, int]
+) -> Optional[Dict[str, Any]]:
+    try:
+        parsed = urllib.parse.urlsplit(uri)
+    except ValueError:
+        stats["skipped_invalid"] += 1
+        return None
+
+    raw_user = urllib.parse.unquote(parsed.username or "").strip()
+    raw_pass = urllib.parse.unquote(parsed.password or "").strip()
+    if not raw_pass and ":" in raw_user:
+        uuid_part, pwd_part = raw_user.split(":", 1)
+    else:
+        uuid_part, pwd_part = raw_user, raw_pass
+
+    host = parsed.hostname or ""
+    try:
+        port = parsed.port or 443
+    except ValueError:
+        stats["skipped_invalid"] += 1
+        return None
+
+    if not uuid_part or not host or not (1 <= port <= 65535):
+        stats["skipped_invalid"] += 1
+        return None
+    if is_ssrf_host(host):
+        stats["skipped_ssrf"] += 1
+        return None
+
+    q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+    sni = (q.get("sni") or host).strip()
+    alpn_raw = (q.get("alpn") or "h3").strip()
+    cc = (q.get("congestion_control") or "bbr").strip().lower()
+    if cc not in {"cubic", "new_reno", "bbr"}:
+        cc = "bbr"
+    udp_mode = (q.get("udp_relay_mode") or "").strip().lower()
+    insecure_flag = (
+        is_truthy(q.get("allow_insecure"))
+        or is_truthy(q.get("allowInsecure"))
+        or is_truthy(q.get("insecure"))
+    )
+    if insecure_flag and not allow_insecure:
+        stats["skipped_insecure"] += 1
+        return None
+
+    tls_cfg: Dict[str, Any] = {"enabled": True, "server_name": sni}
+    alpn_list = [item.strip() for item in alpn_raw.split(",") if item.strip()]
+    if alpn_list:
+        tls_cfg["alpn"] = alpn_list
+    if insecure_flag and allow_insecure:
+        tls_cfg["insecure"] = True
+
+    outbound: Dict[str, Any] = {
+        "type": "tuic",
+        "tag": sanitize_tag(parsed.fragment, f"tuic-{host}-{port}"),
+        "server": host,
+        "server_port": port,
+        "uuid": uuid_part,
+        "password": pwd_part,
+        "congestion_control": cc,
+        "domain_resolver": "dns-direct",
+        "tls": tls_cfg,
+    }
+    if udp_mode in {"native", "quic"}:
+        outbound["udp_relay_mode"] = udp_mode
+    return outbound
+
+
+def parse_wireguard_uri(
+    uri: str, allow_insecure: bool, stats: Dict[str, int]
+) -> Optional[Dict[str, Any]]:
+    _ = allow_insecure
+    try:
+        parsed = urllib.parse.urlsplit(uri)
+    except ValueError:
+        stats["skipped_invalid"] += 1
+        return None
+
+    priv_key = urllib.parse.unquote(parsed.username or "").strip().replace(" ", "+")
+    host = parsed.hostname or ""
+    try:
+        port = parsed.port or 51820
+    except ValueError:
+        stats["skipped_invalid"] += 1
+        return None
+
+    q = {k.lower(): v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+    pub_key = (
+        q.get("publickey") or q.get("public_key") or q.get("peer_public_key") or ""
+    ).strip().replace(" ", "+")
+    psk = (q.get("presharedkey") or q.get("pre_shared_key") or q.get("psk") or "").strip().replace(" ", "+")
+    addr_raw = (q.get("address") or q.get("ip") or "10.7.0.2/32").strip()
+    addrs = [a.strip() for a in addr_raw.split(",") if a.strip()]
+    addrs = [(a if "/" in a else (f"{a}/128" if ":" in a else f"{a}/32")) for a in addrs] or ["10.7.0.2/32"]
+    wg_mtu = max(1200, min(1500, safe_port(q.get("mtu"), 1280)))
+
+    if not priv_key or not pub_key or not host or not (1 <= port <= 65535):
+        stats["skipped_invalid"] += 1
+        return None
+    if is_ssrf_host(host):
+        stats["skipped_ssrf"] += 1
+        return None
+
+    reserved_vals: Optional[List[int]] = None
+    res_raw = (q.get("reserved") or "").strip()
+    if res_raw:
+        parts = [p.strip() for p in res_raw.split(",") if p.strip()]
+        if len(parts) == 3 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+            reserved_vals = [int(p) for p in parts]
+
+    node: Dict[str, Any] = {
+        "type": "wireguard",
+        "tag": sanitize_tag(parsed.fragment, f"wg-{host}-{port}"),
+        "server": host,
+        "server_port": port,
+        "private_key": priv_key,
+        "peer_public_key": pub_key,
+        "local_address": addrs,
+        "mtu": wg_mtu,
+        "domain_resolver": "dns-direct",
+    }
+    if psk:
+        node["pre_shared_key"] = psk
+    if reserved_vals is not None:
+        node["reserved"] = reserved_vals
+    return node
+
+
+def _node_to_singbox_wireguard_endpoint(node: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert canonical internal WireGuard node dict into sing-box 1.12 native endpoint object."""
+    peer: Dict[str, Any] = {
+        "address": str(node["server"]),
+        "port": int(node["server_port"]),
+        "public_key": str(node["peer_public_key"]),
+        "allowed_ips": ["0.0.0.0/0", "::/0"],
+    }
+    if node.get("pre_shared_key"):
+        peer["pre_shared_key"] = str(node["pre_shared_key"])
+    if isinstance(node.get("reserved"), list) and len(node["reserved"]) == 3:
+        peer["reserved"] = [int(x) for x in node["reserved"]]
+
+    ep: Dict[str, Any] = {
+        "type": "wireguard",
+        "tag": str(node["tag"]),
+        "system": False,
+        "mtu": max(1200, min(1500, int(node.get("mtu") or 1280))),
+        "address": list(node.get("local_address") or ["10.7.0.2/32"]),
+        "private_key": str(node["private_key"]),
+        "domain_resolver": str(node.get("domain_resolver") or "dns-direct"),
+        "peers": [peer],
+    }
+    if node.get("detour"):
+        ep["detour"] = str(node["detour"])
+    return ep
 
 
 SINGBOX_UTLS_FINGERPRINTS = {
@@ -980,6 +1149,10 @@ def _convert_xray_outbound_to_singbox(
         elif isinstance(hs.get("host"), str) and hs["host"].strip():
             tr["host"] = [hs["host"].strip()]
         outbound["transport"] = tr
+    elif net in {"xhttp", "splithttp"}:
+        stats["skipped_xhttp"] = stats.get("skipped_xhttp", 0) + 1
+        stats["skipped_unsupported"] = stats.get("skipped_unsupported", 0) + 1
+        return None
     elif net not in {"tcp", "raw", ""}:
         stats["skipped_unsupported"] += 1
         return None
@@ -992,10 +1165,44 @@ def _normalize_singbox_outbound(
     allow_insecure: bool,
     stats: Dict[str, int],
 ) -> Optional[Dict[str, Any]]:
-    """Validate & normalize a native sing-box proxy outbound from a sing-box JSON subscription."""
+    """Validate & normalize a native sing-box proxy outbound or WireGuard endpoint from a sing-box JSON subscription."""
     ptype = str(ob.get("type") or "").strip().lower()
     if ptype in {"selector", "urltest", "direct", "block", "dns", ""}:
         return None
+    if ptype == "wireguard":
+        peers = ob.get("peers") if isinstance(ob.get("peers"), list) else []
+        peer0 = peers[0] if (peers and isinstance(peers[0], dict)) else {}
+        host = str(peer0.get("address") or peer0.get("server") or ob.get("server") or "").strip()
+        port = safe_port(str(peer0.get("port") or peer0.get("server_port") or ob.get("server_port") or ""), 0)
+        priv_key = str(ob.get("private_key") or "").strip()
+        pub_key = str(peer0.get("public_key") or ob.get("peer_public_key") or "").strip()
+        if not host or not priv_key or not pub_key or not (1 <= port <= 65535):
+            stats["skipped_invalid"] += 1
+            return None
+        if is_ssrf_host(host):
+            stats["skipped_ssrf"] += 1
+            return None
+        addrs_raw = ob.get("address") or ob.get("local_address") or ["10.7.0.2/32"]
+        addrs = [str(a).strip() for a in (addrs_raw if isinstance(addrs_raw, list) else [addrs_raw]) if str(a).strip()]
+        wg_node: Dict[str, Any] = {
+            "type": "wireguard",
+            "tag": sanitize_tag(str(ob.get("tag") or ""), f"wg-{host}-{port}"),
+            "server": host,
+            "server_port": port,
+            "private_key": priv_key,
+            "peer_public_key": pub_key,
+            "local_address": addrs or ["10.7.0.2/32"],
+            "mtu": max(1200, min(1500, safe_port(str(ob.get("mtu") or "1280"), 1280))),
+            "domain_resolver": "dns-direct",
+        }
+        psk = str(peer0.get("pre_shared_key") or ob.get("pre_shared_key") or "").strip()
+        if psk:
+            wg_node["pre_shared_key"] = psk
+        res_arr = peer0.get("reserved") or ob.get("reserved")
+        if isinstance(res_arr, list) and len(res_arr) == 3 and all(isinstance(x, int) for x in res_arr):
+            wg_node["reserved"] = [int(x) for x in res_arr]
+        return wg_node
+
     if ptype not in {"vless", "hysteria2", "trojan", "shadowsocks", "vmess", "tuic"}:
         stats["skipped_unsupported"] += 1
         return None
@@ -1097,6 +1304,61 @@ def outbound_to_share_uri(node: Dict[str, Any]) -> Optional[str]:
         userinfo = base64.urlsafe_b64encode(f"{node['method']}:{node['password']}".encode("utf-8")).decode("ascii").rstrip("=")
         return f"ss://{userinfo}@{host_fmt}:{port}#{frag}"
 
+    if ptype == "vmess" and node.get("uuid"):
+        tr_type = str(tr.get("type") or "tcp")
+        tr_host = ""
+        if isinstance(tr.get("headers"), dict) and tr["headers"].get("Host"):
+            tr_host = str(tr["headers"]["Host"])
+        elif isinstance(tr.get("host"), list) and tr["host"]:
+            tr_host = str(tr["host"][0])
+        elif tr.get("host"):
+            tr_host = str(tr["host"])
+        tr_path = str(tr.get("service_name") if tr_type == "grpc" else (tr.get("path") or ""))
+        vmess_obj = {
+            "v": "2",
+            "ps": str(node.get("tag") or f"vmess-{host}"),
+            "add": host,
+            "port": str(port),
+            "id": str(node["uuid"]),
+            "aid": str(int(node.get("alter_id") or 0)),
+            "scy": str(node.get("security") or "auto"),
+            "net": tr_type,
+            "type": "none",
+            "host": tr_host,
+            "path": tr_path,
+            "tls": "tls" if tls.get("enabled") else "",
+            "sni": str(tls.get("server_name") or ""),
+        }
+        b64_payload = base64.b64encode(json.dumps(vmess_obj, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        return f"vmess://{b64_payload}"
+
+    if ptype == "tuic" and node.get("uuid"):
+        params = {"congestion_control": str(node.get("congestion_control") or "bbr")}
+        if tls.get("server_name"):
+            params["sni"] = str(tls["server_name"])
+        if isinstance(tls.get("alpn"), list) and tls["alpn"]:
+            params["alpn"] = ",".join(str(a) for a in tls["alpn"])
+        if node.get("udp_relay_mode"):
+            params["udp_relay_mode"] = str(node["udp_relay_mode"])
+        if tls.get("insecure"):
+            params["allow_insecure"] = "1"
+        u_enc = urllib.parse.quote(str(node["uuid"]), safe="")
+        p_enc = urllib.parse.quote(str(node.get("password") or ""), safe="")
+        return f"tuic://{u_enc}:{p_enc}@{host_fmt}:{port}?{urllib.parse.urlencode(params)}#{frag}"
+
+    if ptype == "wireguard" and node.get("private_key") and node.get("peer_public_key"):
+        params = {
+            "publickey": str(node["peer_public_key"]),
+            "address": ",".join(str(a) for a in (node.get("local_address") or ["10.7.0.2/32"])),
+            "mtu": str(int(node.get("mtu") or 1280)),
+        }
+        if node.get("pre_shared_key"):
+            params["presharedkey"] = str(node["pre_shared_key"])
+        if isinstance(node.get("reserved"), list) and len(node["reserved"]) == 3:
+            params["reserved"] = ",".join(str(int(x)) for x in node["reserved"])
+        priv_enc = urllib.parse.quote(str(node["private_key"]), safe="")
+        return f"wireguard://{priv_enc}@{host_fmt}:{port}?{urllib.parse.urlencode(params)}#{frag}"
+
     return None
 
 
@@ -1148,6 +1410,7 @@ def parse_json_subscription_payload(
         "skipped_ssrf": 0,
         "skipped_invalid": 0,
         "skipped_unsupported": 0,
+        "skipped_xhttp": 0,
         "skipped_filtered": 0,
         "skipped_duplicate": 0,
         "pinned_tls_compat": 0,
@@ -1168,11 +1431,18 @@ def parse_json_subscription_payload(
     raw_outbounds: List[Tuple[Dict[str, Any], str]] = []
     for doc in docs:
         doc_remark = str(doc.get("remarks") or doc.get("name") or doc.get("tag") or "").strip()
+        has_ob_or_ep = False
         if isinstance(doc.get("outbounds"), list):
+            has_ob_or_ep = True
             for ob in doc["outbounds"]:
                 if isinstance(ob, dict):
                     raw_outbounds.append((ob, doc_remark))
-        elif "protocol" in doc or "type" in doc:
+        if isinstance(doc.get("endpoints"), list):
+            has_ob_or_ep = True
+            for ep in doc["endpoints"]:
+                if isinstance(ep, dict):
+                    raw_outbounds.append((ep, doc_remark))
+        if not has_ob_or_ep and ("protocol" in doc or "type" in doc):
             raw_outbounds.append((doc, doc_remark))
 
     seen_keys = set()
@@ -1214,7 +1484,7 @@ def parse_json_subscription_payload(
             node["type"],
             node["server"].lower(),
             node["server_port"],
-            node.get("uuid") or node.get("password") or "",
+            node.get("uuid") or node.get("password") or node.get("private_key") or "",
             (node.get("tls") or {}).get("server_name", ""),
             (node.get("transport") or {}).get("service_name", ""),
             (node.get("transport") or {}).get("path", ""),
@@ -1225,7 +1495,7 @@ def parse_json_subscription_payload(
         seen_keys.add(dedup_key)
         parsed_nodes.append(node)
 
-    order = [p.strip().lower() for p in (protocol_order or ["vless", "hysteria2", "trojan", "shadowsocks", "vmess"]) if p.strip()]
+    order = [p.strip().lower() for p in (protocol_order or ["vless", "hysteria2", "trojan", "shadowsocks", "vmess", "tuic", "wireguard"]) if p.strip()]
     capped = _select_balanced_nodes(parsed_nodes, order, max_nodes=max_nodes)
     _assign_unique_tags(capped)
     stats["selected"] = len(capped)
@@ -1339,6 +1609,7 @@ def parse_subscription_uris(
         "skipped_ssrf": 0,
         "skipped_invalid": 0,
         "skipped_unsupported": 0,
+        "skipped_xhttp": 0,
         "skipped_filtered": 0,
         "skipped_duplicate": 0,
         "pinned_tls_compat": 0,
@@ -1364,6 +1635,10 @@ def parse_subscription_uris(
             node = parse_shadowsocks_uri(uri, allow_insecure, stats)
         elif scheme == "vmess":
             node = parse_vmess_uri(uri, allow_insecure, stats)
+        elif scheme == "tuic":
+            node = parse_tuic_uri(uri, allow_insecure, stats)
+        elif scheme in {"wireguard", "wg"}:
+            node = parse_wireguard_uri(uri, allow_insecure, stats)
         else:
             stats["skipped_unsupported"] += 1
             continue
@@ -1384,7 +1659,7 @@ def parse_subscription_uris(
             node["type"],
             node["server"].lower(),
             node["server_port"],
-            node.get("uuid") or node.get("password") or "",
+            node.get("uuid") or node.get("password") or node.get("private_key") or "",
             (node.get("tls") or {}).get("server_name", ""),
             (node.get("transport") or {}).get("service_name", ""),
             (node.get("transport") or {}).get("path", ""),
@@ -1395,7 +1670,7 @@ def parse_subscription_uris(
         seen_keys.add(dedup_key)
         parsed_nodes.append(node)
 
-    order = [p.strip().lower() for p in (protocol_order or ["vless", "hysteria2", "trojan", "shadowsocks", "vmess"]) if p.strip()]
+    order = [p.strip().lower() for p in (protocol_order or ["vless", "hysteria2", "trojan", "shadowsocks", "vmess", "tuic", "wireguard"]) if p.strip()]
     capped = _select_balanced_nodes(parsed_nodes, order, max_nodes=max_nodes)
     _assign_unique_tags(capped)
     stats["selected"] = len(capped)
@@ -1464,6 +1739,7 @@ def parse_subscription_payload(
         "skipped_ssrf": 0,
         "skipped_invalid": 0,
         "skipped_unsupported": 0,
+        "skipped_xhttp": 0,
         "skipped_filtered": 0,
         "skipped_duplicate": 0,
         "pinned_tls_compat": 0,
@@ -2025,6 +2301,14 @@ def build_singbox_config(
             n["detour"] = "upstream-proxy"
 
     node_tags = [n["tag"] for n in node_outbounds]
+    wg_endpoints = [
+        _node_to_singbox_wireguard_endpoint(n)
+        for n in node_outbounds
+        if str(n.get("type") or "").lower() == "wireguard"
+    ]
+    regular_outbounds = [
+        n for n in node_outbounds if str(n.get("type") or "").lower() != "wireguard"
+    ]
     # ST-2: preserve previously selected server across periodic subscription refreshes
     chosen_default = (
         default_node
@@ -2049,7 +2333,7 @@ def build_singbox_config(
             "idle_timeout": "30m",
             "interrupt_exist_connections": True,
         },
-        *node_outbounds,
+        *regular_outbounds,
     ]
     if upstream_ob is not None:
         outbounds.append(upstream_ob)
@@ -2160,6 +2444,9 @@ def build_singbox_config(
             },
         },
     }
+
+    if wg_endpoints:
+        cfg["endpoints"] = wg_endpoints
 
     policy_info = resolve_agent_policy(
         policy=agent_policy,
@@ -3354,6 +3641,7 @@ def _load_runtime_build_settings() -> Dict[str, Any]:
     allow_domains = os.environ.get("VPN_ALLOW_DOMAINS", "")
     sub_host_for_policy = urllib.parse.urlsplit(sub_url).hostname or "" if sub_url else ""
     extra_policy_exact = [sub_host_for_policy] if sub_host_for_policy else []
+
     policy_info = resolve_agent_policy(
         policy=agent_policy,
         presets_raw=allow_presets,
@@ -4190,13 +4478,21 @@ def _urltest_batch_via_singbox(
         node_obs.append(ob)
 
     aliases = list(alias_to_real.keys())
+    wg_ep_obs = [
+        _node_to_singbox_wireguard_endpoint(ob)
+        for ob in node_obs
+        if str(ob.get("type") or "").lower() == "wireguard"
+    ]
+    reg_node_obs = [
+        ob for ob in node_obs if str(ob.get("type") or "").lower() != "wireguard"
+    ]
     outbounds: List[Dict[str, Any]] = [
         {
             "type": "selector",
             "tag": "bench-all",
             "outbounds": aliases,
         },
-        *node_obs,
+        *reg_node_obs,
     ]
     if upstream_ob is not None:
         outbounds.append(upstream_ob)
@@ -4232,6 +4528,8 @@ def _urltest_batch_via_singbox(
             }
         },
     }
+    if wg_ep_obs:
+        cfg["endpoints"] = wg_ep_obs
 
     tmp_cfg = os.path.join(RUN_VPN_DIR if os.path.isdir(RUN_VPN_DIR) else "/tmp", f"urltest.{os.getpid()}.{clash_port}.json")
     proc: Optional[subprocess.Popen[bytes]] = None

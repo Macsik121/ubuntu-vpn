@@ -1,0 +1,16 @@
+# Adversarial & edge-case subscription fixture (SSRF, allowInsecure, xhttp, embedded HTTPS, malformed lines)
+https://evil-portal.example.org/phish?token=should-never-be-counted-as-proxy-uri
+vless://44444444-4444-4444-8444-444444444401@127.0.0.1:443?security=tls&sni=example.com#SSRF-Loopback-IPv4
+vless://44444444-4444-4444-8444-444444444402@169.254.169.254:80?type=tcp#SSRF-Cloud-Metadata
+trojan://pass@10.0.0.1:443?security=tls#SSRF-Private-RFC1918-10
+trojan://pass@192.168.1.1:443?security=tls#SSRF-Private-RFC1918-192
+vless://44444444-4444-4444-8444-444444444403@[::1]:443?security=tls#SSRF-Loopback-IPv6
+vless://44444444-4444-4444-8444-444444444404@localhost:443?security=tls#SSRF-Localhost-Name
+vless://44444444-4444-4444-8444-444444444405@unpinned-vless.example.com:443?security=tls&allowInsecure=1&sni=unpinned-vless.example.com#Insecure-VLESS
+trojan://pass@unpinned-trojan.example.com:443?allowInsecure=true&sni=unpinned-trojan.example.com#Insecure-Trojan
+hy2://pass@unpinned-hy2.example.com:443/?insecure=1&sni=unpinned-hy2.example.com#Insecure-Hy2
+vless://44444444-4444-4444-8444-444444444406@xhttp-uri.example.com:443?security=tls&type=xhttp&path=%2Fxhttp#Unsupported-XHTTP-URI
+vless://@malformed-no-uuid.example.com:443#Malformed-Missing-UUID
+vless://44444444-4444-4444-8444-444444444407@bad-port.example.com:99999#Malformed-Bad-Port
+vmess://!!!not_valid_base64_payload!!!
+vless://44444444-4444-4444-8444-444444444499@safe-control.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.example.com&fp=chrome&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&sid=0123456789abcdef&type=tcp#Safe-Control-Node
