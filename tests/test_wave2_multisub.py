@@ -108,6 +108,137 @@ class TestWave2MultiSubscription(unittest.TestCase):
             self.assertEqual(loaded_met["DE-1"]["latency_ms"], 55)
             self.assertIn("happ:happ.example.com", load_sources_state(str(state_dir)))
 
+    def test_w22_strict_hwid_isolation_per_source_profiles_and_redirect_stripping(self):
+        import urllib.request
+        from ubuntu_vpn import fetcher
+        from ubuntu_vpn.sources import (
+            SubscriptionSource,
+            fetch_and_parse_source,
+            source_sends_hwid_initially,
+        )
+
+        happ_src = SubscriptionSource(name="happ", url="https://happ.example.com/sub/1", profile="happ", hwid="on")
+        neko_src = SubscriptionSource(name="neko", url="https://neko.example.net/sub/2", profile="nekobox", hwid="off")
+        sb_src = SubscriptionSource(name="sb", url="https://sb.example.org/sub/3", profile="singbox", hwid="off")
+        auto_src = SubscriptionSource(name="unknown", url="https://thirdparty.example.io/feed", profile="auto", hwid="auto")
+
+        self.assertTrue(source_sends_hwid_initially(happ_src))
+        self.assertFalse(source_sends_hwid_initially(neko_src))
+        self.assertFalse(source_sends_hwid_initially(sb_src))
+        self.assertFalse(source_sends_hwid_initially(auto_src))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Even when VPN_SUB_SEND_HWID=1 globally, send_hwid=False MUST omit all x-hwid / x-device-* headers
+            with mock.patch.dict(os.environ, {"VPN_SUB_SEND_HWID": "1", "VPN_SUB_HWID": "SECRET_HOST_HWID"}, clear=False):
+                hdr_off = fetcher.build_subscription_headers(state_dir=tmp, user_agent_override="NekoBox/1.3.4", send_hwid=False)
+                hdr_on = fetcher.build_subscription_headers(state_dir=tmp, user_agent_override="Happ/2.4.0", send_hwid=True)
+
+            for forbidden in ("x-hwid", "x-device-os", "x-ver-os", "x-device-model"):
+                self.assertNotIn(forbidden, {k.lower() for k in hdr_off})
+                self.assertIn(forbidden, {k.lower() for k in hdr_on})
+
+            # Cross-domain HTTP 302 redirect MUST strip x-hwid and x-device-* headers!
+            redir = fetcher._SafeRedirectHandler()
+            orig_req = urllib.request.Request("https://happ.example.com/sub/1", headers=hdr_on)
+            cross_req = redir.redirect_request(
+                orig_req, None, 302, "Found", {}, "https://foreign-cdn.otherdomain.net/payload.txt"
+            )
+            assert cross_req is not None
+            cross_hdr_keys = {k.lower() for k, _ in cross_req.header_items()}
+            for forbidden in ("x-hwid", "x-device-os", "x-ver-os", "x-device-model"):
+                self.assertNotIn(forbidden, cross_hdr_keys, f"Redirect leaked {forbidden} to foreign domain!")
+
+            # Same-domain HTTP 302 redirect preserves x-hwid for Happ panel canonicalization
+            same_req = redir.redirect_request(
+                orig_req, None, 302, "Found", {}, "https://happ.example.com/v2/sub/1"
+            )
+            assert same_req is not None
+            same_hdr_keys = {k.lower() for k, _ in same_req.header_items()}
+            self.assertIn("x-hwid", same_hdr_keys)
+
+            # End-to-end header audit across Happ, NekoBox, and Auto sources
+            observed_requests = []
+            neko_payload = (ROOT / "tests" / "fixtures" / "nekobox_base64.txt").read_bytes()
+            happ_payload = (ROOT / "tests" / "fixtures" / "happ_xray_pinned.json").read_bytes()
+            hwid_stub = (ROOT / "tests" / "fixtures" / "happ_hwid_notice.txt").read_bytes()
+
+            def fake_fetch_raw(url, *, send_hwid=False, user_agent_override=None, **kwargs):
+                hdrs = fetcher.build_subscription_headers(
+                    state_dir=tmp, user_agent_override=user_agent_override, send_hwid=send_hwid
+                )
+                observed_requests.append((url, dict(hdrs)))
+                if "neko.example.net" in url:
+                    return neko_payload, {}
+                if "happ.example.com" in url:
+                    return happ_payload, {}
+                if "thirdparty.example.io" in url:
+                    # First attempt has no HWID -> return regular URI list without ever needing HWID
+                    return neko_payload, {}
+                if "auto-happ.example.org" in url:
+                    # Challenge without HWID -> stub notice; retry WITH HWID on same host -> real payload
+                    if not send_hwid:
+                        return hwid_stub, {"x-hwid-required": "true"}
+                    return happ_payload, {}
+                raise AssertionError(f"Unexpected URL {url}")
+
+            res_neko = fetch_and_parse_source(neko_src, fetch_fn=fake_fetch_raw, state_dir=tmp)
+            self.assertEqual(len(res_neko["nodes"]), 7)
+            neko_hdrs = [h for u, h in observed_requests if "neko.example.net" in u]
+            self.assertEqual(len(neko_hdrs), 1)
+            self.assertNotIn("x-hwid", {k.lower() for k in neko_hdrs[0]})
+            # NekoBox User-Agent must NEVER request Clash YAML
+            self.assertNotIn("clash", neko_hdrs[0]["User-Agent"].lower())
+
+            res_auto_plain = fetch_and_parse_source(auto_src, fetch_fn=fake_fetch_raw, state_dir=tmp)
+            self.assertEqual(len(res_auto_plain["nodes"]), 7)
+            auto_plain_hdrs = [h for u, h in observed_requests if "thirdparty.example.io" in u]
+            self.assertFalse(any("x-hwid" in {k.lower() for k in h} for h in auto_plain_hdrs))
+
+            auto_happ_src = SubscriptionSource(
+                name="autohapp", url="https://auto-happ.example.org/sub", profile="auto", hwid="auto"
+            )
+            res_auto_happ = fetch_and_parse_source(auto_happ_src, fetch_fn=fake_fetch_raw, state_dir=tmp)
+            self.assertEqual(len(res_auto_happ["nodes"]), 4)
+            ah_hdrs = [h for u, h in observed_requests if "auto-happ.example.org" in u]
+            self.assertNotIn("x-hwid", {k.lower() for k in ah_hdrs[0]})
+            self.assertIn("x-hwid", {k.lower() for k in ah_hdrs[-1]})
+
+    def test_w22_per_source_pinned_tls_compat_and_allow_insecure_isolation(self):
+        from ubuntu_vpn.sources import SubscriptionSource, fetch_and_parse_source
+
+        happ_payload = (ROOT / "tests" / "fixtures" / "happ_xray_pinned.json").read_bytes()
+        unpinned_uri = (
+            b"vless://44444444-4444-4444-8444-444444444405@unpinned.example.com:443"
+            b"?security=tls&allowInsecure=1&sni=unpinned.example.com#Unpinned-Node\n"
+        )
+
+        def fake_fetch(url, **kwargs):
+            if "://pinned." in url:
+                return happ_payload, {}
+            return unpinned_uri, {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_compat_on = SubscriptionSource(
+                name="s1", url="https://pinned.example.com/1", profile="happ", hwid="on", pinned_tls_compat=True
+            )
+            src_compat_off = SubscriptionSource(
+                name="s2", url="https://pinned.example.com/2", profile="nekobox", hwid="off", pinned_tls_compat=False
+            )
+            r_on = fetch_and_parse_source(src_compat_on, fetch_fn=fake_fetch, state_dir=tmp)
+            r_off = fetch_and_parse_source(src_compat_off, fetch_fn=fake_fetch, state_dir=tmp)
+            self.assertEqual(len(r_on["nodes"]), 4)
+            self.assertEqual(len(r_off["nodes"]), 2)
+            self.assertEqual(r_off["stats"]["skipped_insecure"], 2)
+
+            src_strict = SubscriptionSource(
+                name="s3", url="https://unpinned.example.com/1", profile="nekobox", hwid="off", allow_insecure=False
+            )
+            src_loose = SubscriptionSource(
+                name="s4", url="https://unpinned.example.com/2", profile="nekobox", hwid="off", allow_insecure=True
+            )
+            self.assertEqual(len(fetch_and_parse_source(src_strict, fetch_fn=fake_fetch, state_dir=tmp)["nodes"]), 0)
+            self.assertEqual(len(fetch_and_parse_source(src_loose, fetch_fn=fake_fetch, state_dir=tmp)["nodes"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

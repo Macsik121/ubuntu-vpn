@@ -158,13 +158,20 @@ run_diag_collection() {
     # [2/7] OS Adapters, Coexistence & Port Conflicts
     # --------------------------------------------------------------------------
     section "[2/7] OS Adapters, Coexistence & Port Conflicts"
-    info "InitAdapter=$(detect_init_backend) | DnsAdapter=$(detect_dns_backend) | FirewallAdapter=$(detect_fw_backend || echo none) | NotifyAdapter=$(detect_notify_backend)"
+    local init_b dns_b fw_b notify_b
+    init_b="$(detect_init_backend)"
+    dns_b="$(detect_dns_backend)"
+    fw_b="$(detect_fw_backend || true)"
+    notify_b="$(detect_notify_backend)"
+    info "InitAdapter=${init_b} | DnsAdapter=${dns_b} | FirewallAdapter=${fw_b:-none} | NotifyAdapter=${notify_b}"
 
-    local BRIDGES
+    local BRIDGES _bln
     BRIDGES="$(detect_docker_bridges || true)"
     if [[ -n "$BRIDGES" ]]; then
         info "Docker/Podman bridges detected:"
-        printf '%s\n' "$BRIDGES" | sed 's/^/    - /'
+        while IFS= read -r _bln; do
+            [[ -n "$_bln" ]] && printf '    - %s\n' "$_bln"
+        done <<< "$BRIDGES"
     else
         info "No Docker/Podman bridges detected"
     fi
@@ -172,7 +179,7 @@ run_diag_collection() {
     local FOREIGN
     FOREIGN="$(detect_foreign_vpns || true)"
     if [[ -n "$FOREIGN" ]]; then
-        warn "Foreign VPN interfaces detected: $(echo "$FOREIGN" | tr '\n' ' ')"
+        warn "Foreign VPN interfaces detected: ${FOREIGN//$'\n'/ }"
     else
         pass "No conflicting foreign VPN interfaces detected"
     fi
@@ -181,7 +188,9 @@ run_diag_collection() {
     PROXIES="$(detect_system_proxies || true)"
     if [[ -n "$PROXIES" ]]; then
         warn "Pre-existing system proxy detected (bypassed internally by host-vpn):"
-        printf '%s\n' "$PROXIES" | sed 's/^/    - /'
+        while IFS= read -r _bln; do
+            [[ -n "$_bln" ]] && printf '    - %s\n' "$_bln"
+        done <<< "$PROXIES"
     else
         pass "No conflicting system proxy env/DE variables detected"
     fi
@@ -189,10 +198,10 @@ run_diag_collection() {
     local CONFLICTS
     CONFLICTS="$(detect_port_conflicts "$CLASH_PORT" "$STATUS_PORT" "$MIXED_PORT" "$DNS_LISTEN_PORT" || true)"
     if [[ -n "$CONFLICTS" ]]; then
-        if [[ "$(id -u)" -ne 0 && "$SB_RUNNING" -eq 1 && "$CONFLICTS" != *":"* ]]; then
+        if [[ "$EUID" -ne 0 && "$SB_RUNNING" -eq 1 && "$CONFLICTS" != *":"* ]]; then
             info "Loopback ports (${CONFLICTS//$'\n'/ }) bound by root daemons (run with sudo to verify PID ownership)"
         else
-            fail "Foreign port conflicts on host-vpn loopback ports: $(echo "$CONFLICTS" | tr '\n' ' ')"
+            fail "Foreign port conflicts on host-vpn loopback ports: ${CONFLICTS//$'\n'/ }"
         fi
     else
         pass "Control loopback ports (${CLASH_PORT}, ${STATUS_PORT}, ${MIXED_PORT}, ${DNS_LISTEN_PORT}) free of foreign conflicts"
@@ -202,10 +211,15 @@ run_diag_collection() {
     # [3/7] Routing, fwmark 0xff, Kill-Switch Chains & DNS Config
     # --------------------------------------------------------------------------
     section "[3/7] Routing, fwmark 0xff, Kill-Switch & DNS Config"
+    local IP4_ROUTES="" IP4_RULES=""
     if command -v ip >/dev/null 2>&1; then
+        IP4_ROUTES="$(ip -4 route show 2>/dev/null || true)"
+        IP4_RULES="$(ip rule show 2>/dev/null || true)"
         info "Default IPv4 routes:"
-        ip -4 route show default 2>/dev/null | sed 's/^/    /' || true
-        if ip rule show 2>/dev/null | grep -Eq 'fwmark (0xff|255)'; then
+        while IFS= read -r _bln; do
+            [[ "$_bln" == default* ]] && printf '    %s\n' "$_bln"
+        done <<< "$IP4_ROUTES"
+        if [[ "$IP4_RULES" =~ fwmark[[:space:]]+(0xff|255) ]]; then
             pass "Policy routing rule for fwmark 0xff -> main is active"
         elif [[ "$MODE" == "strict" || "$MODE" == "fallback" ]]; then
             fail "Missing ip rule for fwmark 0xff lookup main"
@@ -240,7 +254,11 @@ run_diag_collection() {
     fi
 
     if [[ -r /etc/resolv.conf ]]; then
-        info "/etc/resolv.conf nameservers: $(grep -E '^nameserver' /etc/resolv.conf | tr '\n' ' ' || echo none)"
+        local _ns_list="" _rln
+        while IFS= read -r _rln; do
+            [[ "$_rln" =~ ^[[:space:]]*nameserver[[:space:]]+ ]] && _ns_list+="${_rln} "
+        done < /etc/resolv.conf
+        info "/etc/resolv.conf nameservers: ${_ns_list:-none}"
     fi
 
     if [[ -n "$BRIDGES" && -r /proc/sys/net/ipv4/conf/all/rp_filter ]]; then
@@ -272,6 +290,7 @@ run_diag_collection() {
         for dom in "${DIG_TARGETS[@]}"; do
             (
                 dig +short +time=2 +tries=1 "$dom" A > "${TMP_WORK}/dig_${idx}.out" 2>&1 || true
+                grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' "${TMP_WORK}/dig_${idx}.out" > "${TMP_WORK}/dig_${idx}.ans" 2>/dev/null || true
             ) &
             idx=$((idx + 1))
         done
@@ -308,6 +327,17 @@ run_diag_collection() {
         done
     fi
 
+    if command -v ip >/dev/null 2>&1; then
+        (
+            {
+                echo "--- ip -6 route show ---"
+                ip -6 route show 2>/dev/null || true
+                echo "--- ip -6 rule show ---"
+                ip -6 rule show 2>/dev/null || true
+            } > "${TMP_WORK}/ip6_snap.out"
+        ) &
+    fi
+
     if command -v journalctl >/dev/null 2>&1; then
         local u_idx=0 u_name
         for u_name in \
@@ -329,8 +359,9 @@ run_diag_collection() {
     local HTTPS_OK_COUNT=0
     idx=0
     for url in "${HTTPS_TARGETS[@]}"; do
-        local out code elapsed
-        out="$(cat "${TMP_WORK}/https_${idx}.out" 2>/dev/null || echo "000 0s")"
+        local out="000 0s" code elapsed
+        [[ -r "${TMP_WORK}/https_${idx}.out" ]] && out="$(< "${TMP_WORK}/https_${idx}.out")"
+        out="${out:-000 0s}"
         code="${out%% *}"
         elapsed="${out#* }"
         if [[ "$code" =~ ^(200|204|301|302)$ ]]; then
@@ -383,21 +414,21 @@ run_diag_collection() {
     if command -v dig >/dev/null 2>&1; then
         idx=0
         for dom in "${DIG_TARGETS[@]}"; do
-            local raw_dig ans err_hint
-            raw_dig="$(cat "${TMP_WORK}/dig_${idx}.out" 2>/dev/null || true)"
-            ans="$(printf '%s\n' "$raw_dig" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 3 | tr '\n' ' ' || true)"
-            if [[ -n "$ans" ]]; then
+            local raw_dig="" ans=""
+            [[ -r "${TMP_WORK}/dig_${idx}.out" ]] && raw_dig="$(< "${TMP_WORK}/dig_${idx}.out")"
+            [[ -r "${TMP_WORK}/dig_${idx}.ans" ]] && ans="$(< "${TMP_WORK}/dig_${idx}.ans")"
+            ans="${ans//$'\n'/ }"
+            if [[ -n "${ans// /}" ]]; then
                 pass "dig ${dom} -> ${ans}"
             else
-                err_hint="$(printf '%s\n' "$raw_dig" | head -n 2 | tr '\n' ' ')"
-                fail "dig ${dom} returned no A records (${err_hint:-timeout})"
+                fail "dig ${dom} returned no A records (${raw_dig//$'\n'/ })"
             fi
             idx=$((idx + 1))
         done
 
-        local leak_out
-        leak_out="$(cat "${TMP_WORK}/dig_leak.out" 2>/dev/null || true)"
-        if grep -q 'ANSWER SECTION' <<< "$leak_out"; then
+        local leak_out=""
+        [[ -r "${TMP_WORK}/dig_leak.out" ]] && leak_out="$(< "${TMP_WORK}/dig_leak.out")"
+        if [[ "$leak_out" == *"ANSWER SECTION"* ]]; then
             info "dig @8.8.8.8 answered (in strict mode transparently intercepted by sing-box dns-in :${DNS_LISTEN_PORT} -> DoH)"
         elif [[ "$MODE" == "strict" ]]; then
             pass "dig @8.8.8.8 blocked directly by strict kill-switch (zero cleartext ISP DNS leak)"
@@ -421,19 +452,29 @@ run_diag_collection() {
     # [6/7] Exit IP (curl https://ipinfo.io/json) & IPv6 Leak Test
     # --------------------------------------------------------------------------
     section "[6/7] Exit IP (curl https://ipinfo.io/json) & IPv6 Leak Check"
-    local ip_state
-    ip_state="$(cat "${TMP_WORK}/ipinfo.state" 2>/dev/null || echo "fail")"
+    local ip_state="fail"
+    [[ -r "${TMP_WORK}/ipinfo.state" ]] && ip_state="$(< "${TMP_WORK}/ipinfo.state")"
+    ip_state="${ip_state//$'\n'/}"
     if [[ "$ip_state" == "ok" ]]; then
         pass "curl https://ipinfo.io/json succeeded:"
-        sed 's/^/    /' "${TMP_WORK}/ipinfo.ok" 2>/dev/null || true
+        if [[ -r "${TMP_WORK}/ipinfo.ok" ]]; then
+            while IFS= read -r _bln || [[ -n "$_bln" ]]; do
+                printf '    %s\n' "$_bln"
+            done < "${TMP_WORK}/ipinfo.ok"
+        fi
     elif [[ "$ip_state" == "fallback" ]]; then
-        pass "Fallback GeoIP (api.ip.sb) succeeded: $(cat "${TMP_WORK}/ipsb.ok" 2>/dev/null || true)"
+        local _ipsb=""
+        [[ -r "${TMP_WORK}/ipsb.ok" ]] && _ipsb="$(< "${TMP_WORK}/ipsb.ok")"
+        pass "Fallback GeoIP (api.ip.sb) succeeded: ${_ipsb}"
     else
-        fail "Both ipinfo.io/json and fallback GeoIP failed ($(tr '\n' ' ' < "${TMP_WORK}/ipinfo.err" 2>/dev/null || echo 'unreachable'))"
+        local _iperr="unreachable"
+        [[ -r "${TMP_WORK}/ipinfo.err" ]] && _iperr="$(< "${TMP_WORK}/ipinfo.err")"
+        fail "Both ipinfo.io/json and fallback GeoIP failed (${_iperr//$'\n'/ })"
     fi
 
-    local v6_ip
-    v6_ip="$(tr -d '[:space:]' < "${TMP_WORK}/v6.out" 2>/dev/null || true)"
+    local v6_ip=""
+    [[ -r "${TMP_WORK}/v6.out" ]] && v6_ip="$(< "${TMP_WORK}/v6.out")"
+    v6_ip="${v6_ip//[[:space:]]/}"
     if [[ -n "$v6_ip" && "$v6_ip" == *:* ]]; then
         if [[ "$MODE" == "strict" ]]; then
             fail "IPv6 LEAK DETECTED! Public IPv6 returned in strict mode: ${v6_ip}"
@@ -459,10 +500,17 @@ run_diag_collection() {
     if [[ -r "${LOG_DIR}/sing-box.log" ]]; then
         info "Recent sing-box warnings/errors (${LOG_DIR}/sing-box.log):"
         grep -E 'WARN|ERROR|FATAL' "${LOG_DIR}/sing-box.log" | tail -n 8 | sed 's/^/    /' || true
-    elif command -v journalctl >/dev/null 2>&1; then
+    elif [[ -r "${TMP_WORK}/jctl_0.out" ]]; then
         info "Recent devinfra-sing-box.service warnings/errors (journald):"
-        journalctl -u "${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}" -n 60 --no-pager 2>/dev/null \
-            | grep -E 'WARN|ERROR|FATAL' | tail -n 8 | sed 's/^/    /' || true
+        local _j0 _ew_cnt=0
+        _j0="$(< "${TMP_WORK}/jctl_0.out")"
+        while IFS= read -r _bln; do
+            if [[ "$_bln" =~ WARN|ERROR|FATAL ]]; then
+                printf '    %s\n' "$_bln"
+                _ew_cnt=$((_ew_cnt + 1))
+                (( _ew_cnt >= 8 )) && break
+            fi
+        done <<< "$_j0"
     fi
 
     echo ""
@@ -497,13 +545,12 @@ run_diag_collection() {
     section "[Appendix C] Routing Tables & DEVINFRA_* Firewall Chains"
     if command -v ip >/dev/null 2>&1; then
         echo "--- ip -4 route show ---"
-        ip -4 route show 2>/dev/null || true
-        echo "--- ip -6 route show ---"
-        ip -6 route show 2>/dev/null || true
+        printf '%s\n' "$IP4_ROUTES"
         echo "--- ip rule show ---"
-        ip rule show 2>/dev/null || true
-        echo "--- ip -6 rule show ---"
-        ip -6 rule show 2>/dev/null || true
+        printf '%s\n' "$IP4_RULES"
+        if [[ -r "${TMP_WORK}/ip6_snap.out" ]]; then
+            printf '%s\n' "$(< "${TMP_WORK}/ip6_snap.out")"
+        fi
     fi
 
     if [[ -n "$IPT_BIN" && "$(id -u)" -eq 0 ]]; then

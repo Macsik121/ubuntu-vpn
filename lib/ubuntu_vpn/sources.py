@@ -15,10 +15,12 @@ import os
 import re
 import stat
 import time
-from typing import Any, Dict, List, Mapping, Optional
+import urllib.parse
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ubuntu_vpn import SCHEMA_VERSION
 from ubuntu_vpn.config import (
+    DEFAULT_SUB_USER_AGENT,
     ETC_DIR,
     RUN_VPN_DIR,
     STATE_DIR,
@@ -26,8 +28,14 @@ from ubuntu_vpn.config import (
     log,
     write_secure_json,
 )
-from ubuntu_vpn.fetcher import normalize_subscription_url
+from ubuntu_vpn.fetcher import (
+    FALLBACK_SUB_USER_AGENTS,
+    detect_hwid_panel_notice,
+    fetch_subscription_with_meta,
+    normalize_subscription_url,
+)
 from ubuntu_vpn.locking import LockTimeoutError, acquire_metrics_lock
+from ubuntu_vpn.parsers import parse_subscription_payload
 
 VALID_PROFILES = ("auto", "happ", "nekobox", "singbox", "xray")
 SOURCES_CONF_FILENAME = "subscriptions.conf"
@@ -375,3 +383,204 @@ def save_sources_cache(
             os.replace(tmp, path)
     except (OSError, LockTimeoutError):
         pass
+
+
+PROFILE_USER_AGENTS: Dict[str, Tuple[str, ...]] = {
+    "happ": ("Happ/2.4.0", "Happ/3.7.0", "sing-box/1.12.8", "v2rayNG/1.10.0"),
+    # Never include 'Clash' or 'Mihomo' in NekoBox UAs so panels serve URIs/JSON instead of Clash YAML
+    "nekobox": ("NekoBox/1.3.4", "v2rayNG/1.10.0", "sing-box/1.12.8", "HiddifyNext/2.5.7"),
+    "singbox": ("sing-box/1.12.8", "v2rayNG/1.10.0", "HiddifyNext/2.5.7"),
+    "xray": ("v2rayNG/1.10.0", "sing-box/1.12.8", "Happ/2.4.0"),
+    "auto": ("sing-box/1.12.8", "v2rayNG/1.10.0", "HiddifyNext/2.5.7"),
+}
+
+
+def source_sends_hwid_initially(source: SubscriptionSource) -> bool:
+    """
+    Red Line #5: x-hwid / x-device-* headers are sent initially ONLY when `hwid == "on"`
+    or `profile == "happ"`. NEVER sent to `nekobox`, `singbox`, `xray` (with `hwid != "on"`),
+    or untrusted `auto` sources on first contact.
+    """
+    if source.hwid == "off":
+        return False
+    if source.hwid == "on" or source.profile == "happ":
+        return True
+    return False
+
+
+def source_allows_hwid_upgrade(source: SubscriptionSource) -> bool:
+    """Allow HWID retry ONLY for `profile=auto` with `hwid=auto` after an explicit Happ challenge."""
+    return source.profile == "auto" and source.hwid == "auto"
+
+
+def build_source_ua_candidates(
+    source: SubscriptionSource,
+    cached_ua: str = "",
+) -> Tuple[str, ...]:
+    if source.user_agent and not source.is_legacy_single:
+        return (source.user_agent,)
+
+    ordered: List[str] = []
+    if cached_ua:
+        ordered.append(cached_ua)
+
+    if source.is_legacy_single:
+        primary = source.user_agent or DEFAULT_SUB_USER_AGENT
+        if primary not in ordered:
+            ordered.append(primary)
+        if not source.user_agent or source.user_agent == DEFAULT_SUB_USER_AGENT:
+            for alt in FALLBACK_SUB_USER_AGENTS:
+                if alt not in ordered:
+                    ordered.append(alt)
+        return tuple(ordered)
+
+    for ua in PROFILE_USER_AGENTS.get(source.profile, PROFILE_USER_AGENTS["auto"]):
+        if ua not in ordered:
+            ordered.append(ua)
+    return tuple(ordered)
+
+
+def source_state_key(source: SubscriptionSource) -> str:
+    host = (urllib.parse.urlsplit(source.url).hostname or "").strip().lower()
+    return f"{source.name}:{host}" if host else source.name
+
+
+def _response_signals_happ_hwid_challenge(
+    resp_headers: Mapping[str, str],
+    uris: List[str],
+    payload_fmt: str,
+) -> bool:
+    for hk in resp_headers:
+        if hk.lower().startswith("x-hwid"):
+            return True
+    if payload_fmt == "happ-encrypted":
+        return True
+    notice = detect_hwid_panel_notice(uris)
+    if notice and re.search(r"(hwid|устройств|device)", notice, re.IGNORECASE):
+        return True
+    return False
+
+
+def fetch_and_parse_source(
+    source: SubscriptionSource,
+    *,
+    use_fwmark: bool = False,
+    upstream_proxy_url: str = "",
+    node_filter: str = "",
+    node_exclude: str = "",
+    protocol_order: Optional[List[str]] = None,
+    cached_ua: str = "",
+    state_dir: Optional[str] = None,
+    fetch_fn: Optional[Callable[..., Tuple[bytes, Dict[str, str]]]] = None,
+) -> Dict[str, Any]:
+    """
+    Fetch and parse a single SubscriptionSource enforcing its per-source profile,
+    strict HWID isolation, pinned-TLS compatibility, and User-Agent fallback matrix.
+    """
+    _ = state_dir
+    do_fetch = fetch_fn or fetch_subscription_with_meta
+    send_hwid = source_sends_hwid_initially(source)
+    ua_candidates = build_source_ua_candidates(source, cached_ua=cached_ua)
+
+    last_raw = b""
+    last_headers: Dict[str, str] = {}
+    last_nodes: List[Dict[str, Any]] = []
+    last_stats: Dict[str, int] = {}
+    last_uris: List[str] = []
+    last_fmt = "empty"
+    winning_ua = ua_candidates[0] if ua_candidates else DEFAULT_SUB_USER_AGENT
+    first_exc: Optional[Exception] = None
+
+    for idx, ua in enumerate(ua_candidates):
+        try:
+            raw_bytes, resp_hdrs = do_fetch(
+                source.url,
+                use_fwmark=use_fwmark,
+                upstream_proxy_url=upstream_proxy_url,
+                user_agent_override=ua,
+                send_hwid=send_hwid,
+            )
+        except Exception as exc:
+            if idx == 0:
+                first_exc = exc
+                # Network/HTTP transport failure on initial request should fail fast for caller retry/fallback
+                raise
+            continue
+
+        nodes, stats, uris, fmt = parse_subscription_payload(
+            raw_bytes,
+            allow_insecure=source.allow_insecure,
+            node_filter=node_filter,
+            node_exclude=node_exclude,
+            protocol_order=protocol_order,
+            max_nodes=0,
+            allow_pinned_tls_compat=source.pinned_tls_compat,
+        )
+        last_raw, last_headers, last_nodes, last_stats, last_uris, last_fmt, winning_ua = (
+            raw_bytes,
+            resp_hdrs,
+            nodes,
+            stats,
+            uris,
+            fmt,
+            ua,
+        )
+        if nodes:
+            break
+
+        # Auto profile HWID challenge upgrade: ONLY if initial non-HWID response explicitly signals Happ HWID
+        if idx == 0 and not send_hwid and source_allows_hwid_upgrade(source):
+            if _response_signals_happ_hwid_challenge(resp_hdrs, uris, fmt):
+                for happ_ua in ("Happ/2.4.0", "Happ/3.7.0"):
+                    try:
+                        hw_bytes, hw_hdrs = do_fetch(
+                            source.url,
+                            use_fwmark=use_fwmark,
+                            upstream_proxy_url=upstream_proxy_url,
+                            user_agent_override=happ_ua,
+                            send_hwid=True,
+                        )
+                    except Exception:
+                        continue
+                    hw_nodes, hw_stats, hw_uris, hw_fmt = parse_subscription_payload(
+                        hw_bytes,
+                        allow_insecure=source.allow_insecure,
+                        node_filter=node_filter,
+                        node_exclude=node_exclude,
+                        protocol_order=protocol_order,
+                        max_nodes=0,
+                        allow_pinned_tls_compat=source.pinned_tls_compat,
+                    )
+                    last_raw, last_headers, last_nodes, last_stats, last_uris, last_fmt, winning_ua = (
+                        hw_bytes,
+                        hw_hdrs,
+                        hw_nodes,
+                        hw_stats,
+                        hw_uris,
+                        hw_fmt,
+                        happ_ua,
+                    )
+                    if hw_nodes:
+                        send_hwid = True
+                        break
+                if last_nodes:
+                    break
+
+    if first_exc is not None and not last_raw:
+        raise first_exc
+
+    for node in last_nodes:
+        node["source"] = source.name
+
+    return {
+        "source": source.name,
+        "profile": source.profile,
+        "hwid_sent": send_hwid,
+        "nodes": last_nodes,
+        "stats": last_stats,
+        "uris": last_uris,
+        "format": last_fmt,
+        "winning_ua": winning_ua,
+        "raw_bytes": last_raw,
+        "resp_headers": last_headers,
+    }

@@ -475,15 +475,16 @@ detect_docker_bridges() {
     fi
     [[ -n "$ip_output" ]] || return 0
 
-    local line iface cidr
-    while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        iface="$(awk '{print $2}' <<< "$line")"
+    local _idx iface rest
+    while read -r _idx iface rest; do
+        [[ -n "${iface:-}" ]] || continue
+        iface="${iface%:}"
         iface="${iface%%@*}"
         case "$iface" in
             docker0|br-*|podman*|cni*|virbr*)
-                cidr="$(awk '{for(i=1;i<=NF;i++) if($i=="inet"){print $(i+1); exit}}' <<< "$line")"
-                [[ -n "$cidr" ]] && printf '%s %s\n' "$iface" "$cidr"
+                if [[ "$rest" =~ (^|[[:space:]])inet[[:space:]]+([^[:space:]]+) ]]; then
+                    printf '%s %s\n' "$iface" "${BASH_REMATCH[2]}"
+                fi
                 ;;
         esac
     done <<< "$ip_output"
@@ -499,10 +500,10 @@ detect_foreign_vpns() {
     fi
     [[ -n "$link_output" ]] || return 0
 
-    local line iface
-    while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        iface="$(awk -F': ' '{print $2}' <<< "$line")"
+    local _idx iface _rest
+    while IFS=':' read -r _idx iface _rest; do
+        iface="${iface#"${iface%%[![:space:]]*}"}"
+        iface="${iface%"${iface##*[![:space:]]}"}"
         iface="${iface%%@*}"
         [[ -n "$iface" && "$iface" != "$tun_iface" ]] || continue
         case "$iface" in
@@ -567,21 +568,18 @@ detect_port_conflicts() {
     [[ -n "$ss_out" ]] || return 0
 
     local wanted=" ${ports[*]} "
-    local line local_addr lport proc_field proc_name proc_pid cmdline
+    local _c1 _c2 _c3 _c4 local_addr _c6 proc_field lport proc_name proc_pid cmdline
     local -A seen_ports=()
 
-    while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        local_addr="$(awk '{print $5}' <<< "$line")"
-        [[ "$local_addr" == *:* ]] || continue
+    while read -r _c1 _c2 _c3 _c4 local_addr _c6 proc_field; do
+        [[ -n "${local_addr:-}" && "$local_addr" == *:* ]] || continue
         lport="${local_addr##*:}"
         [[ "$lport" =~ ^[0-9]+$ ]] || continue
         [[ "$wanted" == *" ${lport} "* ]] || continue
 
-        proc_field="$(awk '{for(i=7;i<=NF;i++) printf "%s ", $i}' <<< "$line")"
         proc_name=""
         proc_pid=""
-        if [[ "$proc_field" =~ \(\(\"([^\"]+)\",pid=([0-9]+) ]]; then
+        if [[ "${proc_field:-}" =~ \(\(\"([^\"]+)\",pid=([0-9]+) ]]; then
             proc_name="${BASH_REMATCH[1]}"
             proc_pid="${BASH_REMATCH[2]}"
         fi

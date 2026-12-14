@@ -214,6 +214,7 @@ class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     max_redirections = 5
+    _HWID_HEADERS_LOWER = {"x-hwid", "x-device-os", "x-ver-os", "x-device-model"}
 
     def redirect_request(
         self,
@@ -227,9 +228,17 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         parsed = urllib.parse.urlsplit(newurl)
         if parsed.scheme not in {"http", "https"}:
             raise ValueError(f"Blocked redirect to unsupported scheme: {parsed.scheme}")
-        if is_ssrf_host(parsed.hostname or ""):
+        new_host = (parsed.hostname or "").strip().lower()
+        if is_ssrf_host(new_host):
             raise ValueError("Blocked redirect to local or private address")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            orig_host = (urllib.parse.urlsplit(req.full_url).hostname or "").strip().lower()
+            if orig_host and new_host != orig_host:
+                for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                    for k in [hk for hk in list(hdr_dict.keys()) if hk.lower() in self._HWID_HEADERS_LOWER]:
+                        hdr_dict.pop(k, None)
+        return new_req
 
 
 class _MarkedHTTPConnection(http.client.HTTPConnection):
@@ -507,17 +516,21 @@ FALLBACK_SUB_USER_AGENTS: Tuple[str, ...] = (
 def build_subscription_headers(
     state_dir: Optional[str] = None,
     user_agent_override: Optional[str] = None,
+    send_hwid: Optional[bool] = None,
 ) -> Dict[str, str]:
     """
-    Build HTTP request headers compatible with both standard subscriptions and
-    Happ / Remnawave HWID-enforced subscription panels (`x-hwid`, `x-device-os`, etc.).
+    Build HTTP request headers with strict per-source HWID isolation:
+    - When `send_hwid` is explicitly False (e.g. `nekobox` / `hwid=off` / initial `auto`),
+      `x-hwid` and `x-device-*` headers are NEVER attached regardless of `VPN_SUB_SEND_HWID`.
+    - When `send_hwid` is None (legacy single-source callers), falls back to `VPN_SUB_SEND_HWID`.
     """
     ua = (user_agent_override or "").strip() or os.environ.get("VPN_SUB_USER_AGENT", "").strip() or DEFAULT_SUB_USER_AGENT
     headers: Dict[str, str] = {
         "User-Agent": ua,
         "Accept": "*/*",
     }
-    if is_truthy(os.environ.get("VPN_SUB_SEND_HWID", "1")):
+    effective_hwid = is_truthy(os.environ.get("VPN_SUB_SEND_HWID", "1")) if send_hwid is None else bool(send_hwid)
+    if effective_hwid:
         hwid = ensure_device_hwid(state_dir=state_dir)
         dev_os = os.environ.get("VPN_SUB_DEVICE_OS", "").strip() or "Linux"
         ver_os = os.environ.get("VPN_SUB_OS_VERSION", "").strip() or _detect_os_version()
@@ -550,14 +563,15 @@ def detect_hwid_panel_notice(uris: List[str]) -> Optional[str]:
     return None
 
 
-def fetch_subscription_bytes(
+def fetch_subscription_with_meta(
     url: str,
     max_bytes: int = MAX_SUB_BYTES,
     timeout: int = FETCH_TIMEOUT,
     use_fwmark: bool = False,
     upstream_proxy_url: str = "",
     user_agent_override: Optional[str] = None,
-) -> bytes:
+    send_hwid: Optional[bool] = None,
+) -> Tuple[bytes, Dict[str, str]]:
     url = normalize_subscription_url(url)
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in {"http", "https"}:
@@ -565,15 +579,16 @@ def fetch_subscription_bytes(
     if is_ssrf_host(parsed.hostname or ""):
         raise ValueError("Subscription URL points to a blocked local/private host")
 
-    headers = build_subscription_headers(state_dir=STATE_DIR, user_agent_override=user_agent_override)
+    headers = build_subscription_headers(
+        state_dir=STATE_DIR,
+        user_agent_override=user_agent_override,
+        send_hwid=send_hwid,
+    )
     req = urllib.request.Request(url, headers=headers)
     proxy_cfg = parse_upstream_proxy(upstream_proxy_url) if (upstream_proxy_url or "").strip() else None
     if proxy_cfg is not None:
-        # ST-4: explicitly configured VPN_UPSTREAM_PROXY is honored for corporate bootstrap,
-        # while ambient HTTP_PROXY/HTTPS_PROXY remain ignored via ProxyHandler({})
         opener = _build_upstream_opener(proxy_cfg, use_fwmark=use_fwmark)
     else:
-        # Explicit empty ProxyHandler({}) prevents inherited host HTTP_PROXY from hijacking fetches (D5)
         no_proxy = urllib.request.ProxyHandler({})
         opener = (
             urllib.request.build_opener(no_proxy, _MarkedHTTPHandler(), _MarkedHTTPSHandler(), _SafeRedirectHandler())
@@ -582,9 +597,15 @@ def fetch_subscription_bytes(
         )
     chunks: List[bytes] = []
     total = 0
+    lowered_headers: Dict[str, str] = {}
     with opener.open(req, timeout=timeout) as resp:
         resp_headers = getattr(resp, "headers", None)
         if resp_headers is not None:
+            try:
+                for hk, hv in resp_headers.items():
+                    lowered_headers[str(hk).lower()] = str(hv)
+            except Exception:
+                pass
             if is_truthy(resp_headers.get("x-hwid-max-devices-reached")):
                 log(
                     "WARNING: Panel reported x-hwid-max-devices-reached=true! "
@@ -603,4 +624,25 @@ def fetch_subscription_bytes(
             if total > max_bytes:
                 raise ValueError(f"Subscription payload exceeded {max_bytes} byte limit")
             chunks.append(chunk)
-    return b"".join(chunks)
+    return b"".join(chunks), lowered_headers
+
+
+def fetch_subscription_bytes(
+    url: str,
+    max_bytes: int = MAX_SUB_BYTES,
+    timeout: int = FETCH_TIMEOUT,
+    use_fwmark: bool = False,
+    upstream_proxy_url: str = "",
+    user_agent_override: Optional[str] = None,
+    send_hwid: Optional[bool] = None,
+) -> bytes:
+    raw_bytes, _ = fetch_subscription_with_meta(
+        url,
+        max_bytes=max_bytes,
+        timeout=timeout,
+        use_fwmark=use_fwmark,
+        upstream_proxy_url=upstream_proxy_url,
+        user_agent_override=user_agent_override,
+        send_hwid=send_hwid,
+    )
+    return raw_bytes
