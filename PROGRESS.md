@@ -1,7 +1,7 @@
 # `ubuntu-vpn` v3.0 — Autonomous Execution Tracker
 
 STATUS: IN_PROGRESS
-CURRENT_WAVE: Wave 1
+CURRENT_WAVE: Wave 2
 BASELINE: v2.1.4
 
 > **Правило для агента:** обновляй этот файл после каждого завершённого шага (`[ ]` → `[~]` → `[x]` или `[BLOCKED]`) перед `git commit`. Не переходи к следующей волне, пока все обязательные пункты текущей не отмечены `[x]` и `./scripts/verify-all.sh` не зелёный.
@@ -18,7 +18,7 @@ BASELINE: v2.1.4
 - [x] **W1.1** Ввести `lib/ubuntu_vpn/locking.py` (`fcntl.flock`: `/run/devinfra-vpn/ctl.lock` и `/run/devinfra-vpn/metrics.lock`) и перевести `bootstrap-allow` / `DEVINFRA_BS` на пакетный список хостов (единый revoke в `finally`) + тесты на отсутствие гонки.
 - [x] **W1.2** Выделить модули `lib/ubuntu_vpn/` (`config.py`, `redaction.py`, `fetcher.py`, `parsers/`, `builder.py`, `prober.py`, `reputation.py`, `catalog.py`, `cli.py`) по Strangler Fig с сохранением `lib/vpn-sub-updater.py` как совместимого shim-фасада (все старые тесты и `systemd`-юниты зелёные).
 - [x] **W1.3** Облегчить `lib/vpn-ctl.sh`: вынести встроенные `python3 - <<'PYEOF'` блоки в `ubuntu_vpn.cli`, оставив в Bash тонкий системный слой (`root`, `flock`, `iptables`, `ip`, `systemctl`, `resolvectl`).
-- [ ] **W1.4** Обновить `install.sh` и `uninstall.sh` для установки/удаления пакета `lib/ubuntu_vpn/` целиком (с очисткой устаревших файлов) + тесты на dry-run / staging install.
+- [x] **W1.4** Обновить `install.sh` и `uninstall.sh` для установки/удаления пакета `lib/ubuntu_vpn/` целиком (с очисткой устаревших файлов) + тесты на dry-run / staging install.
 
 ## Wave 2 (P0) — Первоклассная мультиподписка (Happ + NekoBox одновременно)
 - [ ] **W2.1** Реализовать Sources Registry (`/etc/devinfra-vpn/subscriptions.conf` и/или `VPN_SUBSCRIPTION_URLS`) с 100% обратной совместимостью со старым `VPN_SUBSCRIPTION_URL` (zero-config upgrade) и `schema_version` во всех JSON state-файлах.
@@ -55,6 +55,7 @@ BASELINE: v2.1.4
 | 2026-12-14 | W1.1 | PASS (PASS=7, WARN=0, FAIL=0; 47 tests, flock + batch bootstrap-allow) | wave1(w1.1) |
 | 2026-12-14 | W1.2 | PASS (PASS=7, WARN=0, FAIL=0; 50 tests, 13-module package + 105-line shim) | wave1(w1.2) |
 | 2026-12-14 | W1.3 | PASS (PASS=7, WARN=0, FAIL=0; 55 tests, 0 heredocs in vpn-ctl.sh) | wave1(w1.3) |
+| 2026-12-14 | W1.4 | PASS (PASS=7, WARN=0, FAIL=0; 57 tests, staging install/uninstall) | wave1(w1.4) |
 
 ## Blockers
 *(Пока нет. Заполняется только при срабатывании Circuit Breaker после 3 попыток.)*

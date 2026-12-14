@@ -75,9 +75,17 @@ echo "  host-vpn — Native Linux Host VPN Installer (sing-box ${SING_BOX_VERSIO
 echo "=================================================================="
 
 # 1. Preflight checks
-if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+ALLOW_STAGE_NONROOT=0
+if [[ "${VPN_INSTALL_ALLOW_NONROOT:-0}" == "1" && "$LIB_DIR" != "/usr/local/lib/devinfra-vpn" && "$ETC_DIR" != "/etc/devinfra-vpn" ]]; then
+    ALLOW_STAGE_NONROOT=1
+fi
+if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 && "$ALLOW_STAGE_NONROOT" -ne 1 ]]; then
     echo "[install] ERROR: Root privileges required. Run: sudo ./install.sh" >&2
     exit 1
+fi
+OWNER_ARGS=()
+if [[ "$(id -u)" -eq 0 ]]; then
+    OWNER_ARGS=(-o root -g root)
 fi
 
 ARCH_RAW="$(uname -m)"
@@ -134,7 +142,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo ""
     echo "[dry-run] Preflight complete. Planned targets:"
     echo "  - sing-box ${SING_BOX_VERSION} (${ARCH}, sha256=${EXPECTED_SHA:0:12}...) -> ${LIB_DIR}/sing-box"
-    echo "  - scripts & adapters -> ${LIB_DIR}/ + symlink ${BIN_DIR}/vpn-ctl"
+    echo "  - scripts, adapters & ubuntu_vpn package -> ${LIB_DIR}/ + symlink ${BIN_DIR}/vpn-ctl"
     echo "  - config template    -> ${ETC_DIR}/vpn.env (0600 root:root)"
     echo "  - Polkit policy      -> ${POLKIT_DIR}/io.devinfra.vpn.policy"
     echo "  - systemd units      -> ${SYSTEMD_DIR}/devinfra-vpn* (init=${INIT_BACKEND})"
@@ -143,13 +151,15 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 # 2. Create unprivileged vpnstatus service user (read-only status dashboard)
-if ! id -u vpnstatus >/dev/null 2>&1; then
-    useradd -r -s /usr/sbin/nologin -d /nonexistent vpnstatus 2>/dev/null \
-        || adduser -S -D -H -s /sbin/nologin vpnstatus 2>/dev/null || true
-fi
-# ST-G4: grant read-only journal access to vpnstatus if systemd-journal group exists
-if getent group systemd-journal >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
-    usermod -aG systemd-journal vpnstatus 2>/dev/null || true
+if [[ "$(id -u)" -eq 0 ]]; then
+    if ! id -u vpnstatus >/dev/null 2>&1; then
+        useradd -r -s /usr/sbin/nologin -d /nonexistent vpnstatus 2>/dev/null \
+            || adduser -S -D -H -s /sbin/nologin vpnstatus 2>/dev/null || true
+    fi
+    # ST-G4: grant read-only journal access to vpnstatus if systemd-journal group exists
+    if getent group systemd-journal >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
+        usermod -aG systemd-journal vpnstatus 2>/dev/null || true
+    fi
 fi
 
 # 3. Create FHS directories with least-privilege permissions
@@ -235,32 +245,47 @@ install_singbox() {
     echo "${EXPECTED_SHA}  ${archive_path}" | sha256sum -c -
 
     tar -xzf "$archive_path" -C "$tmpdir"
-    install -m 0755 -o root -g root "${tmpdir}/sing-box-${SING_BOX_VERSION}-linux-${ARCH}/sing-box" "$target"
+    install -m 0755 "${OWNER_ARGS[@]}" "${tmpdir}/sing-box-${SING_BOX_VERSION}-linux-${ARCH}/sing-box" "$target"
     "$target" version
 }
 
 install_singbox
 
-# 5. Install library scripts & CLI symlinks
+# 5. Install library scripts, ubuntu_vpn Python package & CLI symlinks
 for f in adapters.sh vpn-ctl.sh vpn-watchdog.sh vpn-emergency-bypass.sh vpn-diag.sh; do
-    install -m 0755 -o root -g root "${SCRIPT_DIR}/lib/${f}" "${LIB_DIR}/${f}"
+    install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/lib/${f}" "${LIB_DIR}/${f}"
 done
 for f in vpn-sub-updater.py vpn-status-server.py; do
-    install -m 0755 -o root -g root "${SCRIPT_DIR}/lib/${f}" "${LIB_DIR}/${f}"
+    install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/lib/${f}" "${LIB_DIR}/${f}"
 done
+
+# Clean stale modules/__pycache__ from previous versions before installing ubuntu_vpn package
+rm -rf "${LIB_DIR}/ubuntu_vpn"
+while IFS= read -r -d '' pkg_dir; do
+    rel_dir="${pkg_dir#"${SCRIPT_DIR}/lib/"}"
+    [[ "$rel_dir" == *"__pycache__"* ]] && continue
+    install -d -m 0755 "${OWNER_ARGS[@]}" "${LIB_DIR}/${rel_dir}"
+done < <(find "${SCRIPT_DIR}/lib/ubuntu_vpn" -type d -print0)
+
+while IFS= read -r -d '' py_src; do
+    rel_py="${py_src#"${SCRIPT_DIR}/lib/"}"
+    py_mode="0644"
+    [[ -x "$py_src" ]] && py_mode="0755"
+    install -m "$py_mode" "${OWNER_ARGS[@]}" "$py_src" "${LIB_DIR}/${rel_py}"
+done < <(find "${SCRIPT_DIR}/lib/ubuntu_vpn" -type f -name '*.py' -not -path '*/__pycache__/*' -print0)
 
 ln -sfn "${LIB_DIR}/vpn-ctl.sh" "${BIN_DIR}/vpn-ctl"
 ln -sfn "${LIB_DIR}/vpn-diag.sh" "${BIN_DIR}/vpn-diag"
 
 # 6. Install configuration templates (never overwrite existing user vpn.env)
-install -m 0644 -o root -g root "${SCRIPT_DIR}/config/vpn.env.example" "${ETC_DIR}/vpn.env.example"
-install -m 0644 -o root -g root "${SCRIPT_DIR}/config/config.json.example" "${ETC_DIR}/config.json.example"
+install -m 0644 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/config/vpn.env.example" "${ETC_DIR}/vpn.env.example"
+install -m 0644 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/config/config.json.example" "${ETC_DIR}/config.json.example"
 if [[ ! -f "${ETC_DIR}/vpn.env" ]]; then
-    install -m 0600 -o root -g root "${SCRIPT_DIR}/config/vpn.env.example" "${ETC_DIR}/vpn.env"
+    install -m 0600 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/config/vpn.env.example" "${ETC_DIR}/vpn.env"
     echo "[install] Created ${ETC_DIR}/vpn.env (0600 root:root) — add your VPN_SUBSCRIPTION_URL before starting."
 else
     chmod 0600 "${ETC_DIR}/vpn.env"
-    chown root:root "${ETC_DIR}/vpn.env"
+    [[ "$(id -u)" -eq 0 ]] && chown root:root "${ETC_DIR}/vpn.env"
     if grep -qE '^[[:space:]]*VPN_DNS_LISTEN_PORT=["'\'']?5353["'\'']?([[:space:]]*(#.*)?)?$' "${ETC_DIR}/vpn.env"; then
         sed -i -E 's/^[[:space:]]*VPN_DNS_LISTEN_PORT=["'\'']?5353["'\'']?([[:space:]]*(#.*)?)?$/VPN_DNS_LISTEN_PORT=1053/' "${ETC_DIR}/vpn.env"
         echo "[install] Migrated legacy VPN_DNS_LISTEN_PORT=5353 -> 1053 in ${ETC_DIR}/vpn.env (avoids Avahi mDNS conflict)."
@@ -275,16 +300,16 @@ fi
 # 7. Install Polkit policy for password-protected pkexec emergency bypass (D3)
 if [[ -d "$(dirname "$POLKIT_DIR")" ]]; then
     install -d -m 0755 "$POLKIT_DIR"
-    install -m 0644 -o root -g root "${SCRIPT_DIR}/polkit/io.devinfra.vpn.policy" "${POLKIT_DIR}/io.devinfra.vpn.policy"
+    install -m 0644 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/polkit/io.devinfra.vpn.policy" "${POLKIT_DIR}/io.devinfra.vpn.policy"
 fi
 
 # 8. Install roaming & sleep hooks
 if [[ -d "$NM_HOOK_DIR" ]]; then
-    install -m 0755 -o root -g root "${SCRIPT_DIR}/hooks/90-devinfra-vpn" "${NM_HOOK_DIR}/90-devinfra-vpn"
+    install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/hooks/90-devinfra-vpn" "${NM_HOOK_DIR}/90-devinfra-vpn"
 fi
 if [[ -d "$(dirname "$SLEEP_HOOK_DIR")" ]]; then
     install -d -m 0755 "$SLEEP_HOOK_DIR"
-    install -m 0755 -o root -g root "${SCRIPT_DIR}/hooks/devinfra-vpn-sleep" "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep"
+    install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/hooks/devinfra-vpn-sleep" "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep"
 fi
 
 # 9. Install & optionally enable systemd units
@@ -297,7 +322,7 @@ if [[ "$INIT_BACKEND" == "systemd" && -d "$SYSTEMD_DIR" ]]; then
         devinfra-vpn-updater.timer \
         devinfra-vpn-watchdog.service \
         devinfra-vpn-status.service; do
-        install -m 0644 -o root -g root "${SCRIPT_DIR}/systemd/${unit}" "${SYSTEMD_DIR}/${unit}"
+        install -m 0644 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/systemd/${unit}" "${SYSTEMD_DIR}/${unit}"
     done
     systemctl daemon-reload
     if [[ "$NO_ENABLE" -eq 0 ]]; then
