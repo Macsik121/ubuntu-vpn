@@ -229,6 +229,10 @@ else
     fail "unittest suite failed"
 fi
 
+if [[ ! -x "${ROOT_DIR}/.tools/sing-box" && -x "${ROOT_DIR}/scripts/ensure-singbox.sh" ]]; then
+    "${ROOT_DIR}/scripts/ensure-singbox.sh" --offline-ok >/dev/null 2>&1 || true
+fi
+
 SING_BOX_BIN=""
 for cand in "${ROOT_DIR}/.tools/sing-box" "/usr/local/lib/devinfra-vpn/sing-box" "$(command -v sing-box 2>/dev/null || true)"; do
     if [[ -n "$cand" && -x "$cand" ]]; then

@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   verify:
-    name: Syntax, LF, unit tests & dry-run preflight
+    name: V2 Gate (LF, +x, ruff, shellcheck, unittest, sing-box 1.12.8 check)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,27 +27,31 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Check bash syntax & LF line endings
+      - name: Install ruff and verify shellcheck
         run: |
           set -euo pipefail
-          for f in install.sh uninstall.sh lib/*.sh hooks/*; do
-            bash -n "$f"
-            if grep -q $'\r' "$f"; then
-              echo "CRLF detected in $f" >&2
-              exit 1
-            fi
-          done
+          python3 -m pip install --upgrade ruff
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y shellcheck
+          fi
+          ruff --version
+          shellcheck --version | head -n 2
 
-      - name: Validate JSON config template & Python bytecode
-        run: |
-          set -euo pipefail
-          python3 -m json.tool config/config.json.example >/dev/null
-          python3 -m py_compile lib/vpn-sub-updater.py lib/vpn-status-server.py tests/*.py
+      - name: Cache pinned sing-box 1.12.8 binary
+        uses: actions/cache@v4
+        with:
+          path: .tools
+          key: sing-box-1.12.8-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Run unit test suite
-        run: python3 -m unittest discover -s tests -v
+      - name: Ensure pinned sing-box 1.12.8 (SHA256 verified)
+        run: ./scripts/ensure-singbox.sh
 
-      - name: Verify installer & uninstaller dry-run
+      - name: Run mandatory V2 verification gate (strict lint + real sing-box check)
+        env:
+          REQUIRE_SINGBOX_CHECK: "1"
+        run: ./scripts/verify-all.sh --strict-lint
+
+      - name: Verify installer, uninstaller & diagnostic dry-runs
         run: |
           set -euo pipefail
           bash install.sh --dry-run
