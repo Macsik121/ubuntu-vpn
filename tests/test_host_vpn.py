@@ -2142,11 +2142,13 @@ source "{HOST_VPN / 'lib' / 'vpn-watchdog.sh'}" --once >/dev/null 2>&1 || true
                 m_tcp.assert_not_called()
 
         # 6. Static invariants in vpn-ctl.sh: preflight before activate, parallel probe/metrics, fixed cmd_retest
+        #    (W1.3: parallel probe helpers moved from inline heredocs into lib/ubuntu_vpn/ctl.py)
         ctl_src = (HOST_VPN / "lib" / "vpn-ctl.sh").read_text(encoding="utf-8")
+        helpers_src = ctl_src + (HOST_VPN / "lib" / "ubuntu_vpn" / "ctl.py").read_text(encoding="utf-8")
         self.assertIn("--preflight", ctl_src)
         self.assertLess(ctl_src.index("--preflight"), ctl_src.index("--activate"))
-        self.assertIn("ThreadPoolExecutor(max_workers=2)", ctl_src)
-        self.assertIn("ThreadPoolExecutor(max_workers=3)", ctl_src)
+        self.assertIn("ThreadPoolExecutor(max_workers=2)", helpers_src)
+        self.assertIn("ThreadPoolExecutor(max_workers=3)", helpers_src)
         self.assertIn("/proxies/auto-proxy/delay", ctl_src)
         self.assertNotIn("/group/auto-proxy/delay", ctl_src)
 

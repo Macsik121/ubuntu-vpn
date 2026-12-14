@@ -523,9 +523,13 @@ detect_system_proxies() {
         fi
     done
 
-    if command -v gsettings >/dev/null 2>&1; then
+    if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && command -v gsettings >/dev/null 2>&1; then
         local gmode=""
-        gmode="$(gsettings get org.gnome.system.proxy mode 2>/dev/null | tr -d "'" || true)"
+        if command -v timeout >/dev/null 2>&1; then
+            gmode="$(timeout 1 gsettings get org.gnome.system.proxy mode 2>/dev/null | tr -d "'" || true)"
+        else
+            gmode="$(gsettings get org.gnome.system.proxy mode 2>/dev/null | tr -d "'" || true)"
+        fi
         if [[ -n "$gmode" && "$gmode" != "none" ]]; then
             printf 'gnome:mode=%s\n' "$gmode"
         fi

@@ -308,6 +308,21 @@ run_diag_collection() {
         done
     fi
 
+    if command -v journalctl >/dev/null 2>&1; then
+        local u_idx=0 u_name
+        for u_name in \
+            "${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}" \
+            "devinfra-vpn-updater.service" \
+            "devinfra-vpn-watchdog.service" \
+            "devinfra-vpn-status.service"; do
+            (
+                journalctl -u "$u_name" -n 100 --no-pager -o short-iso > "${TMP_WORK}/jctl_${u_idx}.out" 2>/dev/null \
+                    || echo "  (no journal entries or insufficient permissions)" > "${TMP_WORK}/jctl_${u_idx}.out"
+            ) &
+            u_idx=$((u_idx + 1))
+        done
+    fi
+
     wait || true
 
     section "[4/7] Real L7 HTTPS Timing & ICMP Connectivity"
@@ -460,18 +475,19 @@ run_diag_collection() {
     # [Appendix A] systemd Journal Tails (4 units, redacted)
     # --------------------------------------------------------------------------
     section "[Appendix A] systemd Journal Tails (4 units)"
-    local unit
+    local unit u_idx=0
     for unit in \
         "${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}" \
         "devinfra-vpn-updater.service" \
         "devinfra-vpn-watchdog.service" \
         "devinfra-vpn-status.service"; do
         printf '\n--- journalctl -u %s -n 100 ---\n' "$unit"
-        if command -v journalctl >/dev/null 2>&1; then
-            journalctl -u "$unit" -n 100 --no-pager -o short-iso 2>/dev/null || echo "  (no journal entries or insufficient permissions)"
+        if [[ -f "${TMP_WORK}/jctl_${u_idx}.out" ]]; then
+            printf '%s\n' "$(< "${TMP_WORK}/jctl_${u_idx}.out")"
         else
             echo "  (journalctl not available)"
         fi
+        u_idx=$((u_idx + 1))
     done
 
     # --------------------------------------------------------------------------

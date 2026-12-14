@@ -621,6 +621,12 @@ def _activate_catalog_node_unlocked(selector: str, skip_validate: bool = False) 
 
 
 def main() -> int:
+    # W1.3: unified dispatcher also exposes lightweight vpn-ctl helper subcommands
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        from ubuntu_vpn import ctl as _ctl
+
+        if sys.argv[1] in _ctl.COMMANDS:
+            return _ctl.main(sys.argv[1:])
     parser = argparse.ArgumentParser(description="host-vpn dynamic sing-box 1.12 subscription updater")
     parser.add_argument("--once", action="store_true", help="Run a single update and exit")
     parser.add_argument("--cold-start", action="store_true", help="Allow scoped cold-start bootstrap if needed")

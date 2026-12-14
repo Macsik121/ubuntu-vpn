@@ -33,6 +33,14 @@ SING_BOX_BIN="${SING_BOX_BIN:-/usr/local/lib/devinfra-vpn/sing-box}"
 UPDATER_BIN="${VPN_UPDATER_BIN:-${HOST_VPN_LIB_DIR}/vpn-sub-updater.py}"
 DIAG_BIN="${VPN_DIAG_BIN:-${HOST_VPN_LIB_DIR}/vpn-diag.sh}"
 
+# W1.3: stdlib-only control-plane helpers (replaces former inline python heredocs).
+# Invoked by absolute path with -E -s (never `python3 -m` from an untrusted CWD as root).
+UVPN_PKG_DIR="${HOST_VPN_LIB_DIR}"
+[[ -f "${UVPN_PKG_DIR}/ubuntu_vpn/ctl.py" ]] || UVPN_PKG_DIR="$SCRIPT_DIR"
+uvpn_ctl() {
+    python3 -E -s "${UVPN_PKG_DIR}/ubuntu_vpn/ctl.py" "$@"
+}
+
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
 CLASH_PORT="${VPN_CLASH_PORT:-9090}"
 STATUS_PORT="${VPN_STATUS_PORT:-9099}"
@@ -399,9 +407,8 @@ close_clash_connections() {
     local secret
     secret="$(tr -d '[:space:]' < "$secret_file")"
     [[ -n "$secret" ]] || return 0
-    curl -fsS --max-time 2 -X DELETE \
-        -H "Authorization: Bearer ${secret}" \
-        "${CLASH_API_URL}/connections" >/dev/null 2>&1 || true
+    printf 'Authorization: Bearer %s\n' "$secret" | curl -fsS --max-time 2 -X DELETE \
+        -H @- "${CLASH_API_URL}/connections" >/dev/null 2>&1 || true
 }
 
 clear_singbox_cache() {
@@ -424,9 +431,8 @@ wait_for_clash_api() {
     [[ -r "$secret_file" ]] && secret="$(tr -d '[:space:]' < "$secret_file")"
     local i
     for ((i = 0; i < max_attempts; i++)); do
-        if [[ -n "$secret" ]] && curl -fsS --connect-timeout 1 --max-time 1 \
-            -H "Authorization: Bearer ${secret}" \
-            "${CLASH_API_URL}/proxies" >/dev/null 2>&1; then
+        if [[ -n "$secret" ]] && printf 'Authorization: Bearer %s\n' "$secret" | curl -fsS --connect-timeout 1 --max-time 1 \
+            -H @- "${CLASH_API_URL}/proxies" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.15
@@ -436,75 +442,14 @@ wait_for_clash_api() {
 
 probe_live_egress() {
     # Probe Google and Cloudflare generate_204 in parallel (4s worst-case instead of 12s sequential)
-    python3 - <<'PYEOF'
-import concurrent.futures, shutil, subprocess, sys
-
-curl_bin = shutil.which("curl")
-if not curl_bin:
-    sys.exit(1)
-
-urls = (
-    "https://www.gstatic.com/generate_204",
-    "https://cp.cloudflare.com/generate_204",
-)
-
-def _probe(u: str) -> bool:
-    try:
-        p = subprocess.run(
-            [curl_bin, "-4", "--noproxy", "*", "-sS", "--connect-timeout", "2", "--max-time", "4", "-o", "/dev/null", "-w", "%{http_code}", u],
-            capture_output=True, text=True,
-        )
-        return p.stdout.strip() in {"204", "200"}
-    except Exception:
-        return False
-
-pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-futs = [pool.submit(_probe, u) for u in urls]
-ok = False
-try:
-    for fut in concurrent.futures.as_completed(futs):
-        if fut.result():
-            ok = True
-            break
-finally:
-    pool.shutdown(wait=False, cancel_futures=True)
-sys.exit(0 if ok else 1)
-PYEOF
+    uvpn_ctl probe-egress
 }
 
 set_config_default_node() {
     local target="$1"
     local active_cfg="${STATE_DIR}/config.active.json"
     [[ -f "$active_cfg" ]] || return 1
-    python3 - "$active_cfg" "$target" <<'PYEOF'
-import json, os, sys
-
-cfg_path, target = sys.argv[1], sys.argv[2]
-with open(cfg_path, "r", encoding="utf-8") as f:
-    cfg = json.load(f)
-
-changed = False
-for ob in cfg.get("outbounds") or []:
-    if isinstance(ob, dict) and ob.get("tag") == "proxy-select":
-        allowed = list(ob.get("outbounds") or [])
-        if target not in allowed:
-            sys.stderr.write(f"Node '{target}' not found in proxy-select outbounds\n")
-            sys.exit(2)
-        ob["default"] = target
-        changed = True
-        break
-
-if not changed:
-    sys.stderr.write("proxy-select outbound not found\n")
-    sys.exit(3)
-
-tmp = cfg_path + ".sel.tmp"
-fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, indent=2, ensure_ascii=False)
-    f.write("\n")
-os.replace(tmp, cfg_path)
-PYEOF
+    uvpn_ctl set-default-node "$active_cfg" "$target"
 }
 
 write_status_env() {
@@ -528,58 +473,7 @@ sync_active_config_runtime() {
     local active_cfg="${STATE_DIR}/config.active.json"
     [[ -r "$active_cfg" ]] || return 0
     command -v python3 >/dev/null 2>&1 || return 0
-    python3 - "$active_cfg" "$secret_file" "$DNS_LISTEN_PORT" <<'PYEOF' 2>/dev/null || true
-import json, os, sys
-cfg_path, secret_path, dns_port_s = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    dns_port = int(dns_port_s)
-    if not (1 <= dns_port <= 65535):
-        dns_port = 1053
-except ValueError:
-    dns_port = 1053
-
-with open(cfg_path, "r", encoding="utf-8") as f:
-    cfg = json.load(f)
-
-if not isinstance(cfg, dict):
-    sys.exit(0)
-
-# Sync dns-in listen_port if stale (e.g. upgraded from 5353 -> 1053)
-modified = False
-for ib in cfg.get("inbounds") or []:
-    if isinstance(ib, dict) and ib.get("tag") == "dns-in":
-        if ib.get("listen_port") != dns_port or ib.get("listen") != "127.0.0.1":
-            ib["listen"] = "127.0.0.1"
-            ib["listen_port"] = dns_port
-            modified = True
-
-if modified:
-    tmp_cfg = cfg_path + ".dns.tmp"
-    fd = os.open(tmp_cfg, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp_cfg, cfg_path)
-
-# Restore clash_secret if missing/empty
-if not (os.path.isfile(secret_path) and os.path.getsize(secret_path) > 0):
-    secret = str(((cfg.get("experimental") or {}).get("clash_api") or {}).get("secret") or "").strip()
-    if secret:
-        tmp = secret_path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(secret + "\n")
-        os.replace(tmp, secret_path)
-        mode = 0o600
-        try:
-            import grp
-            gid = grp.getgrnam("vpnstatus").gr_gid
-            os.chown(secret_path, 0, gid)
-            mode = 0o640
-        except Exception:
-            pass
-        os.chmod(secret_path, mode)
-PYEOF
+    uvpn_ctl sync-runtime "$active_cfg" "$secret_file" "$DNS_LISTEN_PORT" 2>/dev/null || true
     if [[ -f "$UPDATER_BIN" ]]; then
         python3 "$UPDATER_BIN" --sync-meta >/dev/null 2>&1 || true
     fi
@@ -807,57 +701,7 @@ cmd_list() {
         echo "[vpn-ctl] ERROR: Clash API secret not readable (${secret_file}). Try: sudo vpn-ctl list" >&2
         exit 1
     fi
-    local secret
-    secret="$(tr -d '[:space:]' < "$secret_file")"
-    python3 - "$CLASH_API_URL" "$secret" "$cur_mode" "${STATE_DIR}/config.active.json" <<'PYEOF'
-import json, os, sys, urllib.error, urllib.request
-
-api_url, secret, cur_mode, active_cfg = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-req = urllib.request.Request(f"{api_url}/proxies", headers={"Authorization": f"Bearer {secret}"})
-try:
-    with urllib.request.urlopen(req, timeout=3) as resp:
-        proxies = json.loads(resp.read().decode("utf-8", errors="ignore")).get("proxies", {})
-except (urllib.error.URLError, OSError, TimeoutError) as exc:
-    if cur_mode == "direct":
-        sys.stderr.write(
-            "[vpn-ctl] NOTE: VPN is currently in DIRECT mode (sing-box stopped). "
-            "Run 'sudo vpn-ctl strict' (or 'sudo vpn-ctl select <num>') to re-enable VPN.\n"
-        )
-        if os.path.isfile(active_cfg):
-            try:
-                with open(active_cfg, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                for ob in cfg.get("outbounds") or []:
-                    if isinstance(ob, dict) and ob.get("tag") == "proxy-select":
-                        opts = [n for n in (ob.get("outbounds") or []) if n != "direct"]
-                        dflt = ob.get("default", "")
-                        print(f"Configured nodes (VPN stopped; default: {dflt}):")
-                        for idx, name in enumerate(opts, 1):
-                            mark = "*" if name == dflt else " "
-                            print(f" {mark} {idx:2d}. {name}")
-                        sys.exit(0)
-            except Exception:
-                pass
-    sys.stderr.write(
-        f"[vpn-ctl] ERROR: Clash API unreachable at {api_url} ({exc}). "
-        "Check: sudo journalctl -u devinfra-sing-box -n 20 --no-pager\n"
-    )
-    sys.exit(1)
-
-sel = proxies.get("proxy-select", {})
-now = sel.get("now", "")
-auto_now = (proxies.get("auto-proxy") or {}).get("now", "")
-options = [n for n in (sel.get("all") or []) if n != "direct"]
-
-print(f"Active selector: {now}" + (f" -> {auto_now}" if now == "auto-proxy" and auto_now else ""))
-for idx, name in enumerate(options, 1):
-    obj = proxies.get(name) or {}
-    hist = obj.get("history") or []
-    delay = hist[-1].get("delay") if hist else None
-    delay_str = f"{int(delay)} ms" if isinstance(delay, (int, float)) and delay > 0 else "n/a"
-    mark = "*" if name == now else " "
-    print(f" {mark} {idx:2d}. {name} ({delay_str})")
-PYEOF
+    uvpn_ctl clash-list "$CLASH_API_URL" "$secret_file" "$cur_mode" "${STATE_DIR}/config.active.json"
 }
 
 cmd_urltest() {
@@ -940,26 +784,10 @@ cmd_select() {
             local preflight_json="" preflight_rc=0
             preflight_json="$(python3 "$UPDATER_BIN" --preflight "$arg" 2>/dev/null)" || preflight_rc=$?
             if [[ "$preflight_rc" -ne 0 && -n "$preflight_json" ]]; then
-                PREFLIGHT_JSON="$preflight_json" PREV_NODE="$prev_node" python3 - <<'PYEOF' >&2
-import json, os
-d = json.loads(os.environ["PREFLIGHT_JSON"])
-tag = d.get("tag") or "target"
-err = d.get("error") or "unreachable"
-prev = os.environ.get("PREV_NODE") or "previous server"
-print(f"[vpn-ctl] REJECTED: '{tag}' failed preflight ({err}).")
-print(f"[vpn-ctl] Active server '{prev}' kept running untouched (0ms downtime; marked TIMEOUT in catalog).")
-PYEOF
+                printf '%s' "$preflight_json" | uvpn_ctl preflight-msg reject "$prev_node" >&2
                 exit 1
             elif [[ -n "$preflight_json" ]]; then
-                PREFLIGHT_JSON="$preflight_json" python3 - <<'PYEOF' 2>/dev/null || true
-import json, os
-d = json.loads(os.environ["PREFLIGHT_JSON"])
-tag = d.get("tag") or ""
-ms = d.get("latency_ms")
-ms_s = f" ({int(ms)} ms)" if isinstance(ms, (int, float)) and ms > 0 else ""
-if tag:
-    print(f"[vpn-ctl] Preflight OK: '{tag}'{ms_s} — switching cleanly...")
-PYEOF
+                printf '%s' "$preflight_json" | uvpn_ctl preflight-msg ok "" 2>/dev/null || true
             fi
         fi
         # v2: activate ANY server from the full 500+ persistent catalog in single-node pinning mode
@@ -968,37 +796,9 @@ PYEOF
     else
         # Legacy fallback when nodes.catalog.json does not exist yet
         local secret_file="${RUN_VPN_DIR}/clash_secret"
-        local secret=""
-        [[ -r "$secret_file" ]] && secret="$(tr -d '[:space:]' < "$secret_file")"
 
         if [[ "$arg" =~ ^[0-9]+$ ]]; then
-            target="$(python3 - "$CLASH_API_URL" "$secret" "${STATE_DIR}/config.active.json" "$arg" <<'PYEOF'
-import json, os, sys, urllib.request
-
-api_url, secret, active_cfg, idx_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-idx = int(idx_s)
-options = []
-if secret:
-    try:
-        req = urllib.request.Request(f"{api_url}/proxies", headers={"Authorization": f"Bearer {secret}"})
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            proxies = json.loads(resp.read().decode("utf-8", errors="ignore")).get("proxies", {})
-        options = [n for n in (proxies.get("proxy-select", {}).get("all") or []) if n != "direct"]
-    except Exception:
-        pass
-if not options and os.path.isfile(active_cfg):
-    with open(active_cfg, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
-    for ob in cfg.get("outbounds") or []:
-        if isinstance(ob, dict) and ob.get("tag") == "proxy-select":
-            options = [n for n in (ob.get("outbounds") or []) if n != "direct"]
-            break
-if 1 <= idx <= len(options):
-    print(options[idx - 1])
-else:
-    sys.exit(1)
-PYEOF
-            )" || {
+            target="$(uvpn_ctl resolve-index "$CLASH_API_URL" "$secret_file" "${STATE_DIR}/config.active.json" "$arg")" || {
                 echo "[vpn-ctl] ERROR: Invalid node index '${arg}'. Run 'sudo vpn-ctl list'." >&2
                 exit 1
             }
@@ -1059,147 +859,10 @@ PYEOF
         # Measure live L7 latency & explicit exit-IP VPN/Proxy flags IN PARALLEL (~1-1.5s total),
         # persist into nodes.metrics.json, and print BOTH metrics right next to the active server name.
         local live_metric_json=""
-        live_metric_json="$(python3 - "$target" <<'PYEOF' 2>/dev/null || true
-import concurrent.futures, json, shutil, subprocess, sys, time
-
-tag = sys.argv[1]
-curl_bin = shutil.which("curl")
-if not curl_bin:
-    sys.exit(0)
-
-def fetch_json(url, timeout=4):
-    proc = subprocess.run(
-        [curl_bin, "-4", "--noproxy", "*", "-fsS", "--connect-timeout", "2", "--max-time", str(timeout), url],
-        capture_output=True, text=True,
-    )
-    if proc.returncode != 0:
-        return None
-    try:
-        return json.loads(proc.stdout)
-    except Exception:
-        return None
-
-def measure_rtt():
-    t0 = time.monotonic()
-    probe = subprocess.run(
-        [curl_bin, "-4", "--noproxy", "*", "-fsS", "--connect-timeout", "2", "--max-time", "4", "-o", "/dev/null", "https://www.gstatic.com/generate_204"],
-        capture_output=True, text=True,
-    )
-    if probe.returncode == 0:
-        return max(1, int((time.monotonic() - t0) * 1000))
-    return None
-
-with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-    f_rtt = pool.submit(measure_rtt)
-    f_ipapi_is = pool.submit(fetch_json, "https://api.ipapi.is/", 4)
-    f_ipinfo = pool.submit(fetch_json, "https://ipinfo.io/json", 4)
-    latency_ms = f_rtt.result()
-    ipapi_is = f_ipapi_is.result()
-    ipinfo = f_ipinfo.result()
-
-ipapi = None
-if not isinstance(ipapi_is, dict):
-    ipapi = fetch_json(
-        "http://ip-api.com/json/?fields=status,countryCode,city,isp,org,as,mobile,proxy,hosting,query",
-        timeout=4,
-    )
-
-ip = ""
-country = ""
-city = ""
-org = ""
-hosting = False
-proxy = False
-mobile = False
-is_vpn = False
-is_tor = False
-checked = False
-
-if isinstance(ipapi_is, dict) and ipapi_is.get("ip"):
-    checked = True
-    ip = str(ipapi_is.get("ip") or "")
-    loc = ipapi_is.get("location") if isinstance(ipapi_is.get("location"), dict) else {}
-    asn = ipapi_is.get("asn") if isinstance(ipapi_is.get("asn"), dict) else {}
-    comp = ipapi_is.get("company") if isinstance(ipapi_is.get("company"), dict) else {}
-    country = str(loc.get("country_code") or "")
-    city = str(loc.get("city") or "")
-    org = str(asn.get("org") or comp.get("name") or "")
-    is_vpn = bool(ipapi_is.get("is_vpn", False))
-    proxy = bool(ipapi_is.get("is_proxy", False))
-    hosting = bool(ipapi_is.get("is_datacenter", False))
-    is_tor = bool(ipapi_is.get("is_tor", False))
-    mobile = bool(ipapi_is.get("is_mobile", False))
-
-if isinstance(ipinfo, dict):
-    ip = ip or str(ipinfo.get("ip") or "")
-    country = country or str(ipinfo.get("country") or "")
-    city = city or str(ipinfo.get("city") or "")
-    org = org or str(ipinfo.get("org") or "")
-
-if isinstance(ipapi, dict) and ipapi.get("status") == "success":
-    checked = True
-    ip = ip or str(ipapi.get("query") or "")
-    country = country or str(ipapi.get("countryCode") or "")
-    city = city or str(ipapi.get("city") or "")
-    org = org or str(ipapi.get("as") or ipapi.get("org") or ipapi.get("isp") or "")
-    hosting = hosting or bool(ipapi.get("hosting", False))
-    proxy = proxy or bool(ipapi.get("proxy", False))
-    mobile = mobile or bool(ipapi.get("mobile", False))
-
-out = {
-    "tag": tag,
-    "latency_ms": latency_ms,
-    "exit_ip": ip,
-    "country": country,
-    "city": city,
-    "org": org,
-    "hosting": hosting,
-    "proxy": proxy,
-    "mobile": mobile,
-    "is_vpn": is_vpn,
-    "is_tor": is_tor,
-    "checked": checked,
-}
-print(json.dumps(out))
-PYEOF
-        )"
+        live_metric_json="$(uvpn_ctl live-metric "$target" 2>/dev/null || true)"
         if [[ -n "$live_metric_json" ]]; then
             python3 "$UPDATER_BIN" --record-metric "$live_metric_json" >/dev/null 2>&1 || true
-            LIVE_METRIC_JSON="$live_metric_json" python3 - <<'PYEOF' 2>/dev/null || true
-import json, os
-
-d = json.loads(os.environ["LIVE_METRIC_JSON"])
-tag = d.get("tag", "")
-lat = d.get("latency_ms")
-lat_str = f"{int(lat)} ms" if isinstance(lat, (int, float)) and lat > 0 else "n/a"
-if d.get("checked"):
-    if d.get("is_tor"):
-        flag = "TOR/VPN*"
-    elif d.get("is_vpn") and d.get("proxy"):
-        flag = "VPN/PROXY*"
-    elif d.get("is_vpn"):
-        flag = "VPN*"
-    elif d.get("proxy"):
-        flag = "PROXY/VPN*"
-    elif d.get("hosting"):
-        flag = "VPN/HOSTING*"
-    elif d.get("mobile"):
-        flag = "MOBILE/LTE*"
-    else:
-        flag = "CLEAN*"
-else:
-    flag = "n/a"
-
-loc = ", ".join(p for p in (d.get("country"), d.get("city")) if p)
-ip_desc = f"{d.get('exit_ip', 'n/a')} ({loc}) {d.get('org', '')}".strip()
-print(f"[vpn-ctl] Active Node   : {tag} | {lat_str} | {flag}")
-if d.get("exit_ip"):
-    print(f"[vpn-ctl] Verified Exit : {ip_desc}")
-if d.get("checked") and flag != "CLEAN*":
-    print("[vpn-ctl] Reputation    : WARN — explicit VPN/Proxy/Hosting IP flag detected (ipinfo.io / whoerip.com may flag it)")
-elif d.get("checked"):
-    print("[vpn-ctl] Reputation    : CLEAN (no explicit VPN/Proxy/Hosting flags)")
-PYEOF
+            printf '%s' "$live_metric_json" | uvpn_ctl print-live-metric 2>/dev/null || true
         fi
         # Bust status dashboard GeoIP cache asynchronously so CLI returns immediately
         (curl -fsS --connect-timeout 1 --max-time 4 "${VPN_STATUS_URL}/api/status?refresh=1&bust=1" >/dev/null 2>&1 &) || true
@@ -1221,8 +884,7 @@ cmd_retest() {
     [[ -r "$secret_file" ]] || { echo "[vpn-ctl] ERROR: Clash API secret missing." >&2; exit 1; }
     local secret
     secret="$(tr -d '[:space:]' < "$secret_file")"
-    curl -fsS --max-time 10 \
-        -H "Authorization: Bearer ${secret}" \
+    printf 'Authorization: Bearer %s\n' "$secret" | curl -fsS --max-time 10 -H @- \
         "${CLASH_API_URL}/proxies/auto-proxy/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=4500" >/dev/null 2>&1 || true
     echo "[vpn-ctl] Triggered urltest re-benchmark for auto-proxy."
 }
@@ -1235,206 +897,13 @@ cmd_check_ip() {
     elif [[ -L /etc/localtime ]]; then
         host_tz="$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*zoneinfo/||p')"
     fi
-    python3 - "$host_tz" <<'PYEOF'
-import json, shutil, subprocess, sys
-
-host_tz = sys.argv[1].strip()
-curl_bin = shutil.which("curl")
-if not curl_bin:
-    sys.stderr.write("[vpn-ctl] ERROR: curl is required for check-ip\n")
-    sys.exit(1)
-
-def fetch_json(url, timeout=5):
-    proc = subprocess.run(
-        [curl_bin, "-4", "--noproxy", "*", "-fsS", "--connect-timeout", "3", "--max-time", str(timeout), url],
-        capture_output=True, text=True,
-    )
-    if proc.returncode != 0:
-        return None, (proc.stderr or f"curl exit {proc.returncode}").strip(), proc.returncode
-    try:
-        return json.loads(proc.stdout), "", 0
-    except Exception as exc:
-        return None, str(exc), -1
-
-ipapi_is, err0, rc0 = fetch_json("https://api.ipapi.is/", timeout=5)
-ipinfo, err1, rc1 = fetch_json("https://ipinfo.io/json", timeout=5)
-if not ipapi_is and not ipinfo and rc0 in (6, 7, 28) and rc1 in (6, 7, 28):
-    ipapi, err2, rc2 = None, "skipped (tunnel egress/DNS unreachable)", 28
-else:
-    ipapi, err2, rc2 = fetch_json(
-        "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,org,as,timezone,mobile,proxy,hosting,query",
-        timeout=5,
-    )
-
-if not ipapi_is and not ipinfo and not ipapi:
-    sys.stderr.write(f"[vpn-ctl] ERROR: Live IP check failed (ipapi.is: {err0}; ipinfo: {err1}; ip-api: {err2})\n")
-    sys.stderr.write("[vpn-ctl] Hint: Live tunnel egress appears down. Run 'sudo vpn-ctl urltest' and 'sudo vpn-ctl select <num>' (or 'vpn-ctl diag').\n")
-    sys.exit(1)
-
-loc_is = (ipapi_is or {}).get("location") if isinstance((ipapi_is or {}).get("location"), dict) else {}
-asn_is = (ipapi_is or {}).get("asn") if isinstance((ipapi_is or {}).get("asn"), dict) else {}
-comp_is = (ipapi_is or {}).get("company") if isinstance((ipapi_is or {}).get("company"), dict) else {}
-
-ip = (ipinfo or {}).get("ip") or (ipapi_is or {}).get("ip") or (ipapi or {}).get("query") or "n/a"
-country = (ipinfo or {}).get("country") or loc_is.get("country_code") or (ipapi or {}).get("countryCode") or ""
-city = (ipinfo or {}).get("city") or loc_is.get("city") or (ipapi or {}).get("city") or ""
-org = (ipinfo or {}).get("org") or asn_is.get("org") or comp_is.get("name") or (ipapi or {}).get("as") or (ipapi or {}).get("isp") or ""
-isp = (ipapi or {}).get("isp") or comp_is.get("name") or ""
-ip_tz = (ipinfo or {}).get("timezone") or loc_is.get("timezone") or (ipapi or {}).get("timezone") or ""
-
-print(f"Exit IP         : {ip}")
-print(f"Location        : {', '.join(p for p in (country, city) if p) or 'n/a'}")
-print(f"ASN / Org       : {org or 'n/a'}")
-if isp and isp not in org:
-    print(f"ISP             : {isp}")
-
-checked = False
-is_vpn = False
-is_proxy = False
-is_hosting = False
-is_tor = False
-is_mobile = False
-sources = []
-
-if isinstance(ipapi_is, dict) and ipapi_is.get("ip"):
-    checked = True
-    sources.append("ipapi.is")
-    is_vpn = is_vpn or bool(ipapi_is.get("is_vpn", False))
-    is_proxy = is_proxy or bool(ipapi_is.get("is_proxy", False))
-    is_hosting = is_hosting or bool(ipapi_is.get("is_datacenter", False))
-    is_tor = is_tor or bool(ipapi_is.get("is_tor", False))
-    is_mobile = is_mobile or bool(ipapi_is.get("is_mobile", False))
-
-if isinstance(ipapi, dict) and ipapi.get("status") == "success":
-    checked = True
-    sources.append("ip-api.com")
-    is_hosting = is_hosting or bool(ipapi.get("hosting", False))
-    is_proxy = is_proxy or bool(ipapi.get("proxy", False))
-    is_mobile = is_mobile or bool(ipapi.get("mobile", False))
-
-if checked:
-    flags = [
-        name for name, val in (
-            ("VPN", is_vpn),
-            ("PROXY", is_proxy),
-            ("HOSTING/DATACENTER", is_hosting),
-            ("TOR", is_tor),
-            ("MOBILE/LTE", is_mobile),
-        ) if val
-    ]
-    src_note = f" [{', '.join(sources)}]" if sources else ""
-    if flags:
-        print(f"IP Reputation   : WARN — FLAGGED ({', '.join(flags)}){src_note}")
-        print("Privacy Verdict : Explicit VPN/Proxy/Datacenter IP (ipinfo.io / whoerip.com will likely flag it; NOT a kill-switch leak).")
-    else:
-        print(f"IP Reputation   : CLEAN (vpn=false, proxy=false, hosting=false, tor=false, mobile=false){src_note}")
-        print("Privacy Verdict : CLEAN (residential/ISP ASN).")
-else:
-    print(f"IP Reputation   : unavailable ({err0 or err2 or 'reputation APIs unreachable'})")
-
-if ip_tz:
-    if host_tz:
-        match = "MATCH" if ip_tz == host_tz else "MISMATCH (browser JS timezone differs from exit IP)"
-        print(f"Timezone Check  : IP={ip_tz} | Host={host_tz} -> {match}")
-    else:
-        print(f"Timezone Check  : IP={ip_tz}")
-PYEOF
+    uvpn_ctl check-ip "$host_tz"
 }
 
 cmd_status() {
     local raw_json=""
     if raw_json="$(curl -fsS --max-time 8 "${VPN_STATUS_URL}/api/status" 2>/dev/null)" && [[ -n "$raw_json" ]]; then
-        if STATUS_JSON="$raw_json" python3 - "$STATUS_PORT" <<'PYEOF'
-import json, os, sys
-
-status_port = sys.argv[1]
-d = json.loads(os.environ["STATUS_JSON"])
-ni = d.get("node_info") or {}
-eg = d.get("egress") or {}
-rep = eg.get("reputation") or {}
-
-if eg.get("ok"):
-    country = str(eg.get("country") or "").strip()
-    city = str(eg.get("city") or "").strip()
-    loc = f"{country}, {city}" if (country and city) else (country or city)
-    eg_str = f"{eg.get('ip', 'n/a')} ({loc}) {eg.get('org', '')}".strip() if loc else f"{eg.get('ip', 'n/a')} {eg.get('org', '')}".strip()
-else:
-    eg_str = f"FAILED: {eg.get('error', 'no egress')}"
-
-sb_up = d.get("singbox_running")
-sb_uptime = str(d.get("singbox_uptime") or "").strip()
-sb_state = f"RUNNING (up {sb_uptime})" if (sb_up and sb_uptime) else ("RUNNING" if sb_up else "STOPPED")
-tun_state = "UP" if d.get("tun_up") else "DOWN"
-tun_parts = [str(d.get("tun_iface") or "sing-tun")]
-if d.get("tun_ip"):
-    tun_parts.append(str(d["tun_ip"]))
-if d.get("tun_mtu"):
-    tun_parts.append(f"MTU {d['tun_mtu']}")
-if ni.get("tun_stack"):
-    tun_parts.append(f"stack={ni['tun_stack']}")
-if ni.get("dns_listen_port"):
-    tun_parts.append(f"dns :{ni['dns_listen_port']}")
-
-delay = d.get("delay_ms")
-delay_str = f"{delay} ms" if delay else "n/a"
-pin_mode = str(d.get("pin_mode") or "").strip()
-auto_fo = d.get("auto_failover")
-pin_suffix = ""
-if pin_mode:
-    fo_str = "ON" if auto_fo else "OFF"
-    pin_suffix = f"  [Pinning: {pin_mode} | Auto-Failover: {fo_str}]"
-
-cat_idx = ni.get("catalog_index") or 0
-cat_total = d.get("catalog_total") or ni.get("catalog_total") or 0
-idx_suffix = f"  [#{cat_idx}/{cat_total}]" if (cat_idx and cat_total) else ""
-lte_suffix = " [LTE]" if ni.get("is_lte") else ""
-
-print(f"Mode / State    : {d.get('mode')} / {d.get('state')}{pin_suffix}")
-print(f"Active Node     : {d.get('active_node')} ({delay_str}){idx_suffix}{lte_suffix}")
-
-proto_parts = []
-if ni.get("type"):
-    proto_parts.append(str(ni["type"]))
-if ni.get("flow"):
-    proto_parts.append(f"flow={ni['flow']}")
-if ni.get("security") and ni.get("security") != "none":
-    sec_s = str(ni["security"])
-    if ni.get("utls"):
-        sec_s += f" (uTLS={ni['utls']})"
-    proto_parts.append(sec_s)
-if ni.get("sni"):
-    proto_parts.append(f"SNI={ni['sni']}")
-if ni.get("transport"):
-    proto_parts.append(f"transport={ni['transport']}")
-if proto_parts:
-    print(f"Protocol        : {' | '.join(proto_parts)}")
-
-if ni.get("server") and ni.get("server_port"):
-    print(f"Endpoint        : {ni['server']}:{ni['server_port']}")
-
-print(f"sing-box / TUN  : {sb_state} / {tun_state} ({' | '.join(tun_parts)})")
-if cat_total and cat_total > (d.get("total_nodes") or 0):
-    print(f"Catalog / Pool  : {d.get('total_nodes', 1)} active in sing-box / {cat_total} total in catalog")
-else:
-    print(f"Reachable Pool  : {d.get('reachable_nodes')}/{d.get('total_nodes')}")
-print(f"Live Egress     : {eg_str}")
-
-if rep.get("checked"):
-    flags = [name for name in ("hosting", "proxy", "mobile") if rep.get(name)]
-    if flags:
-        print(f"IP Reputation   : FLAGGED ({', '.join(flags)}) — whoerip.com may mark VPN: Detected")
-    else:
-        print("IP Reputation   : CLEAN (no hosting/proxy/mobile flags)")
-
-ip_tz = str(eg.get("timezone") or rep.get("timezone") or "").strip()
-host_tz = str(d.get("host_timezone") or "").strip()
-if ip_tz and host_tz:
-    tz_flag = "MATCH" if ip_tz == host_tz else "MISMATCH"
-    print(f"Timezone Check  : IP={ip_tz} | Host={host_tz} ({tz_flag})")
-
-print(f"Dashboard       : http://127.0.0.1:{status_port}")
-PYEOF
-        then
+        if printf '%s' "$raw_json" | uvpn_ctl status-card "$STATUS_PORT"; then
             return 0
         fi
     fi
@@ -1486,68 +955,7 @@ cmd_bootstrap_allow() {
     for host in "${valid_hosts[@]}"; do
         ips=""
         # ST-G3: resolve via marked UDP DNS (SO_MARK=255) so DEVINFRA_DNS_NAT never hijacks cold-start lookup
-        if command -v python3 >/dev/null 2>&1; then
-            ips="$(python3 - "$host" <<'PYEOF' 2>/dev/null || true
-import ipaddress, random, socket, struct, sys
-host = sys.argv[1].strip()
-try:
-    ipaddress.IPv4Address(host)
-    print(host)
-    sys.exit(0)
-except ValueError:
-    pass
-SO_MARK = 36
-for srv in ("1.1.1.1", "8.8.8.8"):
-    txid = random.randint(1, 65534)
-    labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in host.strip(".").split(".") if p)
-    pkt = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + labels + b"\x00" + struct.pack("!HH", 1, 1)
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.settimeout(2.0)
-        try:
-            s.setsockopt(socket.SOL_SOCKET, SO_MARK, 255)
-        except OSError:
-            pass
-        s.sendto(pkt, (srv, 53))
-        data, _ = s.recvfrom(1500)
-        if len(data) < 12:
-            continue
-        r_txid, _, qd, an, _, _ = struct.unpack("!HHHHHH", data[:12])
-        if r_txid != txid:
-            continue
-        off = 12
-        def skip(buf, o):
-            while o < len(buf):
-                l = buf[o]
-                if l == 0:
-                    return o + 1
-                if (l & 0xC0) == 0xC0:
-                    return o + 2
-                o += 1 + l
-            return len(buf)
-        for _ in range(qd):
-            off = skip(data, off) + 4
-        found = []
-        for _ in range(an):
-            off = skip(data, off)
-            if off + 10 > len(data):
-                break
-            rt, rc, _, rl = struct.unpack("!HHIH", data[off:off+10])
-            off += 10
-            if rt == 1 and rc == 1 and rl == 4 and off + 4 <= len(data):
-                found.append(str(ipaddress.IPv4Address(data[off:off+4])))
-            off += rl
-        if found:
-            for ip in sorted(set(found)):
-                print(ip)
-            sys.exit(0)
-    except OSError:
-        continue
-    finally:
-        s.close()
-PYEOF
-)"
-        fi
+        ips="$(uvpn_ctl resolve-marked "$host" 2>/dev/null || true)"
         if [[ -z "$ips" ]] && command -v getent >/dev/null 2>&1; then
             ips="$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u || true)"
         fi
