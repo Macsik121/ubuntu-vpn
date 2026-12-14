@@ -475,41 +475,8 @@ run_diag_collection() {
     done
 
     # --------------------------------------------------------------------------
-    # [Appendix B] Structurally Redacted Config & Runtime State Snapshots
-    # --------------------------------------------------------------------------
-    section "[Appendix B] Redacted Config & State Snapshots"
-    printf '\n--- vpn.env (%s) ---\n' "$ENV_FILE_PATH"
-    if [[ -r "$ENV_FILE_PATH" ]]; then
-        python3 "$UPDATER_BIN" --redact-env "$ENV_FILE_PATH" 2>/dev/null || echo "  (failed to redact vpn.env)"
-    else
-        echo "  (not readable without sudo or not present)"
-    fi
-
-    if [[ -f "${ETC_DIR}/subscriptions.conf" ]]; then
-        printf '\n--- subscriptions.conf (%s/subscriptions.conf) ---\n' "$ETC_DIR"
-        if [[ -r "${ETC_DIR}/subscriptions.conf" ]]; then
-            python3 "$UPDATER_BIN" --redact-env "${ETC_DIR}/subscriptions.conf" 2>/dev/null || true
-        else
-            echo "  (not readable without sudo)"
-        fi
-    fi
-
-    printf '\n--- config.active.json (%s/config.active.json) ---\n' "$STATE_DIR"
-    if [[ -r "${STATE_DIR}/config.active.json" ]]; then
-        python3 "$UPDATER_BIN" --redact-json "${STATE_DIR}/config.active.json" 2>/dev/null || echo "  (failed to redact config.active.json)"
-    else
-        echo "  (not readable without sudo or not present)"
-    fi
-
-    printf '\n--- active_node.json (%s/active_node.json) ---\n' "$RUN_VPN_DIR"
-    if [[ -r "${RUN_VPN_DIR}/active_node.json" ]]; then
-        python3 "$UPDATER_BIN" --redact-json "${RUN_VPN_DIR}/active_node.json" 2>/dev/null || true
-    else
-        echo "  (not present)"
-    fi
-
-    # --------------------------------------------------------------------------
     # [Appendix C] Routing Tables, Policy Rules & Dedicated DEVINFRA_* Chains
+    # ([Appendix B] Redacted Config & State Snapshots is appended in-process by --finalize-diag)
     # --------------------------------------------------------------------------
     section "[Appendix C] Routing Tables & DEVINFRA_* Firewall Chains"
     if command -v ip >/dev/null 2>&1; then

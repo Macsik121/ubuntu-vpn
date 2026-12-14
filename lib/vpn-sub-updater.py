@@ -44,6 +44,17 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+_LIB_DIR = os.path.dirname(os.path.realpath(__file__))
+if _LIB_DIR and _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from ubuntu_vpn.locking import (  # noqa: E402
+    LockTimeoutError,
+    acquire_ctl_lock,
+    acquire_metrics_lock,
+    bootstrap_hosts_window,
+)
+
 MAX_SUB_BYTES = 5 * 1024 * 1024  # 5 MB cap
 FETCH_TIMEOUT = 15  # seconds
 SO_MARK = 36  # Linux SO_MARK socket option (fwmark 0xff = 255)
@@ -3543,14 +3554,12 @@ def restart_singbox() -> None:
         log(f"Could not restart sing-box automatically: {exc}")
 
 
-def run_bootstrap_cmd(action: str, arg: Optional[str] = None) -> None:
+def run_bootstrap_cmd(action: str, *hosts: str) -> None:
     if not os.path.exists(VPN_CTL_BIN):
         return
-    cmd = [VPN_CTL_BIN, action]
-    if arg:
-        cmd.append(arg)
+    cmd = [VPN_CTL_BIN, action, *[h for h in hosts if h]]
     try:
-        subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        subprocess.run(cmd, capture_output=True, text=True, timeout=15)
     except Exception:
         pass
 
@@ -4140,6 +4149,13 @@ def _select_active_nodes_from_catalog(
 
 
 def perform_update(cold_start: bool = False, export_sfa_path: str = "") -> bool:
+    if export_sfa_path:
+        return _perform_update_unlocked(cold_start=cold_start, export_sfa_path=export_sfa_path)
+    with acquire_ctl_lock(run_dir=RUN_VPN_DIR, timeout=30.0):
+        return _perform_update_unlocked(cold_start=cold_start, export_sfa_path=export_sfa_path)
+
+
+def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = "") -> bool:
     sanitize_proxy_env()
     s = _load_runtime_build_settings()
     write_policy_state(s["policy_info"])
@@ -4541,19 +4557,20 @@ def save_node_metrics(metrics: Dict[str, Dict[str, Any]], state_dir: Optional[st
     """Persist strictly non-secret URLTest latency & VPN/Proxy IP reputation metrics (0644 atomic)."""
     base_state = state_dir or STATE_DIR
     try:
-        os.makedirs(base_state, exist_ok=True)
-        path = os.path.join(base_state, METRICS_FILENAME)
-        tmp = f"{path}.tmp.{os.getpid()}"
-        payload = {
-            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
-            "nodes": metrics,
-        }
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except OSError:
+        with acquire_metrics_lock(run_dir=RUN_VPN_DIR, timeout=10.0):
+            os.makedirs(base_state, exist_ok=True)
+            path = os.path.join(base_state, METRICS_FILENAME)
+            tmp = f"{path}.tmp.{os.getpid()}"
+            payload = {
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+                "nodes": metrics,
+            }
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+    except (OSError, LockTimeoutError):
         pass
 
 
@@ -5560,6 +5577,11 @@ def preflight_catalog_node(
 
 
 def activate_catalog_node(selector: str, skip_validate: bool = False) -> Tuple[bool, str, str]:
+    with acquire_ctl_lock(run_dir=RUN_VPN_DIR, timeout=30.0):
+        return _activate_catalog_node_unlocked(selector=selector, skip_validate=skip_validate)
+
+
+def _activate_catalog_node_unlocked(selector: str, skip_validate: bool = False) -> Tuple[bool, str, str]:
     """
     Activate ANY server from the full 500+ catalog (or 'auto-proxy') into config.active.json.
     In default VPN_SINGLE_NODE_MODE=1, writes strictly 1 proxy outbound into config.active.json.
@@ -5729,6 +5751,62 @@ def main() -> int:
 
     if args.finalize_diag:
         raw_diag = sys.stdin.read()
+        # Build [Appendix B] structurally redacted snapshots in the same Python process (zero extra Python cold starts)
+        env_file_p = os.environ.get("HOST_VPN_ENV_FILE") or os.path.join(ETC_DIR, "vpn.env")
+        subs_file_p = os.path.join(ETC_DIR, "subscriptions.conf")
+        active_cfg_p = os.path.join(STATE_DIR, "config.active.json")
+        active_meta_p = os.path.join(RUN_VPN_DIR, "active_node.json")
+
+        app_b: List[str] = [
+            "",
+            "==================================================================",
+            " [Appendix B] Redacted Config & State Snapshots",
+            "==================================================================",
+            f"\n--- vpn.env ({env_file_p}) ---",
+        ]
+        if os.path.isfile(env_file_p) and os.access(env_file_p, os.R_OK):
+            try:
+                with open(env_file_p, "r", encoding="utf-8", errors="ignore") as f:
+                    app_b.append(redact_env_content(f.read()).rstrip("\n"))
+            except OSError:
+                app_b.append("  (failed to read vpn.env)")
+        else:
+            app_b.append("  (not readable without sudo or not present)")
+
+        if os.path.exists(subs_file_p):
+            app_b.append(f"\n--- subscriptions.conf ({subs_file_p}) ---")
+            if os.access(subs_file_p, os.R_OK):
+                try:
+                    with open(subs_file_p, "r", encoding="utf-8", errors="ignore") as f:
+                        app_b.append(redact_env_content(f.read()).rstrip("\n"))
+                except OSError:
+                    app_b.append("  (failed to read subscriptions.conf)")
+            else:
+                app_b.append("  (not readable without sudo)")
+
+        app_b.append(f"\n--- config.active.json ({active_cfg_p}) ---")
+        if os.path.isfile(active_cfg_p) and os.access(active_cfg_p, os.R_OK):
+            try:
+                with open(active_cfg_p, "r", encoding="utf-8", errors="ignore") as f:
+                    app_b.append(redact_json_content(f.read()).rstrip("\n"))
+            except OSError:
+                app_b.append("  (failed to read config.active.json)")
+        else:
+            app_b.append("  (not readable without sudo or not present)")
+
+        app_b.append(f"\n--- active_node.json ({active_meta_p}) ---")
+        if os.path.isfile(active_meta_p) and os.access(active_meta_p, os.R_OK):
+            try:
+                with open(active_meta_p, "r", encoding="utf-8", errors="ignore") as f:
+                    app_b.append(redact_json_content(f.read()).rstrip("\n"))
+            except OSError:
+                app_b.append("  (failed to read active_node.json)")
+        else:
+            app_b.append("  (not present)")
+
+        if "[Appendix A]" in raw_diag and "[Appendix B]" not in raw_diag:
+            raw_diag = raw_diag.rstrip("\n") + "\n" + "\n".join(app_b) + "\n"
+
         try:
             redacted_out, saved_path = save_diag_report_secure(
                 raw_diag,

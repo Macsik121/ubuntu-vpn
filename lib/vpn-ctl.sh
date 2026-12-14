@@ -67,6 +67,51 @@ require_root() {
     fi
 }
 
+with_ctl_lock() {
+    # Acquire inter-process flock on /run/devinfra-vpn/ctl.lock (safe ancestor re-entrancy via VPN_CTL_LOCK_OWNER)
+    mkdir -p "$RUN_VPN_DIR" 2>/dev/null || true
+    local lock_dir="$RUN_VPN_DIR"
+    if [[ ! -w "$lock_dir" ]]; then
+        lock_dir="${TMPDIR:-/tmp}/devinfra-vpn-locks-$(id -u)"
+        mkdir -p "$lock_dir"
+    fi
+    local lock_file
+    lock_file="$(readlink -f "${lock_dir}/ctl.lock" 2>/dev/null || printf '%s' "${lock_dir}/ctl.lock")"
+
+    if [[ -n "${VPN_CTL_LOCK_OWNER:-}" ]]; then
+        local owner_pid="${VPN_CTL_LOCK_OWNER%%:*}"
+        local owner_path="${VPN_CTL_LOCK_OWNER#*:}"
+        if [[ "$owner_path" == "$lock_file" && "$owner_pid" =~ ^[0-9]+$ ]] && [[ "$owner_pid" == "$$" || "$owner_pid" == "${PPID:-0}" || -d "/proc/${owner_pid}" ]]; then
+            "$@"
+            return $?
+        fi
+    fi
+
+    if command -v flock >/dev/null 2>&1; then
+        local lock_fd
+        exec {lock_fd}>>"$lock_file"
+        if ! flock -w "${VPN_CTL_LOCK_TIMEOUT:-30}" "$lock_fd"; then
+            echo "[vpn-ctl] ERROR: Another vpn-ctl or updater operation holds ${lock_file} (timed out)." >&2
+            exec {lock_fd}>&-
+            exit 1
+        fi
+        local prev_owner="${VPN_CTL_LOCK_OWNER:-}"
+        export VPN_CTL_LOCK_OWNER="$$:${lock_file}"
+        local rc=0
+        "$@" || rc=$?
+        if [[ -n "$prev_owner" ]]; then
+            export VPN_CTL_LOCK_OWNER="$prev_owner"
+        else
+            unset VPN_CTL_LOCK_OWNER
+        fi
+        flock -u "$lock_fd" 2>/dev/null || true
+        exec {lock_fd}>&-
+        return "$rc"
+    fi
+
+    "$@"
+}
+
 write_file_atomic() {
     local target="$1"
     local val="$2"
@@ -672,8 +717,9 @@ cmd_start() {
     if [[ "$mode" == "direct" ]]; then
         write_file_atomic "${RUN_VPN_DIR}/mode" "strict"
     fi
-    # ST-G6: always arm kill-switch & write status.env before starting services (even if killswitch unit remained active)
-    cmd_init
+    # ST-G6: arm kill-switch under ctl.lock first, then release ctl.lock BEFORE starting systemd
+    # stack so ExecStartPre cold-start updater can acquire ctl.lock without deadlocking PID 1.
+    with_ctl_lock cmd_init
     init_start_stack || init_start_singbox
     echo "[vpn-ctl] Host VPN stack started."
 }
@@ -1400,11 +1446,32 @@ PYEOF
 
 cmd_bootstrap_allow() {
     require_root "bootstrap-allow"
-    local host="${1:-}"
-    if [[ ! "$host" =~ ^[a-zA-Z0-9.-]+$ ]] || [[ "$host" == .* || "$host" == *. || "$host" == *..* ]]; then
-        echo "[vpn-ctl] ERROR: Invalid bootstrap hostname '${host}'." >&2
+    if [[ $# -eq 0 ]]; then
+        echo "[vpn-ctl] ERROR: bootstrap-allow requires at least one hostname." >&2
         exit 1
     fi
+
+    local valid_hosts=()
+    local seen=" "
+    local raw_h h
+    for raw_h in "$@"; do
+        h="${raw_h,,}"
+        [[ -n "$h" ]] || continue
+        if [[ ! "$h" =~ ^[a-zA-Z0-9.-]+$ ]] || [[ "$h" == .* || "$h" == *. || "$h" == *..* ]]; then
+            echo "[vpn-ctl] ERROR: Invalid bootstrap hostname '${raw_h}'." >&2
+            exit 1
+        fi
+        if [[ "$seen" != *" ${h} "* ]]; then
+            seen="${seen}${h} "
+            valid_hosts+=("$h")
+        fi
+    done
+
+    if [[ "${#valid_hosts[@]}" -eq 0 ]]; then
+        echo "[vpn-ctl] ERROR: No valid bootstrap hostnames provided." >&2
+        exit 1
+    fi
+
     ensure_backend_or_fail
     "$IPT4" -t filter -N "$BS_CHAIN" 2>/dev/null || true
     "$IPT4" -t filter -F "$BS_CHAIN"
@@ -1414,10 +1481,13 @@ cmd_bootstrap_allow() {
     "$IPT4" -t filter -A "$BS_CHAIN" -m owner --uid-owner 0 -d 8.8.8.8 -p udp --dport 53 -j ACCEPT
     "$IPT4" -t filter -A "$BS_CHAIN" -m owner --uid-owner 0 -d 1.1.1.1 -p tcp --dport 443 -j ACCEPT
 
-    local ips=""
-    # ST-G3: resolve via marked UDP DNS (SO_MARK=255) so DEVINFRA_DNS_NAT never hijacks cold-start lookup
-    if command -v python3 >/dev/null 2>&1; then
-        ips="$(python3 - "$host" <<'PYEOF' 2>/dev/null || true
+    local all_ips=""
+    local host ips
+    for host in "${valid_hosts[@]}"; do
+        ips=""
+        # ST-G3: resolve via marked UDP DNS (SO_MARK=255) so DEVINFRA_DNS_NAT never hijacks cold-start lookup
+        if command -v python3 >/dev/null 2>&1; then
+            ips="$(python3 - "$host" <<'PYEOF' 2>/dev/null || true
 import ipaddress, random, socket, struct, sys
 host = sys.argv[1].strip()
 try:
@@ -1477,18 +1547,23 @@ for srv in ("1.1.1.1", "8.8.8.8"):
         s.close()
 PYEOF
 )"
-    fi
-    if [[ -z "$ips" ]] && command -v getent >/dev/null 2>&1; then
-        ips="$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u || true)"
-    fi
+        fi
+        if [[ -z "$ips" ]] && command -v getent >/dev/null 2>&1; then
+            ips="$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u || true)"
+        fi
+        [[ -n "$ips" ]] && all_ips="${all_ips}"$'\n'"${ips}"
+    done
+
     local ip_addr
-    for ip_addr in $ips; do
-        if [[ "$ip_addr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    local seen_ips=" "
+    for ip_addr in $all_ips; do
+        if [[ "$ip_addr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$seen_ips" != *" ${ip_addr} "* ]]; then
+            seen_ips="${seen_ips}${ip_addr} "
             "$IPT4" -t filter -A "$BS_CHAIN" -m owner --uid-owner 0 -d "$ip_addr" -p tcp --dport 443 -j ACCEPT
             "$IPT4" -t filter -A "$BS_CHAIN" -m owner --uid-owner 0 -d "$ip_addr" -p tcp --dport 80 -j ACCEPT
         fi
     done
-    echo "[vpn-ctl] Scoped bootstrap-allow armed for '${host}' (UID 0 only)."
+    echo "[vpn-ctl] Scoped bootstrap-allow armed for '${valid_hosts[*]}' (UID 0 only)."
 }
 
 cmd_bootstrap_revoke() {
@@ -1688,22 +1763,28 @@ shift || true
 case "$CMD" in
     status)           cmd_status "$@" ;;
     check-ip)         cmd_check_ip "$@" ;;
-    init)             cmd_init "$@" ;;
+    init)             with_ctl_lock cmd_init "$@" ;;
     sync-config)      cmd_sync_config "$@" ;;
     post-start)       cmd_post_start "$@" ;;
-    teardown)         cmd_teardown "$@" ;;
-    strict)           cmd_strict "$@" ;;
-    fallback)         cmd_fallback "$@" ;;
-    proxy)            cmd_proxy "$@" ;;
-    direct)           cmd_direct "$@" ;;
+    teardown)         with_ctl_lock cmd_teardown "$@" ;;
+    strict)           with_ctl_lock cmd_strict "$@" ;;
+    fallback)         with_ctl_lock cmd_fallback "$@" ;;
+    proxy)            with_ctl_lock cmd_proxy "$@" ;;
+    direct)           with_ctl_lock cmd_direct "$@" ;;
     start)            cmd_start "$@" ;;
-    stop)             cmd_stop "$@" ;;
-    restart)          cmd_restart "$@" ;;
-    update)           cmd_update "$@" ;;
+    stop)             with_ctl_lock cmd_stop "$@" ;;
+    restart)          with_ctl_lock cmd_restart "$@" ;;
+    update)           with_ctl_lock cmd_update "$@" ;;
     list)             cmd_list "$@" ;;
     urltest|bench)    cmd_urltest "$@" ;;
-    select)           cmd_select "$@" ;;
-    auto)             cmd_auto "$@" ;;
+    select)
+        if [[ -z "${1:-}" || "${1:-}" == -* ]]; then
+            cmd_select "$@"
+        else
+            with_ctl_lock cmd_select "$@"
+        fi
+        ;;
+    auto)             with_ctl_lock cmd_auto "$@" ;;
     retest)           cmd_retest "$@" ;;
     hwid)             cmd_hwid "$@" ;;
     export-uris)      cmd_export_uris "$@" ;;
