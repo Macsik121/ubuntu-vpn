@@ -1,0 +1,447 @@
+"""ubuntu-vpn module: ubuntu_vpn.parsers (Python 3.10+ stdlib only)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import urllib.parse
+from typing import Any, Dict, List, Optional, Tuple
+
+from ubuntu_vpn.config import is_low_priority_tag
+from ubuntu_vpn.parsers.uris import (
+    decode_subscription_payload,
+    outbound_to_share_uri,
+    parse_hysteria2_uri,
+    parse_shadowsocks_uri,
+    parse_trojan_uri,
+    parse_tuic_uri,
+    parse_vless_uri,
+    parse_vmess_uri,
+    parse_wireguard_uri,
+)
+from ubuntu_vpn.parsers.xray_json import _convert_xray_outbound_to_singbox
+from ubuntu_vpn.parsers.singbox_json import _normalize_singbox_outbound
+from ubuntu_vpn.parsers.uris import (  # noqa: F401
+    PROXY_URI_SCHEME_RE,
+    SINGBOX_UTLS_FINGERPRINTS,
+    _node_to_singbox_wireguard_endpoint,
+    _normalize_utls_fingerprint,
+)
+from ubuntu_vpn.parsers.xray_json import (  # noqa: F401
+    XRAY_TLS_PIN_BOOL_KEYS_NORM,
+    XRAY_TLS_PIN_VALUE_KEYS_NORM,
+    _has_xray_tls_pin_or_verify_override,
+)
+
+def parse_json_subscription_payload(
+    raw_bytes: bytes,
+    allow_insecure: bool = False,
+    node_filter: str = "",
+    node_exclude: str = "",
+    protocol_order: Optional[List[str]] = None,
+    max_nodes: int = 30,
+    allow_pinned_tls_compat: bool = True,
+) -> Optional[Tuple[List[Dict[str, Any]], Dict[str, int], str]]:
+    """
+    Parse Remnawave/Happ XRAY_JSON (single config or array of configs) or native sing-box JSON.
+    Returns (nodes, stats, format_name) if raw_bytes is valid JSON (or base64-wrapped JSON), else None.
+    """
+    text = raw_bytes.decode("utf-8-sig", errors="ignore").strip()
+    if not text:
+        return None
+
+    parsed_obj: Any = None
+    if text.startswith(("{", "[")):
+        try:
+            parsed_obj = json.loads(text)
+        except Exception:
+            return None
+    else:
+        non_comment = "\n".join(
+            ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")
+        )
+        if non_comment and not non_comment.startswith("<"):
+            compact = re.sub(r"\s+", "", non_comment)
+            padded = compact + ("=" * ((-len(compact)) % 4))
+            for dec in (base64.b64decode, base64.urlsafe_b64decode):
+                try:
+                    cand = dec(padded).decode("utf-8-sig", errors="ignore").strip()
+                    if cand.startswith(("{", "[")):
+                        parsed_obj = json.loads(cand)
+                        break
+                except Exception:
+                    continue
+    if parsed_obj is None:
+        return None
+
+    stats: Dict[str, int] = {
+        "total_uris": 0,
+        "parsed": 0,
+        "skipped_insecure": 0,
+        "skipped_ssrf": 0,
+        "skipped_invalid": 0,
+        "skipped_unsupported": 0,
+        "skipped_xhttp": 0,
+        "skipped_filtered": 0,
+        "skipped_duplicate": 0,
+        "pinned_tls_compat": 0,
+        "selected": 0,
+    }
+    inc_re = re.compile(node_filter, re.IGNORECASE) if node_filter.strip() else None
+    exc_re = re.compile(node_exclude, re.IGNORECASE) if node_exclude.strip() else None
+
+    docs: List[Dict[str, Any]] = []
+    if isinstance(parsed_obj, dict):
+        docs = [parsed_obj]
+    elif isinstance(parsed_obj, list):
+        docs = [d for d in parsed_obj if isinstance(d, dict)]
+    else:
+        return None
+
+    fmt_name = "json"
+    raw_outbounds: List[Tuple[Dict[str, Any], str]] = []
+    for doc in docs:
+        doc_remark = str(doc.get("remarks") or doc.get("name") or doc.get("tag") or "").strip()
+        has_ob_or_ep = False
+        if isinstance(doc.get("outbounds"), list):
+            has_ob_or_ep = True
+            for ob in doc["outbounds"]:
+                if isinstance(ob, dict):
+                    raw_outbounds.append((ob, doc_remark))
+        if isinstance(doc.get("endpoints"), list):
+            has_ob_or_ep = True
+            for ep in doc["endpoints"]:
+                if isinstance(ep, dict):
+                    raw_outbounds.append((ep, doc_remark))
+        if not has_ob_or_ep and ("protocol" in doc or "type" in doc):
+            raw_outbounds.append((doc, doc_remark))
+
+    seen_keys = set()
+    parsed_nodes: List[Dict[str, Any]] = []
+    for ob, remark in raw_outbounds:
+        node: Optional[Dict[str, Any]] = None
+        if "protocol" in ob:
+            fmt_name = "xray-json"
+            if str(ob.get("protocol") or "").lower() in {"freedom", "blackhole", "dns", "loopback", ""}:
+                continue
+            stats["total_uris"] += 1
+            node = _convert_xray_outbound_to_singbox(
+                ob,
+                remark,
+                allow_insecure,
+                stats,
+                allow_pinned_tls_compat=allow_pinned_tls_compat,
+            )
+        elif "type" in ob:
+            fmt_name = "singbox-json"
+            if str(ob.get("type") or "").lower() in {"selector", "urltest", "direct", "block", "dns", ""}:
+                continue
+            stats["total_uris"] += 1
+            node = _normalize_singbox_outbound(ob, allow_insecure, stats)
+        else:
+            continue
+
+        if node is None:
+            continue
+        stats["parsed"] += 1
+        tag = node["tag"]
+        if inc_re and not inc_re.search(tag):
+            stats["skipped_filtered"] += 1
+            continue
+        if exc_re and exc_re.search(tag):
+            stats["skipped_filtered"] += 1
+            continue
+        dedup_key = (
+            node["type"],
+            node["server"].lower(),
+            node["server_port"],
+            node.get("uuid") or node.get("password") or node.get("private_key") or "",
+            (node.get("tls") or {}).get("server_name", ""),
+            (node.get("transport") or {}).get("service_name", ""),
+            (node.get("transport") or {}).get("path", ""),
+        )
+        if dedup_key in seen_keys:
+            stats["skipped_duplicate"] += 1
+            continue
+        seen_keys.add(dedup_key)
+        parsed_nodes.append(node)
+
+    order = [p.strip().lower() for p in (protocol_order or ["vless", "hysteria2", "trojan", "shadowsocks", "vmess", "tuic", "wireguard"]) if p.strip()]
+    capped = _select_balanced_nodes(parsed_nodes, order, max_nodes=max_nodes)
+    _assign_unique_tags(capped)
+    stats["selected"] = len(capped)
+    return capped, stats, fmt_name
+
+
+def _select_balanced_nodes(
+    parsed_nodes: List[Dict[str, Any]],
+    protocol_order: List[str],
+    max_nodes: int,
+) -> List[Dict[str, Any]]:
+    order = [p.strip().lower() for p in protocol_order if p.strip()] or ["vless", "hysteria2"]
+
+    buckets: Dict[str, List[Dict[str, Any]]] = {p: [] for p in order}
+    other: List[Dict[str, Any]] = []
+    for node in parsed_nodes:
+        proto = node["type"]
+        if proto in buckets:
+            buckets[proto].append(node)
+        else:
+            other.append(node)
+
+    for proto in buckets:
+        buckets[proto].sort(key=lambda n: 1 if is_low_priority_tag(n["tag"]) else 0)
+    other.sort(key=lambda n: 1 if is_low_priority_tag(n["tag"]) else 0)
+
+    present_protos = [p for p in order if buckets[p]]
+    if max_nodes <= 0:
+        # Unlimited catalog mode: preserve all valid nodes in deterministic protocol order
+        all_ordered: List[Dict[str, Any]] = []
+        for p in present_protos:
+            all_ordered.extend(buckets[p])
+        all_ordered.extend(other)
+        return all_ordered
+
+    cap = max(1, max_nodes)
+    if not present_protos:
+        return other[:cap]
+
+    if len(present_protos) == 1 or cap < 3:
+        combined: List[Dict[str, Any]] = []
+        for p in present_protos:
+            combined.extend(buckets[p])
+        combined.extend(other)
+        return combined[:cap]
+
+    primary = present_protos[0]
+    secondaries = present_protos[1:]
+    sec_budget_total = max(1, int(cap * 0.30))
+    sec_selected: List[Dict[str, Any]] = []
+    sec_cursors = {p: 0 for p in secondaries}
+
+    while len(sec_selected) < sec_budget_total:
+        progressed = False
+        for p in secondaries:
+            if len(sec_selected) >= sec_budget_total:
+                break
+            idx = sec_cursors[p]
+            if idx < len(buckets[p]):
+                sec_selected.append(buckets[p][idx])
+                sec_cursors[p] = idx + 1
+                progressed = True
+        if not progressed:
+            break
+
+    primary_budget = cap - len(sec_selected)
+    prim_selected = buckets[primary][:primary_budget]
+    selected = prim_selected + sec_selected
+
+    if len(selected) < cap:
+        leftovers: List[Dict[str, Any]] = []
+        leftovers.extend(buckets[primary][len(prim_selected) :])
+        for p in secondaries:
+            leftovers.extend(buckets[p][sec_cursors[p] :])
+        leftovers.extend(other)
+        selected.extend(leftovers[: cap - len(selected)])
+
+    return selected[:cap]
+
+
+def _assign_unique_tags(nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    used_tags = {"proxy-select", "auto-proxy", "direct", "upstream-proxy"}
+    for node in nodes:
+        base_tag = node["tag"]
+        candidate = base_tag
+        suffix = 2
+        while candidate in used_tags:
+            candidate = f"{base_tag}-{suffix}"
+            suffix += 1
+        node["tag"] = candidate
+        used_tags.add(candidate)
+    return nodes
+
+
+def parse_subscription_uris(
+    uris: List[str],
+    allow_insecure: bool = False,
+    node_filter: str = "",
+    node_exclude: str = "",
+    protocol_order: Optional[List[str]] = None,
+    max_nodes: int = 30,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    stats: Dict[str, int] = {
+        "total_uris": len(uris),
+        "parsed": 0,
+        "skipped_insecure": 0,
+        "skipped_ssrf": 0,
+        "skipped_invalid": 0,
+        "skipped_unsupported": 0,
+        "skipped_xhttp": 0,
+        "skipped_filtered": 0,
+        "skipped_duplicate": 0,
+        "pinned_tls_compat": 0,
+        "selected": 0,
+    }
+
+    inc_re = re.compile(node_filter, re.IGNORECASE) if node_filter.strip() else None
+    exc_re = re.compile(node_exclude, re.IGNORECASE) if node_exclude.strip() else None
+
+    seen_keys = set()
+    parsed_nodes: List[Dict[str, Any]] = []
+
+    for uri in uris:
+        scheme = uri.split("://", 1)[0].strip().lower()
+        node: Optional[Dict[str, Any]] = None
+        if scheme == "vless":
+            node = parse_vless_uri(uri, allow_insecure, stats)
+        elif scheme in {"hysteria2", "hy2"}:
+            node = parse_hysteria2_uri(uri, allow_insecure, stats)
+        elif scheme == "trojan":
+            node = parse_trojan_uri(uri, allow_insecure, stats)
+        elif scheme == "ss":
+            node = parse_shadowsocks_uri(uri, allow_insecure, stats)
+        elif scheme == "vmess":
+            node = parse_vmess_uri(uri, allow_insecure, stats)
+        elif scheme == "tuic":
+            node = parse_tuic_uri(uri, allow_insecure, stats)
+        elif scheme in {"wireguard", "wg"}:
+            node = parse_wireguard_uri(uri, allow_insecure, stats)
+        else:
+            stats["skipped_unsupported"] += 1
+            continue
+
+        if node is None:
+            continue
+
+        stats["parsed"] += 1
+        tag = node["tag"]
+        if inc_re and not inc_re.search(tag):
+            stats["skipped_filtered"] += 1
+            continue
+        if exc_re and exc_re.search(tag):
+            stats["skipped_filtered"] += 1
+            continue
+
+        dedup_key = (
+            node["type"],
+            node["server"].lower(),
+            node["server_port"],
+            node.get("uuid") or node.get("password") or node.get("private_key") or "",
+            (node.get("tls") or {}).get("server_name", ""),
+            (node.get("transport") or {}).get("service_name", ""),
+            (node.get("transport") or {}).get("path", ""),
+        )
+        if dedup_key in seen_keys:
+            stats["skipped_duplicate"] += 1
+            continue
+        seen_keys.add(dedup_key)
+        parsed_nodes.append(node)
+
+    order = [p.strip().lower() for p in (protocol_order or ["vless", "hysteria2", "trojan", "shadowsocks", "vmess", "tuic", "wireguard"]) if p.strip()]
+    capped = _select_balanced_nodes(parsed_nodes, order, max_nodes=max_nodes)
+    _assign_unique_tags(capped)
+    stats["selected"] = len(capped)
+    return capped, stats
+
+
+def parse_subscription_payload(
+    raw_bytes: bytes,
+    allow_insecure: bool = False,
+    node_filter: str = "",
+    node_exclude: str = "",
+    protocol_order: Optional[List[str]] = None,
+    max_nodes: int = 30,
+    allow_pinned_tls_compat: bool = True,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int], List[str], str]:
+    """
+    Unified subscription parser supporting:
+    - Plain & base64 proxy URI lists (vless, hysteria2, trojan, ss, vmess)
+    - Remnawave / Happ XRAY_JSON (single config or array of configs)
+    - Native sing-box JSON subscriptions
+    Returns (nodes, stats, exportable_uris, detected_format).
+    """
+    uris = decode_subscription_payload(raw_bytes)
+    if uris:
+        nodes, stats = parse_subscription_uris(
+            uris,
+            allow_insecure=allow_insecure,
+            node_filter=node_filter,
+            node_exclude=node_exclude,
+            protocol_order=protocol_order,
+            max_nodes=max_nodes,
+        )
+        return nodes, stats, uris, "uris"
+
+    json_res = parse_json_subscription_payload(
+        raw_bytes,
+        allow_insecure=allow_insecure,
+        node_filter=node_filter,
+        node_exclude=node_exclude,
+        protocol_order=protocol_order,
+        max_nodes=max_nodes,
+        allow_pinned_tls_compat=allow_pinned_tls_compat,
+    )
+    if json_res is not None:
+        nodes, stats, fmt_name = json_res
+        synth_uris = [u for u in (outbound_to_share_uri(n) for n in nodes) if u]
+        return nodes, stats, synth_uris, fmt_name
+
+    # Detect non-proxy response shape for clear non-secret diagnostics
+    head = raw_bytes[:512].decode("utf-8", errors="ignore").strip()
+    fmt = "empty"
+    if head:
+        low = head.lower()
+        if low.startswith("<!doctype html") or low.startswith("<html") or "<html" in low:
+            fmt = "html-page"
+        elif low.startswith("happ://crypt"):
+            fmt = "happ-encrypted"
+        elif "proxies:" in low:
+            fmt = "clash-yaml"
+        else:
+            fmt = "unknown"
+    empty_stats: Dict[str, int] = {
+        "total_uris": 0,
+        "parsed": 0,
+        "skipped_insecure": 0,
+        "skipped_ssrf": 0,
+        "skipped_invalid": 0,
+        "skipped_unsupported": 0,
+        "skipped_xhttp": 0,
+        "skipped_filtered": 0,
+        "skipped_duplicate": 0,
+        "pinned_tls_compat": 0,
+        "selected": 0,
+    }
+    return [], empty_stats, [], fmt
+
+
+def summarize_unusable_payload(raw_bytes: bytes, uris: List[str], fmt: str) -> str:
+    """Build a strictly non-secret diagnostic summary explaining why 0 proxy nodes were parsed."""
+    parts = [f"format={fmt}", f"bytes={len(raw_bytes)}"]
+    if uris:
+        previews: List[str] = []
+        for u in uris[:3]:
+            try:
+                sp = urllib.parse.urlsplit(u)
+                sch = (sp.scheme or "?").lower()
+                frag = urllib.parse.unquote(sp.fragment or "").strip()
+                q = urllib.parse.parse_qs(sp.query)
+                tr = (q.get("type") or [""])[0]
+                sec = (q.get("security") or [""])[0]
+                desc = f"{sch}://"
+                if tr or sec:
+                    desc += f"({','.join(x for x in (tr, sec) if x)})"
+                if frag:
+                    desc += f"#{frag[:60]}"
+                previews.append(desc)
+            except Exception:
+                previews.append("<malformed-uri>")
+        parts.append("samples=[" + "; ".join(previews) + "]")
+    elif fmt == "html-page":
+        parts.append("hint=panel returned an HTML web page instead of a subscription payload")
+    elif fmt == "happ-encrypted":
+        parts.append("hint=panel returned happ://crypt* payload decryptable only inside Happ app")
+    elif fmt == "clash-yaml":
+        parts.append("hint=panel returned Clash YAML; trying v2rayNG/sing-box User-Agent")
+    return " ".join(parts)

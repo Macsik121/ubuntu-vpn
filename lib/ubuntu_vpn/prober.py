@@ -1,0 +1,756 @@
+"""ubuntu-vpn module: ubuntu_vpn.prober (Python 3.10+ stdlib only)."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+from ubuntu_vpn.config import (
+    DEFAULT_FWMARK,
+    RUN_VPN_DIR,
+    SING_BOX_BIN,
+    SO_MARK,
+    STATE_DIR,
+    is_low_priority_tag,
+    is_lte_node,
+    log,
+    parse_upstream_proxy,
+    sanitize_proxy_env,
+    write_secure_json,
+)
+from ubuntu_vpn.parsers.uris import _node_to_singbox_wireguard_endpoint
+from ubuntu_vpn.parsers import _assign_unique_tags, _select_balanced_nodes
+from ubuntu_vpn.fetcher import _resolve_ipv4_marked
+from ubuntu_vpn.reputation import _batch_check_ip_reputation, classify_ip_reputation, is_clean_metric
+from ubuntu_vpn.catalog import (
+    _find_catalog_node,
+    list_catalog_nodes,
+    load_node_catalog,
+    load_node_metrics,
+    save_node_metrics,
+)
+
+def _probe_single_node(
+    node: Dict[str, Any], timeout: float = 1.5, fwmark: int = DEFAULT_FWMARK
+) -> Tuple[bool, float]:
+    host = node["server"]
+    port = int(node["server_port"])
+    t0 = time.monotonic()
+
+    if node["type"] == "hysteria2":
+        if _resolve_ipv4_marked(host, timeout=min(timeout, 1.5), fwmark=fwmark):
+            return True, (time.monotonic() - t0) * 1000.0
+        try:
+            socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
+            return True, (time.monotonic() - t0) * 1000.0
+        except OSError:
+            return False, 9999.0
+
+    target_ips = _resolve_ipv4_marked(host, timeout=min(timeout, 1.5), fwmark=fwmark)
+    if not target_ips:
+        try:
+            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+            target_ips = [info[4][0] for info in infos[:2]]
+        except OSError:
+            return False, 9999.0
+
+    for ip_str in target_ips[:2]:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, SO_MARK, fwmark)
+            except OSError:
+                pass
+            sock.connect((ip_str, port))
+            return True, (time.monotonic() - t0) * 1000.0
+        except OSError:
+            continue
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return False, 9999.0
+
+
+def probe_reachable_nodes(
+    candidates: List[Dict[str, Any]],
+    protocol_order: List[str],
+    max_nodes: int = 30,
+    timeout: float = 1.5,
+    max_workers: int = 24,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    if not candidates:
+        return [], 0, 0
+
+    probe_pool = candidates[: min(len(candidates), max(max_nodes * 4, 120))]
+    results: List[Tuple[Dict[str, Any], float]] = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(probe_pool))) as pool:
+        future_map = {pool.submit(_probe_single_node, node, timeout): node for node in probe_pool}
+        for fut in concurrent.futures.as_completed(future_map):
+            node = future_map[fut]
+            try:
+                ok, rtt_ms = fut.result()
+                if ok:
+                    results.append((node, rtt_ms))
+            except Exception:
+                continue
+
+    if not results:
+        fallback = _select_balanced_nodes(candidates, protocol_order, max_nodes=max_nodes)
+        return _assign_unique_tags(fallback), len(probe_pool), 0
+
+    results.sort(key=lambda item: (1 if is_low_priority_tag(item[0]["tag"]) else 0, item[1]))
+    reachable_nodes = [item[0] for item in results]
+    selected = _select_balanced_nodes(reachable_nodes, protocol_order, max_nodes=max_nodes)
+    _assign_unique_tags(selected)
+    return selected, len(probe_pool), len(reachable_nodes)
+
+
+def _pick_free_loopback_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def _urltest_batch_via_singbox(
+    nodes: List[Dict[str, Any]],
+    sing_box_bin: str = SING_BOX_BIN,
+    timeout_ms: int = 4500,
+    upstream_proxy_url: str = "",
+    resolved_ips: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Optional[int]]]:
+    """
+    Run real end-to-end L7 HTTPS URLTest (`generate_204`) on a batch of nodes using an
+    ephemeral no-TUN sing-box instance on a free loopback Clash API port (zero disruption
+    to the active VPN tunnel). Uses native sing-box 1.12 `GET /proxies/{alias}/delay`
+    with safe ASCII alias tags so Cyrillic/slash node names never break URL routing.
+    Returns {real_tag: delay_ms_or_None} or None if sing-box cannot run.
+    """
+    if not nodes or not (os.path.isfile(sing_box_bin) and os.access(sing_box_bin, os.X_OK)):
+        return None
+
+    clash_port = _pick_free_loopback_port()
+    secret = secrets.token_hex(12)
+    upstream_ob = parse_upstream_proxy(upstream_proxy_url) if upstream_proxy_url.strip() else None
+
+    node_obs: List[Dict[str, Any]] = []
+    alias_to_real: Dict[str, str] = {}
+    for idx, n in enumerate(nodes):
+        ob = json.loads(json.dumps(n))
+        real_tag = str(ob.get("tag") or f"node-{idx}")
+        alias = f"n{idx}"
+        ob["tag"] = alias
+        alias_to_real[alias] = real_tag
+        if upstream_ob is not None:
+            ob["detour"] = "upstream-proxy"
+        # If host is a domain name and we already resolved its IPv4 (and TLS SNI/Host is explicit),
+        # bypass direct-DNS blocking on restricted ISPs inside this ephemeral benchmark copy.
+        if resolved_ips and real_tag in resolved_ips:
+            res_ip = resolved_ips[real_tag]
+            srv = str(ob.get("server") or "").strip()
+            tr = ob.get("transport") if isinstance(ob.get("transport"), dict) else {}
+            tr_type = str(tr.get("type") or "tcp").lower()
+            has_explicit_host = bool(tr.get("host") or (tr.get("headers") or {}).get("Host"))
+            tls_sni = str((ob.get("tls") or {}).get("server_name") or "").strip()
+            if (
+                res_ip
+                and srv != res_ip
+                and (not ob.get("tls") or bool(tls_sni))
+                and (tr_type in {"tcp", "raw", "grpc", ""} or has_explicit_host)
+            ):
+                ob["server"] = res_ip
+        node_obs.append(ob)
+
+    aliases = list(alias_to_real.keys())
+    wg_ep_obs = [
+        _node_to_singbox_wireguard_endpoint(ob)
+        for ob in node_obs
+        if str(ob.get("type") or "").lower() == "wireguard"
+    ]
+    reg_node_obs = [
+        ob for ob in node_obs if str(ob.get("type") or "").lower() != "wireguard"
+    ]
+    outbounds: List[Dict[str, Any]] = [
+        {
+            "type": "selector",
+            "tag": "bench-all",
+            "outbounds": aliases,
+        },
+        *reg_node_obs,
+    ]
+    if upstream_ob is not None:
+        outbounds.append(upstream_ob)
+    outbounds.append({"type": "direct", "tag": "direct", "routing_mark": DEFAULT_FWMARK})
+
+    cfg: Dict[str, Any] = {
+        "log": {"level": "error"},
+        "dns": {
+            "servers": [
+                {
+                    "tag": "dns-direct",
+                    "type": "https",
+                    "server": "1.1.1.1",
+                    "server_port": 443,
+                    "path": "/dns-query",
+                }
+            ],
+            "final": "dns-direct",
+            "strategy": "ipv4_only",
+        },
+        "inbounds": [],
+        "outbounds": outbounds,
+        "route": {
+            "auto_detect_interface": True,
+            "default_mark": DEFAULT_FWMARK,
+            "default_domain_resolver": "dns-direct",
+            "final": "direct",
+        },
+        "experimental": {
+            "clash_api": {
+                "external_controller": f"127.0.0.1:{clash_port}",
+                "secret": secret,
+            }
+        },
+    }
+    if wg_ep_obs:
+        cfg["endpoints"] = wg_ep_obs
+
+    tmp_cfg = os.path.join(RUN_VPN_DIR if os.path.isdir(RUN_VPN_DIR) else "/tmp", f"urltest.{os.getpid()}.{clash_port}.json")
+    proc: Optional[subprocess.Popen[bytes]] = None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        write_secure_json(tmp_cfg, cfg)
+        proc = subprocess.Popen(
+            [sing_box_bin, "run", "-c", tmp_cfg],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        # Wait up to 4.0s for Clash API
+        ready = False
+        for _ in range(40):
+            if proc.poll() is not None:
+                err_tail = ""
+                try:
+                    if proc.stderr is not None:
+                        err_tail = proc.stderr.read().decode("utf-8", errors="ignore").strip()[-240:]
+                except Exception:
+                    pass
+                if err_tail:
+                    log(f"Ephemeral sing-box urltest exited early: {err_tail}")
+                return None
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{clash_port}/proxies",
+                    headers={"Authorization": f"Bearer {secret}"},
+                )
+                with opener.open(req, timeout=0.5) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except Exception:
+                time.sleep(0.1)
+        if not ready:
+            return None
+
+        test_url = urllib.parse.quote("https://www.gstatic.com/generate_204", safe="")
+        http_timeout = max(5.0, (timeout_ms / 1000.0) + 2.5)
+
+        def _probe_alias(alias: str) -> Tuple[str, Optional[int]]:
+            local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            delay_req = urllib.request.Request(
+                f"http://127.0.0.1:{clash_port}/proxies/{alias}/delay?url={test_url}&timeout={int(timeout_ms)}",
+                headers={"Authorization": f"Bearer {secret}"},
+            )
+            try:
+                with local_opener.open(delay_req, timeout=http_timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                val = data.get("delay") if isinstance(data, dict) else None
+                return alias, (int(val) if isinstance(val, (int, float)) and val > 0 else None)
+            except Exception:
+                return alias, None
+
+        delays: Dict[str, Optional[int]] = {real_tag: None for real_tag in alias_to_real.values()}
+        workers = min(12, max(1, len(aliases)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_probe_alias, a) for a in aliases]
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    alias, ms = fut.result()
+                    delays[alias_to_real[alias]] = ms
+                except Exception:
+                    pass
+        return delays
+    except Exception:
+        return None
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if proc is not None and proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+        try:
+            if os.path.exists(tmp_cfg):
+                os.remove(tmp_cfg)
+        except OSError:
+            pass
+
+
+def _probe_exit_ip_via_temp_singbox(
+    node: Dict[str, Any],
+    sing_box_bin: str = SING_BOX_BIN,
+    timeout: float = 6.0,
+    upstream_proxy_url: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    Verify a node's TRUE exit IP & explicit VPN/Proxy flags (`is_vpn`, `is_proxy`, `is_datacenter`)
+    through an isolated ephemeral no-TUN mixed-in proxy (does not interrupt active VPN).
+    """
+    if not (os.path.isfile(sing_box_bin) and os.access(sing_box_bin, os.X_OK)):
+        return None
+    mixed_port = _pick_free_loopback_port()
+    node_copy = json.loads(json.dumps(node))
+    upstream_ob = parse_upstream_proxy(upstream_proxy_url) if upstream_proxy_url.strip() else None
+    if upstream_ob is not None:
+        node_copy["detour"] = "upstream-proxy"
+    outbounds: List[Dict[str, Any]] = [node_copy]
+    if upstream_ob is not None:
+        outbounds.append(upstream_ob)
+    outbounds.append({"type": "direct", "tag": "direct", "routing_mark": DEFAULT_FWMARK})
+    cfg: Dict[str, Any] = {
+        "log": {"level": "error"},
+        "dns": {
+            "servers": [
+                {
+                    "tag": "dns-direct",
+                    "type": "https",
+                    "server": "1.1.1.1",
+                    "server_port": 443,
+                    "path": "/dns-query",
+                }
+            ],
+            "final": "dns-direct",
+            "strategy": "ipv4_only",
+        },
+        "inbounds": [
+            {
+                "type": "mixed",
+                "tag": "mixed-in",
+                "listen": "127.0.0.1",
+                "listen_port": mixed_port,
+            }
+        ],
+        "outbounds": outbounds,
+        "route": {
+            "auto_detect_interface": True,
+            "default_mark": DEFAULT_FWMARK,
+            "default_domain_resolver": "dns-direct",
+            "final": node_copy["tag"],
+        },
+    }
+    tmp_cfg = os.path.join(RUN_VPN_DIR if os.path.isdir(RUN_VPN_DIR) else "/tmp", f"deepip.{os.getpid()}.{mixed_port}.json")
+    proc: Optional[subprocess.Popen[bytes]] = None
+    curl_bin = shutil.which("curl")
+    if not curl_bin:
+        return None
+    try:
+        write_secure_json(tmp_cfg, cfg)
+        proc = subprocess.Popen(
+            [sing_box_bin, "run", "-c", tmp_cfg],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        # Wait up to 2s for mixed port to listen
+        for _ in range(20):
+            if proc.poll() is not None:
+                return None
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.settimeout(0.2)
+                s.connect(("127.0.0.1", mixed_port))
+                break
+            except OSError:
+                time.sleep(0.1)
+            finally:
+                s.close()
+
+        proxy_arg = f"http://127.0.0.1:{mixed_port}"
+        # Prefer HTTPS api.ipapi.is (explicit is_vpn/is_proxy/is_datacenter), fallback to ip-api.com
+        res = subprocess.run(
+            [curl_bin, "-4", "-fsS", "--max-time", str(int(timeout)), "--proxy", proxy_arg, "https://api.ipapi.is/"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            if isinstance(data, dict) and data.get("ip"):
+                is_vpn = bool(data.get("is_vpn", False))
+                is_proxy = bool(data.get("is_proxy", False))
+                is_dc = bool(data.get("is_datacenter", False))
+                is_mob = bool(data.get("is_mobile", False))
+                is_tor = bool(data.get("is_tor", False))
+                ip_flag, ip_flags = classify_ip_reputation(
+                    hosting=is_dc, proxy=is_proxy, mobile=is_mob, is_vpn=is_vpn, is_tor=is_tor
+                )
+                asn_obj = data.get("asn") if isinstance(data.get("asn"), dict) else {}
+                loc_obj = data.get("location") if isinstance(data.get("location"), dict) else {}
+                return {
+                    "exit_ip": str(data.get("ip") or ""),
+                    "ip_flag": ip_flag,
+                    "ip_flags": ip_flags,
+                    "is_vpn": is_vpn,
+                    "proxy": is_proxy,
+                    "hosting": is_dc,
+                    "mobile": is_mob,
+                    "country": str(loc_obj.get("country_code") or ""),
+                    "org": str(asn_obj.get("org") or asn_obj.get("descr") or ""),
+                    "verified_exit": True,
+                }
+
+        res2 = subprocess.run(
+            [
+                curl_bin, "-4", "-fsS", "--max-time", str(int(timeout)), "--proxy", proxy_arg,
+                "http://ip-api.com/json/?fields=query,status,countryCode,isp,org,as,mobile,proxy,hosting",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res2.returncode == 0 and res2.stdout.strip():
+            d2 = json.loads(res2.stdout)
+            if isinstance(d2, dict) and d2.get("status") == "success":
+                hosting = bool(d2.get("hosting", False))
+                proxy = bool(d2.get("proxy", False))
+                mobile = bool(d2.get("mobile", False))
+                ip_flag, ip_flags = classify_ip_reputation(hosting=hosting, proxy=proxy, mobile=mobile)
+                return {
+                    "exit_ip": str(d2.get("query") or ""),
+                    "ip_flag": ip_flag,
+                    "ip_flags": ip_flags,
+                    "hosting": hosting,
+                    "proxy": proxy,
+                    "mobile": mobile,
+                    "country": str(d2.get("countryCode") or ""),
+                    "org": str(d2.get("as") or d2.get("org") or d2.get("isp") or ""),
+                    "verified_exit": True,
+                }
+        return None
+    except Exception:
+        return None
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        try:
+            if os.path.exists(tmp_cfg):
+                os.remove(tmp_cfg)
+        except OSError:
+            pass
+
+
+def _resolve_node_host_ip(node: Dict[str, Any]) -> Tuple[str, str]:
+    host = str(node.get("server") or "").strip()
+    if not host:
+        return str(node.get("tag") or ""), ""
+    ips = _resolve_ipv4_marked(host, timeout=1.5)
+    if not ips:
+        try:
+            infos = socket.getaddrinfo(host, int(node.get("server_port") or 443), socket.AF_INET, socket.SOCK_STREAM)
+            ips = [info[4][0] for info in infos[:1]]
+        except OSError:
+            ips = []
+    return str(node.get("tag") or ""), (ips[0] if ips else "")
+
+
+def urltest_catalog_nodes(
+    filter_text: str = "",
+    no_lte: bool = False,
+    clean_only: bool = False,
+    sort_results: bool = True,
+    deep_ip_limit: int = 0,
+    tcp_only: bool = False,
+    timeout_ms: int = 4500,
+) -> int:
+    """
+    Run full-catalog URLTest (real L7 sing-box HTTPS generate_204 with TCP fallback)
+    AND explicit VPN/Proxy/Hosting IP reputation check, saving results to nodes.metrics.json
+    and printing both metrics right next to each server name.
+    """
+    sanitize_proxy_env()
+    catalog, _ = load_node_catalog(STATE_DIR)
+    if not catalog:
+        sys.stderr.write(
+            "[vpn-ctl] No server catalog found yet. Run 'sudo vpn-ctl update' first.\n"
+        )
+        return 1
+
+    needle = (filter_text or "").strip().lower()
+    targets: List[Tuple[int, Dict[str, Any]]] = []
+    for idx, node in enumerate(catalog, 1):
+        tag = str(node.get("tag") or "")
+        proto = str(node.get("type") or "")
+        if no_lte and is_lte_node(tag):
+            continue
+        if needle and needle not in tag.lower() and needle not in proto.lower():
+            continue
+        targets.append((idx, node))
+
+    if not targets:
+        print(f"[vpn-ctl] No servers matched filter='{filter_text}' (no_lte={no_lte}).")
+        return 0
+
+    upstream_proxy = os.environ.get("VPN_UPSTREAM_PROXY", "").strip()
+    metrics = load_node_metrics(STATE_DIR)
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+    target_nodes = [n for _, n in targets]
+
+    print(
+        f"[vpn-ctl] Running URLTest + VPN/Proxy IP check on {len(target_nodes)} of {len(catalog)} servers..."
+    )
+
+    # 1) Resolve entry IPs in parallel FIRST (used for both DNS-blocking immunity in URLTest & batch IP check)
+    tag_to_ip: Dict[str, str] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, max(1, len(target_nodes)))) as pool:
+        futs = [pool.submit(_resolve_node_host_ip, n) for n in target_nodes]
+        for fut in concurrent.futures.as_completed(futs):
+            try:
+                t, ip_str = fut.result()
+                if ip_str:
+                    tag_to_ip[t] = ip_str
+            except Exception:
+                pass
+
+    # 2) Latency URLTest: real L7 via ephemeral no-TUN sing-box in batches of 40 (TCP fallback if unavailable)
+    use_singbox = (not tcp_only) and os.path.isfile(SING_BOX_BIN) and os.access(SING_BOX_BIN, os.X_OK)
+    latency_map: Dict[str, Optional[int]] = {}
+    method = "l7-urltest"
+    if use_singbox:
+        batch_size = 40
+        for start in range(0, len(target_nodes), batch_size):
+            batch = target_nodes[start : start + batch_size]
+            res = _urltest_batch_via_singbox(
+                batch,
+                sing_box_bin=SING_BOX_BIN,
+                timeout_ms=timeout_ms,
+                upstream_proxy_url=upstream_proxy,
+                resolved_ips=tag_to_ip,
+            )
+            if res is None:
+                use_singbox = False
+                break
+            latency_map.update(res)
+
+    if not use_singbox:
+        method = "tcp-probe"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, max(1, len(target_nodes)))) as pool:
+            futs = {pool.submit(_probe_single_node, n, min(timeout_ms / 1000.0, 2.5)): n["tag"] for n in target_nodes}
+            for fut in concurrent.futures.as_completed(futs):
+                tag = futs[fut]
+                try:
+                    ok, rtt = fut.result()
+                    latency_map[tag] = int(round(rtt)) if ok and rtt > 0 else None
+                except Exception:
+                    latency_map[tag] = None
+
+    # 3) Fast batch VPN/Proxy/Hosting check (ip-api.com/batch + automatic HTTPS api.ipapi.is fallback)
+    ip_rep_map = _batch_check_ip_reputation(list(tag_to_ip.values()), timeout=12.0)
+
+    # 4) Merge into persistent metrics (preserving verified_exit if already verified and same server)
+    for node in target_nodes:
+        tag = str(node["tag"])
+        prev = dict(metrics.get(tag) or {})
+        ms = latency_map.get(tag)
+        prev["latency_ms"] = ms
+        prev["reachable"] = ms is not None and ms > 0
+        prev["method"] = method
+        prev["checked_at"] = now_str
+        srv_ip = tag_to_ip.get(tag, "")
+        if srv_ip:
+            prev["server_ip"] = srv_ip
+        rep = ip_rep_map.get(srv_ip)
+        if rep and not prev.get("verified_exit"):
+            prev["ip_flag"] = rep["ip_flag"]
+            prev["ip_flags"] = rep["ip_flags"]
+            prev["hosting"] = rep["hosting"]
+            prev["proxy"] = rep["proxy"]
+            prev["mobile"] = rep["mobile"]
+            if "is_vpn" in rep:
+                prev["is_vpn"] = bool(rep["is_vpn"])
+            prev["country"] = rep.get("country", "")
+            prev["org"] = rep.get("org", "")
+            prev["verified_exit"] = False
+        metrics[tag] = prev
+
+    # 5) Optional deep true-exit-IP verification through temp sing-box on top N fastest reachable nodes
+    if deep_ip_limit > 0 and os.path.isfile(SING_BOX_BIN) and os.access(SING_BOX_BIN, os.X_OK):
+        ranked_reachable = sorted(
+            [n for n in target_nodes if (metrics.get(n["tag"]) or {}).get("reachable")],
+            key=lambda n: int((metrics.get(n["tag"]) or {}).get("latency_ms") or 99999),
+        )[:deep_ip_limit]
+        if ranked_reachable:
+            print(
+                f"[vpn-ctl] Verifying true exit IP VPN/Proxy flags through tunnel for top {len(ranked_reachable)} nodes..."
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(ranked_reachable))) as pool:
+                futs = {
+                    pool.submit(
+                        _probe_exit_ip_via_temp_singbox,
+                        n,
+                        SING_BOX_BIN,
+                        6.0,
+                        upstream_proxy,
+                    ): n["tag"]
+                    for n in ranked_reachable
+                }
+                for fut in concurrent.futures.as_completed(futs):
+                    tag = futs[fut]
+                    try:
+                        deep_res = fut.result()
+                        if deep_res:
+                            metrics[tag].update(deep_res)
+                            metrics[tag]["checked_at"] = now_str
+                    except Exception:
+                        pass
+
+    save_node_metrics(metrics, state_dir=STATE_DIR)
+
+    reachable_cnt = sum(1 for n in target_nodes if (metrics.get(n["tag"]) or {}).get("reachable"))
+    ip_checked_cnt = sum(1 for n in target_nodes if (metrics.get(n["tag"]) or {}).get("ip_flag"))
+    clean_cnt = sum(
+        1
+        for n in target_nodes
+        if (metrics.get(n["tag"]) or {}).get("reachable") and is_clean_metric(metrics.get(n["tag"]))
+    )
+    print(
+        f"[vpn-ctl] Done ({method}): {reachable_cnt}/{len(target_nodes)} reachable | "
+        f"IP checked: {ip_checked_cnt}/{len(target_nodes)} | "
+        f"{clean_cnt} CLEAN (non-VPN/non-hosting) | metrics saved to nodes.metrics.json"
+    )
+    return list_catalog_nodes(
+        filter_text=filter_text,
+        no_lte=no_lte,
+        clean_only=clean_only,
+        sort_results=sort_results,
+    )
+
+
+def preflight_catalog_node(
+    selector: str,
+    timeout_ms: int = 3500,
+) -> Tuple[bool, str, Optional[int], str]:
+    """
+    Zero-downtime preflight check for a catalog server BEFORE tearing down the active VPN tunnel:
+      1) Fast TCP connect probe (1.5s)
+      2) Real end-to-end L7 HTTPS `generate_204` check via an ephemeral no-TUN sing-box instance (3.5s)
+    If the candidate is unreachable or fails TLS/VLESS handshake, marks it TIMEOUT in nodes.metrics.json
+    and returns (False, tag, None, reason) while leaving the live VPN completely untouched.
+    """
+    sanitize_proxy_env()
+    sel = (selector or "").strip()
+    if not sel:
+        return False, "", None, "Empty node selector"
+    if sel.lower() == "direct":
+        return False, "", None, "'direct' is blocked inside proxy-select"
+    if sel.lower() == "auto-proxy":
+        return True, "auto-proxy", None, ""
+
+    catalog, _ = load_node_catalog(STATE_DIR)
+    if not catalog:
+        return True, sel, None, ""
+
+    target_node: Optional[Dict[str, Any]] = None
+    if sel.isdigit():
+        idx = int(sel)
+        if 1 <= idx <= len(catalog):
+            target_node = catalog[idx - 1]
+        else:
+            return False, "", None, f"Node index {idx} out of range (1..{len(catalog)})"
+    else:
+        _, target_node = _find_catalog_node(catalog, sel)
+        if target_node is None:
+            return False, "", None, f"Node '{sel}' not found in {len(catalog)}-server catalog"
+
+    tag = str(target_node["tag"])
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+
+    def _record_timeout(srv_ip: str = "") -> None:
+        try:
+            metrics = load_node_metrics(STATE_DIR)
+            entry = dict(metrics.get(tag) or {})
+            entry["latency_ms"] = None
+            entry["reachable"] = False
+            entry["checked_at"] = now_str
+            if srv_ip:
+                entry["server_ip"] = srv_ip
+            metrics[tag] = entry
+            save_node_metrics(metrics, state_dir=STATE_DIR)
+        except Exception:
+            pass
+
+    upstream_proxy = os.environ.get("VPN_UPSTREAM_PROXY", "").strip()
+    tcp_rtt = 0.0
+    if not upstream_proxy:
+        # Stage 1: Fast TCP reachability check (~0.1-1.5s)
+        tcp_ok, tcp_rtt = _probe_single_node(target_node, timeout=1.5)
+        if not tcp_ok:
+            _record_timeout()
+            return (
+                False,
+                tag,
+                None,
+                f"TCP unreachable ({target_node.get('server')}:{target_node.get('server_port')})",
+            )
+
+    # Stage 2: Real L7 HTTPS/TLS handshake check via ephemeral no-TUN sing-box (~0.3-3.5s)
+    _, resolved_ip = _resolve_node_host_ip(target_node)
+    resolved_map = {tag: resolved_ip} if resolved_ip else None
+    l7_delays = _urltest_batch_via_singbox(
+        [target_node],
+        sing_box_bin=SING_BOX_BIN,
+        timeout_ms=timeout_ms,
+        upstream_proxy_url=upstream_proxy,
+        resolved_ips=resolved_map,
+    )
+    if l7_delays is not None:
+        ms = l7_delays.get(tag)
+        if not (isinstance(ms, (int, float)) and ms > 0):
+            _record_timeout(resolved_ip)
+            return (
+                False,
+                tag,
+                None,
+                f"L7 HTTPS/TLS handshake timed out (>{timeout_ms / 1000.0:.1f}s)",
+            )
+        return True, tag, int(ms), ""
+
+    # sing-box binary unavailable (e.g. unit-test dry-run): TCP passed, let live switch verify
+    return True, tag, (int(round(tcp_rtt)) if tcp_rtt > 0 else None), ""
