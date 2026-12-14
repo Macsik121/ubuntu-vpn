@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -1431,9 +1432,728 @@ source "{HOST_VPN / 'lib' / 'vpn-watchdog.sh'}" --once >/dev/null 2>&1 || true
         self.assertIn("https://github.com/Macsik121/ubuntu-vpn", polkit_xml)
         self.assertNotIn("developer-infra", polkit_xml)
 
+    def test_v21_happ_hwid_headers_persistence_url_unwrap_and_notice(self):
+        mod = load_host_updater()
+
+        # 1. URL normalization (plain, happ://add/, percent-encoded, happ://crypt rejection)
+        self.assertEqual(
+            mod.normalize_subscription_url("https://sub.example.com/abc"),
+            "https://sub.example.com/abc",
+        )
+        self.assertEqual(
+            mod.normalize_subscription_url("happ://add/https://sub.example.com/abc?x=1"),
+            "https://sub.example.com/abc?x=1",
+        )
+        self.assertEqual(
+            mod.normalize_subscription_url("happ://add/https%3A%2F%2Fsub.example.com%2Fabc"),
+            "https://sub.example.com/abc",
+        )
+        with self.assertRaises(ValueError) as ctx:
+            mod.normalize_subscription_url("happ://crypt3/deadbeef")
+        self.assertIn("happ://crypt", str(ctx.exception))
+
+        # 2. HWID placeholder detection (matches Remnawave/Happ 0.0.0.0:1 notice)
+        notice = mod.detect_hwid_panel_notice([
+            "vless://00000000-0000-0000-0000-000000000000@0.0.0.0:1#%D0%92%D0%BA%D0%BB%D1%8E%D1%87%D0%B8%D1%82%D0%B5%20%D0%BE%D1%82%D0%BF%D1%80%D0%B0%D0%B2%D0%BA%D1%83%20HWID%20%D0%B2%20%D0%BD%D0%B0%D1%81%D1%82%D1%80%D0%BE%D0%B9%D0%BA%D0%B0%D1%85%20%D0%BF%D1%80%D0%B8%D0%BB%D0%BE%D0%B6%D0%B5%D0%BD%D0%B8%D1%8F"
+        ])
+        self.assertIsNotNone(notice)
+        self.assertIn("HWID", notice)
+        self.assertIsNone(
+            mod.detect_hwid_panel_notice([
+                "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=reality&pbk=abc&sni=www.cloudflare.com#DE-Clean-01"
+            ])
+        )
+
+        # 3. VLESS httpupgrade transport parsing
+        ob_hu = mod.parse_vless_uri(
+            "vless://11111111-1111-1111-1111-111111111111@93.184.216.34:443"
+            "?encryption=none&security=tls&sni=cdn.example.com&type=httpupgrade&host=cdn.example.com&path=%2Fws#DE-HU-01",
+            False,
+            {"skipped_insecure": 0, "skipped_ssrf": 0, "skipped_invalid": 0, "skipped_unsupported": 0},
+        )
+        self.assertIsNotNone(ob_hu)
+        self.assertEqual(ob_hu["transport"]["type"], "httpupgrade")
+        self.assertEqual(ob_hu["transport"]["host"], "cdn.example.com")
+        self.assertEqual(ob_hu["transport"]["path"], "/ws")
+
+        # 4. Persistent HWID (0600) + Happ headers + raw URI export + vpn-ctl hwid/export-uris
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            run_dir = Path(tmp) / "run"
+            state_dir.mkdir()
+            run_dir.mkdir()
+
+            with mock.patch.dict(os.environ, {"VPN_SUB_SEND_HWID": "1"}, clear=False):
+                os.environ.pop("VPN_SUB_HWID", None)
+                hwid1 = mod.ensure_device_hwid(str(state_dir))
+                hwid2 = mod.ensure_device_hwid(str(state_dir))
+                self.assertEqual(hwid1, hwid2)
+                self.assertEqual(len(hwid1), 16)
+                hwid_file = state_dir / "hwid"
+                self.assertTrue(hwid_file.is_file())
+                self.assertEqual(stat.S_IMODE(hwid_file.stat().st_mode), 0o600)
+
+                hdrs = mod.build_subscription_headers(str(state_dir))
+                self.assertEqual(hdrs["User-Agent"], "Happ/2.4.0")
+                self.assertEqual(hdrs["x-hwid"], hwid1)
+                self.assertEqual(hdrs["x-device-os"], "Linux")
+                self.assertTrue(bool(hdrs["x-ver-os"]))
+                self.assertTrue(bool(hdrs["x-device-model"]))
+
+            with mock.patch.dict(os.environ, {"VPN_SUB_HWID": "custom-slot-9999"}, clear=False):
+                self.assertEqual(mod.ensure_device_hwid(str(state_dir)), "custom-slot-9999")
+
+            with mock.patch.dict(os.environ, {"VPN_SUB_SEND_HWID": "0"}, clear=False):
+                hdrs_off = mod.build_subscription_headers(str(state_dir))
+                self.assertNotIn("x-hwid", hdrs_off)
+
+            # Save raw URIs (0600) & verify export-uris via vpn-ctl
+            sample_uris = [
+                "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=reality&pbk=abc&sni=www.cloudflare.com#DE-01",
+                "vless://22222222-2222-2222-2222-222222222222@198.51.100.20:443?security=reality&pbk=def&sni=www.cloudflare.com#NL-02",
+            ]
+            mod.save_raw_subscription_uris(sample_uris, state_dir=str(state_dir))
+            raw_path = state_dir / "nodes.uris.txt"
+            self.assertEqual(stat.S_IMODE(raw_path.stat().st_mode), 0o600)
+
+            env = os.environ.copy()
+            env.update({
+                "VPN_CTL_ALLOW_NONROOT_TEST": "1",
+                "VPN_ADAPTER_DRY_RUN": "1",
+                "HOST_VPN_RUN_DIR": str(run_dir),
+                "HOST_VPN_STATE_DIR": str(state_dir),
+                "HOST_VPN_ENV_FILE": str(Path(tmp) / "missing.env"),
+            })
+            res_hwid = subprocess.run(
+                ["bash", str(HOST_VPN / "lib" / "vpn-ctl.sh"), "hwid"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res_hwid.returncode, 0, res_hwid.stderr)
+            self.assertEqual(res_hwid.stdout.strip(), hwid1)
+
+            res_exp = subprocess.run(
+                ["bash", str(HOST_VPN / "lib" / "vpn-ctl.sh"), "export-uris", "-"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res_exp.returncode, 0, res_exp.stderr)
+            self.assertIn("#DE-01", res_exp.stdout)
+            self.assertIn("#NL-02", res_exp.stdout)
+
+    def test_v21_urltest_ip_reputation_metrics_and_select_display(self):
+        mod = load_host_updater()
+
+        # 1. Explicit IP reputation classifier covers all flags
+        self.assertEqual(mod.classify_ip_reputation()[0], "CLEAN")
+        self.assertEqual(mod.classify_ip_reputation(is_vpn=True)[0], "VPN")
+        self.assertEqual(mod.classify_ip_reputation(is_vpn=True, proxy=True)[0], "VPN/PROXY")
+        self.assertEqual(mod.classify_ip_reputation(proxy=True)[0], "PROXY/VPN")
+        self.assertEqual(mod.classify_ip_reputation(hosting=True)[0], "VPN/HOSTING")
+        self.assertEqual(mod.classify_ip_reputation(mobile=True)[0], "MOBILE/LTE")
+        self.assertEqual(mod.classify_ip_reputation(is_tor=True)[0], "TOR/VPN")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            run_dir = Path(tmp) / "run"
+            state_dir.mkdir()
+            run_dir.mkdir()
+
+            catalog_payload = {
+                "updated_at": "2026-12-14 12:00:00 UTC",
+                "total": 4,
+                "nodes": [
+                    {"type": "vless", "tag": "DE-Hosting-01", "server": "93.184.216.1", "server_port": 443},
+                    {"type": "vless", "tag": "NL-Clean-02", "server": "93.184.216.2", "server_port": 443},
+                    {"type": "vless", "tag": "US-Dead-03", "server": "93.184.216.3", "server_port": 443},
+                    {"type": "vless", "tag": "FI-Clean-04", "server": "93.184.216.4", "server_port": 443},
+                ],
+            }
+            (state_dir / "nodes.catalog.json").write_text(json.dumps(catalog_payload), encoding="utf-8")
+            (state_dir / "selected_node").write_text("NL-Clean-02\n", encoding="utf-8")
+
+            fake_rtts = {
+                "DE-Hosting-01": (True, 42.0),
+                "NL-Clean-02": (True, 95.0),
+                "US-Dead-03": (False, 0.0),
+                "FI-Clean-04": (True, 58.0),
+            }
+            fake_rep = {
+                "93.184.216.1": {"ip_flag": "VPN/HOSTING", "ip_flags": ["hosting"], "hosting": True, "proxy": False, "mobile": False, "country": "DE", "org": "AS24940 Hetzner"},
+                "93.184.216.2": {"ip_flag": "CLEAN", "ip_flags": [], "hosting": False, "proxy": False, "mobile": False, "country": "NL", "org": "AS1234 Residential"},
+                "93.184.216.3": {"ip_flag": "VPN/PROXY", "ip_flags": ["proxy", "hosting"], "hosting": True, "proxy": True, "mobile": False, "country": "US", "org": "AS9999 VPN Corp"},
+                "93.184.216.4": {"ip_flag": "CLEAN", "ip_flags": [], "hosting": False, "proxy": False, "mobile": False, "country": "FI", "org": "AS5678 Home ISP"},
+            }
+
+            with (
+                mock.patch.object(mod, "STATE_DIR", str(state_dir)),
+                mock.patch.object(mod, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(mod, "_probe_single_node", side_effect=lambda n, _t=2.5: fake_rtts[n["tag"]]),
+                mock.patch.object(mod, "_resolve_node_host_ip", side_effect=lambda n: (n["tag"], n["server"])),
+                mock.patch.object(mod, "_batch_check_ip_reputation", return_value=fake_rep),
+            ):
+                rc = mod.urltest_catalog_nodes(tcp_only=True, sort_results=True)
+                self.assertEqual(rc, 0)
+
+                metrics_file = state_dir / "nodes.metrics.json"
+                self.assertTrue(metrics_file.is_file())
+                self.assertEqual(stat.S_IMODE(metrics_file.stat().st_mode), 0o644)
+
+                # Live exit-IP verification updates tag with verified_exit=True ('*' suffix)
+                mod.record_live_node_metric(
+                    tag="NL-Clean-02",
+                    latency_ms=64,
+                    exit_ip="203.0.113.55",
+                    hosting=False,
+                    proxy=False,
+                    mobile=False,
+                    is_vpn=False,
+                    is_tor=False,
+                    country="NL",
+                    org="AS1234 Residential",
+                    state_dir=str(state_dir),
+                )
+
+            # 2. Verify `vpn-ctl select` (and `select --clean --sort`) show BOTH latency & IP flag right next to server name
+            env = os.environ.copy()
+            env.update({
+                "VPN_CTL_ALLOW_NONROOT_TEST": "1",
+                "VPN_ADAPTER_DRY_RUN": "1",
+                "HOST_VPN_RUN_DIR": str(run_dir),
+                "HOST_VPN_STATE_DIR": str(state_dir),
+                "HOST_VPN_ENV_FILE": str(Path(tmp) / "missing.env"),
+            })
+            res_sel = subprocess.run(
+                ["bash", str(HOST_VPN / "lib" / "vpn-ctl.sh"), "select"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res_sel.returncode, 0, res_sel.stderr + res_sel.stdout)
+            out = res_sel.stdout
+            self.assertRegex(out, r"DE-Hosting-01\s+\|\s+42 ms\s+\|\s+VPN/HOSTING")
+            self.assertRegex(out, r"NL-Clean-02\s+\|\s+64 ms\s+\|\s+CLEAN\*")
+            self.assertRegex(out, r"US-Dead-03\s+\|\s+TIMEOUT\s+\|\s+VPN/PROXY")
+            self.assertRegex(out, r"FI-Clean-04\s+\|\s+58 ms\s+\|\s+CLEAN")
+
+            # 3. Verify `--clean --sort` hides flagged nodes and sorts fastest CLEAN first (FI-Clean-04 58ms before NL-Clean-02 64ms)
+            res_clean = subprocess.run(
+                ["bash", str(HOST_VPN / "lib" / "vpn-ctl.sh"), "select", "--clean", "--sort"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res_clean.returncode, 0, res_clean.stderr + res_clean.stdout)
+            clean_out = res_clean.stdout
+            self.assertNotIn("DE-Hosting-01", clean_out)
+            self.assertNotIn("US-Dead-03", clean_out)
+            self.assertIn("FI-Clean-04", clean_out)
+            self.assertIn("NL-Clean-02", clean_out)
+            clean_rows = "\n".join(clean_out.splitlines()[1:])
+            self.assertLess(clean_rows.index("FI-Clean-04"), clean_rows.index("NL-Clean-02"))
+
+    def test_v211_xray_json_singbox_json_multischeme_and_ua_fallback(self):
+        mod = load_host_updater()
+
+        # 1. Remnawave/Happ XRAY_JSON array with embedded https:// URL (must NOT misparse as total=1 catalog=0!)
+        xray_payload = json.dumps([
+            {
+                "remarks": "DE-Happ-Reality-01",
+                "dns": {"servers": ["https://1.1.1.1/dns-query"]},
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [{
+                                "address": "93.184.216.34",
+                                "port": 443,
+                                "users": [{"id": "11111111-1111-1111-1111-111111111111", "flow": "xtls-rprx-vision", "encryption": "none"}],
+                            }]
+                        },
+                        "streamSettings": {
+                            "network": "tcp",
+                            "security": "reality",
+                            "realitySettings": {
+                                "serverName": "www.cloudflare.com",
+                                "fingerprint": "chrome",
+                                "publicKey": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+abcde",
+                                "shortId": "1a2b",
+                            },
+                        },
+                    },
+                    {"tag": "direct", "protocol": "freedom"},
+                ],
+            }
+        ]).encode("utf-8")
+        nodes, stats, synth_uris, fmt = mod.parse_subscription_payload(xray_payload, max_nodes=0)
+        self.assertEqual(fmt, "xray-json")
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0]["tag"], "DE-Happ-Reality-01")
+        self.assertEqual(nodes[0]["type"], "vless")
+        self.assertEqual(nodes[0]["tls"]["reality"]["short_id"], "1a2b")
+        self.assertEqual(len(synth_uris), 1)
+        self.assertTrue(synth_uris[0].startswith("vless://11111111-1111-1111-1111-111111111111@93.184.216.34:443?"))
+
+        # 2. Native sing-box JSON subscription with embedded https:// urltest URL
+        sb_payload = json.dumps({
+            "outbounds": [
+                {"type": "urltest", "tag": "auto", "url": "https://www.gstatic.com/generate_204", "outbounds": ["NL-SB-01"]},
+                {
+                    "type": "vless",
+                    "tag": "NL-SB-01",
+                    "server": "93.184.216.35",
+                    "server_port": 443,
+                    "uuid": "22222222-2222-2222-2222-222222222222",
+                    "tls": {"enabled": True, "server_name": "example.com"},
+                },
+                {"type": "direct", "tag": "direct"},
+            ]
+        }).encode("utf-8")
+        sb_nodes, _sb_stats, _sb_uris, sb_fmt = mod.parse_subscription_payload(sb_payload, max_nodes=0)
+        self.assertEqual(sb_fmt, "singbox-json")
+        self.assertEqual(len(sb_nodes), 1)
+        self.assertEqual(sb_nodes[0]["tag"], "NL-SB-01")
+        self.assertEqual(sb_nodes[0]["domain_resolver"], "dns-direct")
+
+        # 3. Comment-prefixed base64 payload + trojan / ss / vmess URI schemes
+        import base64
+        vmess_obj = base64.b64encode(json.dumps({
+            "v": "2", "ps": "FI-VMess-03", "add": "93.184.216.38", "port": "443",
+            "id": "33333333-3333-3333-3333-333333333333", "aid": "0", "net": "ws", "tls": "tls",
+            "sni": "ws.example.com", "host": "ws.example.com", "path": "/v",
+        }).encode("utf-8")).decode("ascii")
+        ss_creds = base64.urlsafe_b64encode(b"aes-256-gcm:supersecret").decode("ascii").rstrip("=")
+        uri_blob = "\n".join([
+            "trojan://my-pass@93.184.216.36:443?sni=cdn.example.com#DE-Trojan-01",
+            f"ss://{ss_creds}@93.184.216.37:8388#NL-SS-02",
+            f"vmess://{vmess_obj}",
+        ]).encode("utf-8")
+        commented_b64 = (
+            b"#profile-title: MyVPN\n#subscription-userinfo: upload=0; download=0\n"
+            + base64.b64encode(uri_blob)
+        )
+        m_nodes, _m_stats, _m_uris, m_fmt = mod.parse_subscription_payload(commented_b64, max_nodes=0)
+        self.assertEqual(m_fmt, "uris")
+        self.assertEqual({n["type"] for n in m_nodes}, {"trojan", "shadowsocks", "vmess"})
+
+        # 4. Smart HWID-preserving UA fallback when default UA returns HTML page
+        seen_uas = []
+
+        def fake_fetch(_url, use_fwmark=False, upstream_proxy_url="", user_agent_override=None):
+            seen_uas.append(user_agent_override or "default")
+            if user_agent_override == "v2rayNG/1.10.0":
+                return uri_blob
+            return b"<!DOCTYPE html><html><body><a href='https://example.com'>Open in Happ</a></body></html>"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            run_dir = Path(tmp) / "run"
+            etc_dir = Path(tmp) / "etc"
+            state_dir.mkdir()
+            run_dir.mkdir()
+            etc_dir.mkdir()
+            (run_dir / "clash_secret").write_text("testsecret\n", encoding="utf-8")
+            with (
+                mock.patch.object(mod, "STATE_DIR", str(state_dir)),
+                mock.patch.object(mod, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(mod, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(mod, "fetch_subscription_bytes", side_effect=fake_fetch),
+                mock.patch.object(mod, "run_bootstrap_cmd", return_value=None),
+                mock.patch.object(mod, "atomic_apply_config", return_value=(True, True, "")),
+                mock.patch.dict(os.environ, {
+                    "VPN_SUBSCRIPTION_URL": "https://allvsub.cc/test-token",
+                    "VPN_PROBE_NODES": "0",
+                    "VPN_SINGLE_NODE_MODE": "1",
+                    "VPN_SUB_USER_AGENT": "",
+                    "VPN_INIT_BACKEND": "none",
+                }, clear=False),
+            ):
+                ok = mod.perform_update(cold_start=False)
+                self.assertTrue(ok)
+                self.assertIn("default", seen_uas)
+                self.assertIn("sing-box/1.12.8", seen_uas)
+                self.assertIn("v2rayNG/1.10.0", seen_uas)
+                cat = json.loads((state_dir / "nodes.catalog.json").read_text(encoding="utf-8"))
+                self.assertEqual(cat["total"], 3)
+
+    def test_v212_xray_pinned_tls_compat_utls_and_l7_coldstart(self):
+        mod = load_host_updater()
+
+        # 1. Xray v26+ decoy SNI + .home.arpa cert pinning / verifyPeerCertByName + unpinned allowInsecure
+        xray_pinned_payload = json.dumps([
+            {
+                "remarks": "NashVPN-FI-Pinned",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [{
+                                "address": "194.34.133.74",
+                                "port": 443,
+                                "users": [{"id": "11111111-1111-1111-1111-111111111111", "flow": "xtls-rprx-vision"}],
+                            }]
+                        },
+                        "streamSettings": {
+                            "network": "tcp",
+                            "security": "tls",
+                            "tlsSettings": {
+                                "serverName": "mzona.net",
+                                "fingerprint": "qq",
+                                "pinnedPeerCertSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                            },
+                        },
+                    }
+                ],
+            },
+            {
+                "remarks": "PaperVPN-DE-VerifyName",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [{
+                                "address": "93.184.216.50",
+                                "port": 443,
+                                "users": [{"id": "22222222-2222-2222-2222-222222222222", "flow": "xtls-rprx-vision"}],
+                            }]
+                        },
+                        "streamSettings": {
+                            "network": "tcp",
+                            "security": "tls",
+                            "tlsSettings": {
+                                "serverName": "mzona.net",
+                                "fingerprint": "chrome_auto",
+                                "verifyPeerCertByName": "ci-0c94ea.home.arpa",
+                            },
+                        },
+                    }
+                ],
+            },
+            {
+                "remarks": "Unpinned-AllowInsecure-Node",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [{
+                                "address": "93.184.216.51",
+                                "port": 443,
+                                "users": [{"id": "33333333-3333-3333-3333-333333333333"}],
+                            }]
+                        },
+                        "streamSettings": {
+                            "network": "tcp",
+                            "security": "tls",
+                            "tlsSettings": {
+                                "serverName": "example.com",
+                                "allowInsecure": True,
+                            },
+                        },
+                    }
+                ],
+            },
+        ]).encode("utf-8")
+
+        nodes, stats, synth_uris, fmt = mod.parse_subscription_payload(
+            xray_pinned_payload,
+            allow_insecure=False,
+            allow_pinned_tls_compat=True,
+            max_nodes=0,
+        )
+        self.assertEqual(fmt, "xray-json")
+        self.assertEqual(len(nodes), 2)
+        self.assertEqual(stats["pinned_tls_compat"], 2)
+        self.assertEqual(stats["skipped_insecure"], 1)  # unpinned allowInsecure STILL rejected!
+        by_tag = {n["tag"]: n for n in nodes}
+        self.assertTrue(by_tag["NashVPN-FI-Pinned"]["tls"]["insecure"])
+        self.assertEqual(by_tag["NashVPN-FI-Pinned"]["tls"]["utls"]["fingerprint"], "qq")
+        self.assertTrue(by_tag["PaperVPN-DE-VerifyName"]["tls"]["insecure"])
+        self.assertEqual(by_tag["PaperVPN-DE-VerifyName"]["tls"]["utls"]["fingerprint"], "chrome")
+        self.assertEqual(len(synth_uris), 2)
+        self.assertTrue(all("allowInsecure=1" in u for u in synth_uris))
+
+        # 2. Disabling VPN_ALLOW_PINNED_TLS_COMPAT strictly rejects pinned-cert nodes when allow_insecure=False
+        nodes_strict, stats_strict, _u, _f = mod.parse_subscription_payload(
+            xray_pinned_payload,
+            allow_insecure=False,
+            allow_pinned_tls_compat=False,
+            max_nodes=0,
+        )
+        self.assertEqual(len(nodes_strict), 0)
+        self.assertEqual(stats_strict["skipped_insecure"], 3)
+        self.assertEqual(stats_strict["pinned_tls_compat"], 0)
+
+        # 3. uTLS fingerprint alias normalization
+        self.assertEqual(mod._normalize_utls_fingerprint("qq"), "qq")
+        self.assertEqual(mod._normalize_utls_fingerprint("chrome_auto"), "chrome")
+        self.assertEqual(mod._normalize_utls_fingerprint("firefox_auto"), "firefox")
+        self.assertEqual(mod._normalize_utls_fingerprint("none"), "")
+        self.assertEqual(mod._normalize_utls_fingerprint("exotic-client"), "chrome")
+
+        # 4. Cold-start single-node selection prefers L7-verified node over faster TCP-only broken-TLS node
+        n_broken = {"type": "vless", "tag": "FastTCP-BrokenTLS", "server": "93.184.216.60", "server_port": 443}
+        n_working = {"type": "vless", "tag": "Working-L7-Node", "server": "93.184.216.61", "server_port": 443}
+        with (
+            mock.patch.object(mod, "probe_reachable_nodes", return_value=([n_broken, n_working], 2, 2)),
+            mock.patch.object(
+                mod,
+                "_urltest_batch_via_singbox",
+                return_value={"FastTCP-BrokenTLS": None, "Working-L7-Node": 74},
+            ),
+        ):
+            active, default_tag, pin_mode, cat_idx = mod._select_active_nodes_from_catalog(
+                all_nodes=[n_broken, n_working],
+                prev_selected_node="",
+                explicit_auto_requested=False,
+                single_node_mode=True,
+                exclude_lte=True,
+                probe_enabled=True,
+                protocol_order=["vless"],
+                max_nodes=30,
+            )
+            self.assertEqual(pin_mode, "MANUAL")
+            self.assertEqual(default_tag, "Working-L7-Node")
+            self.assertEqual(len(active), 1)
+            self.assertEqual(cat_idx, 2)
+
+    def test_v213_singbox_proxies_delay_aliases_and_ipapi_is_fallback(self):
+        import http.server
+        import threading
+
+        mod = load_host_updater()
+
+        # 1. Verify _urltest_batch_via_singbox uses native /proxies/{alias}/delay (NOT /group/.../delay)
+        #    and safely maps Cyrillic + slash tags back to original node names.
+        seen_paths = []
+
+        class _MockClashHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_paths.append(self.path)
+                if self.path == "/proxies":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"proxies":{}}')
+                elif self.path.startswith("/proxies/n0/delay?"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"delay": 118}')
+                elif self.path.startswith("/proxies/n1/delay?"):
+                    self.send_response(503)
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _MockClashHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_sb = Path(tmp) / "fake-sing-box"
+                fake_sb.write_text("#!/bin/sh\nsleep 10\n", encoding="utf-8")
+                fake_sb.chmod(0o755)
+                nodes = [
+                    {
+                        "type": "vless",
+                        "tag": "HelmProxy / Голландский штурвал Сингапур",
+                        "server": "edge.example.com",
+                        "server_port": 443,
+                        "uuid": "11111111-1111-1111-1111-111111111111",
+                        "tls": {"enabled": True, "server_name": "mzona.net", "insecure": True},
+                    },
+                    {
+                        "type": "vless",
+                        "tag": "NashVPN Финляндия",
+                        "server": "194.34.133.74",
+                        "server_port": 443,
+                        "uuid": "22222222-2222-2222-2222-222222222222",
+                        "tls": {"enabled": True, "server_name": "mzona.net", "insecure": True},
+                    },
+                ]
+                with (
+                    mock.patch.object(mod, "RUN_VPN_DIR", tmp),
+                    mock.patch.object(mod, "_pick_free_loopback_port", return_value=port),
+                ):
+                    delays = mod._urltest_batch_via_singbox(
+                        nodes,
+                        sing_box_bin=str(fake_sb),
+                        timeout_ms=3000,
+                        resolved_ips={"HelmProxy / Голландский штурвал Сингапур": "93.184.216.34"},
+                    )
+                self.assertIsNotNone(delays)
+                self.assertEqual(delays["HelmProxy / Голландский штурвал Сингапур"], 118)
+                self.assertIsNone(delays["NashVPN Финляндия"])
+                self.assertTrue(any(p.startswith("/proxies/n0/delay?") for p in seen_paths))
+                self.assertFalse(any("/group/" in p for p in seen_paths))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. Verify _batch_check_ip_reputation falls back to https://api.ipapi.is/?q=<ip> when ip-api.com fails
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=5):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "ip-api.com/batch" in url:
+                    raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+                if "api.ipapi.is/?q=194.34.133.74" in url:
+                    return _FakeResp(json.dumps({
+                        "ip": "194.34.133.74",
+                        "is_vpn": True,
+                        "is_proxy": False,
+                        "is_datacenter": True,
+                        "is_mobile": False,
+                        "is_tor": False,
+                        "location": {"country_code": "FI"},
+                        "asn": {"org": "Example Hosting"},
+                    }).encode("utf-8"))
+                if "api.ipapi.is/?q=93.184.216.34" in url:
+                    return _FakeResp(json.dumps({
+                        "ip": "93.184.216.34",
+                        "is_vpn": False,
+                        "is_proxy": False,
+                        "is_datacenter": False,
+                        "is_mobile": False,
+                        "is_tor": False,
+                        "location": {"country_code": "DE"},
+                        "asn": {"org": "Clean Residential ISP"},
+                    }).encode("utf-8"))
+                raise RuntimeError(f"unexpected url: {url}")
+
+        with mock.patch.object(mod.urllib.request, "build_opener", return_value=_FakeOpener()):
+            rep = mod._batch_check_ip_reputation(["194.34.133.74", "93.184.216.34"])
+        self.assertEqual(rep["194.34.133.74"]["ip_flag"], "VPN")
+        self.assertEqual(rep["93.184.216.34"]["ip_flag"], "CLEAN")
+
+    def test_v214_zero_downtime_preflight_and_fast_select(self):
+        mod = load_host_updater()
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            catalog_nodes = [
+                {
+                    "type": "vless",
+                    "tag": "Dead-TCP-Node",
+                    "server": "198.51.100.10",
+                    "server_port": 443,
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                },
+                {
+                    "type": "vless",
+                    "tag": "Dead-TLS-Node",
+                    "server": "198.51.100.20",
+                    "server_port": 443,
+                    "uuid": "22222222-2222-2222-2222-222222222222",
+                },
+                {
+                    "type": "vless",
+                    "tag": "Healthy-L7-Node",
+                    "server": "198.51.100.30",
+                    "server_port": 443,
+                    "uuid": "33333333-3333-3333-3333-333333333333",
+                },
+            ]
+            (state_dir / "nodes.catalog.json").write_text(
+                json.dumps({"updated_at": "2026-12-14 00:00:00 UTC", "nodes": catalog_nodes}),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(mod, "STATE_DIR", str(state_dir)), mock.patch.dict(
+                os.environ, {"VPN_UPSTREAM_PROXY": ""}, clear=False
+            ):
+                # 1. Stage 1 TCP failure -> fast reject + TIMEOUT saved to nodes.metrics.json
+                with (
+                    mock.patch.object(mod, "_probe_single_node", return_value=(False, 9999.0)),
+                    mock.patch.object(mod, "_urltest_batch_via_singbox") as m_l7,
+                ):
+                    ok, tag, ms, err = mod.preflight_catalog_node("1")
+                self.assertFalse(ok)
+                self.assertEqual(tag, "Dead-TCP-Node")
+                self.assertIsNone(ms)
+                self.assertIn("TCP unreachable", err)
+                m_l7.assert_not_called()
+                metrics = mod.load_node_metrics(str(state_dir))
+                self.assertIn("Dead-TCP-Node", metrics)
+                self.assertFalse(metrics["Dead-TCP-Node"]["reachable"])
+                self.assertIsNone(metrics["Dead-TCP-Node"]["latency_ms"])
+
+                # 2. Stage 2 L7 failure -> reject + TIMEOUT saved to nodes.metrics.json
+                with (
+                    mock.patch.object(mod, "_probe_single_node", return_value=(True, 35.0)),
+                    mock.patch.object(mod, "_resolve_node_host_ip", return_value=("Dead-TLS-Node", "198.51.100.20")),
+                    mock.patch.object(mod, "_urltest_batch_via_singbox", return_value={"Dead-TLS-Node": None}),
+                ):
+                    ok, tag, ms, err = mod.preflight_catalog_node("2")
+                self.assertFalse(ok)
+                self.assertEqual(tag, "Dead-TLS-Node")
+                self.assertIsNone(ms)
+                self.assertIn("L7 HTTPS/TLS", err)
+                metrics = mod.load_node_metrics(str(state_dir))
+                self.assertFalse(metrics["Dead-TLS-Node"]["reachable"])
+                self.assertIsNone(metrics["Dead-TLS-Node"]["latency_ms"])
+
+                # 3. Stage 2 L7 success -> pass with measured latency
+                with (
+                    mock.patch.object(mod, "_probe_single_node", return_value=(True, 28.0)),
+                    mock.patch.object(mod, "_resolve_node_host_ip", return_value=("Healthy-L7-Node", "198.51.100.30")),
+                    mock.patch.object(mod, "_urltest_batch_via_singbox", return_value={"Healthy-L7-Node": 92}),
+                ):
+                    ok, tag, ms, err = mod.preflight_catalog_node("3")
+                self.assertTrue(ok)
+                self.assertEqual(tag, "Healthy-L7-Node")
+                self.assertEqual(ms, 92)
+                self.assertEqual(err, "")
+
+                # 4. direct is blocked; auto-proxy passes immediately
+                ok_d, _, _, _ = mod.preflight_catalog_node("direct")
+                self.assertFalse(ok_d)
+                ok_a, tag_a, _, _ = mod.preflight_catalog_node("auto-proxy")
+                self.assertTrue(ok_a)
+                self.assertEqual(tag_a, "auto-proxy")
+
+            # 5. Upstream proxy skips direct TCP probe and validates via Stage 2
+            with mock.patch.object(mod, "STATE_DIR", str(state_dir)), mock.patch.dict(
+                os.environ, {"VPN_UPSTREAM_PROXY": "http://127.0.0.1:8080"}, clear=False
+            ):
+                with (
+                    mock.patch.object(mod, "_probe_single_node") as m_tcp,
+                    mock.patch.object(mod, "_resolve_node_host_ip", return_value=("Healthy-L7-Node", "198.51.100.30")),
+                    mock.patch.object(mod, "_urltest_batch_via_singbox", return_value={"Healthy-L7-Node": 140}),
+                ):
+                    ok, tag, ms, err = mod.preflight_catalog_node("3")
+                self.assertTrue(ok)
+                self.assertEqual(ms, 140)
+                m_tcp.assert_not_called()
+
+        # 6. Static invariants in vpn-ctl.sh: preflight before activate, parallel probe/metrics, fixed cmd_retest
+        ctl_src = (HOST_VPN / "lib" / "vpn-ctl.sh").read_text(encoding="utf-8")
+        self.assertIn("--preflight", ctl_src)
+        self.assertLess(ctl_src.index("--preflight"), ctl_src.index("--activate"))
+        self.assertIn("ThreadPoolExecutor(max_workers=2)", ctl_src)
+        self.assertIn("ThreadPoolExecutor(max_workers=3)", ctl_src)
+        self.assertIn("/proxies/auto-proxy/delay", ctl_src)
+        self.assertNotIn("/group/auto-proxy/delay", ctl_src)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
 
 
 

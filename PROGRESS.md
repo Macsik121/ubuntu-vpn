@@ -1,0 +1,53 @@
+# `ubuntu-vpn` v3.0 — Autonomous Execution Tracker
+
+STATUS: IN_PROGRESS
+CURRENT_WAVE: Wave 0
+BASELINE: v2.1.4
+
+> **Правило для агента:** обновляй этот файл после каждого завершённого шага (`[ ]` → `[~]` → `[x]` или `[BLOCKED]`) перед `git commit`. Не переходи к следующей волне, пока все обязательные пункты текущей не отмечены `[x]` и `./scripts/verify-all.sh` не зелёный.
+
+---
+
+## Wave 0 (P0) — Страховочная сетка, золотые фикстуры и новый `vpn-ctl diag`
+- [ ] **W0.1** Создать золотой набор анонимизированных фикстур в `tests/fixtures/` (`happ_xray_pinned.json`, `happ_hwid_notice.txt`, `nekobox_base64.txt`, `nekobox_plain.txt`, `singbox_sub.json`, `adversarial_payloads.txt`) и покрыть их unit-тестами.
+- [ ] **W0.2** Добавить реальную валидацию `sing-box check -c` в `tests/` и `.github/workflows/ci.yml` (pinned `sing-box 1.12.8` с SHA256; локально кэшировать в `.tools/sing-box` если доступен интернет) + `ruff`/`shellcheck` в CI.
+- [ ] **W0.3** Переработать `lib/vpn-diag.sh`: автосохранение в `/var/log/devinfra-vpn/diag/diag-YYYYMMDD-HHMMSS/diag-report.txt` (+ symlink `latest`, без `sudo` — `~/.local/state/ubuntu-vpn/diag/`), ротация последних 10, `O_NOFOLLOW` + `0600` + безопасная выдача чтения `$SUDO_USER`, сбор 7 шагов + `journalctl` 4 юнитов + redacted `vpn.env`/`config.active.json`/`ip route`/`iptables -S DEVINFRA_*`, двухслойная редакция + канареечный unit-тест, флаги `--fast` (по умолчанию, ≤ 5 с), `--full` (параллельный `ping`), `--no-save`, `--out`.
+- [ ] **W0.4** Добавить команду `vpn-ctl logs [sing-box|updater|watchdog|status|all] [-n N] [-f] [--save]` через единый фильтр редакции + тесты.
+
+## Wave 1 (P0) — Межпроцессная синхронизация (`flock`) и Strangler Fig рефакторинг
+- [ ] **W1.1** Ввести `lib/ubuntu_vpn/locking.py` (`fcntl.flock`: `/run/devinfra-vpn/ctl.lock` и `/run/devinfra-vpn/metrics.lock`) и перевести `bootstrap-allow` / `DEVINFRA_BS` на пакетный список хостов (единый revoke в `finally`) + тесты на отсутствие гонки.
+- [ ] **W1.2** Выделить модули `lib/ubuntu_vpn/` (`config.py`, `redaction.py`, `fetcher.py`, `parsers/`, `builder.py`, `prober.py`, `reputation.py`, `catalog.py`, `cli.py`) по Strangler Fig с сохранением `lib/vpn-sub-updater.py` как совместимого shim-фасада (все старые тесты и `systemd`-юниты зелёные).
+- [ ] **W1.3** Облегчить `lib/vpn-ctl.sh`: вынести встроенные `python3 - <<'PYEOF'` блоки в `ubuntu_vpn.cli`, оставив в Bash тонкий системный слой (`root`, `flock`, `iptables`, `ip`, `systemctl`, `resolvectl`).
+- [ ] **W1.4** Обновить `install.sh` и `uninstall.sh` для установки/удаления пакета `lib/ubuntu_vpn/` целиком (с очисткой устаревших файлов) + тесты на dry-run / staging install.
+
+## Wave 2 (P0) — Первоклассная мультиподписка (Happ + NekoBox одновременно)
+- [ ] **W2.1** Реализовать Sources Registry (`/etc/devinfra-vpn/subscriptions.conf` и/или `VPN_SUBSCRIPTION_URLS`) с 100% обратной совместимостью со старым `VPN_SUBSCRIPTION_URL` (zero-config upgrade) и `schema_version` во всех JSON state-файлах.
+- [ ] **W2.2** Реализовать per-source профили (`auto|happ|nekobox|singbox|xray`, `hwid=on|off`, `pinned_tls_compat=on|off`, `allow_insecure=0|1`) со строгой изоляцией `x-hwid` (никогда не слать на `nekobox`/чужие домены) + unit-тесты на утечку заголовков.
+- [ ] **W2.3** Реализовать отказоустойчивый параллельный fetch всех источников в едином пакетном `bootstrap-allow` окне + кэш успешного `(UA, format)` по домену (`sources.state.json`) + fallback на последний валидный кэш упавшего источника.
+- [ ] **W2.4** Ввести стабильный `node_id`, метку источника (`[happ]`/`[nekobox]`), дисэмбигуацию коллизий тегов, фильтр `--source <name>` в `list`/`urltest`/`select`, детальную сводку причин отсева (`skipped_xhttp`, `skipped_insecure`, ...) и проверку `export-uris` для NekoBox.
+
+## Wave 3 (P0) — Производительность `urltest`, `select`, `status`, `watchdog`
+- [ ] **W3.1** Оптимизировать `vpn-ctl urltest`: 2-фазный конвейер (быстрый TCP+DNS фильтр → ephemeral `sing-box` с VM-safe concurrency `12–16` и адаптивным снижением при серии таймаутов), живой прогресс-бар в `stderr`, корректный `SIGINT` с сохранением частичных метрик.
+- [ ] **W3.2** Реализовать дисковый TTL-кэш IP-репутации (`ip_reputation_cache.json`, `schema_version: 1`) с жёстким разделением `kind: "entry_ip"` (TTL 24 ч) и `kind: "exit_ip"` (TTL 72 ч, честная метка `*`) + unit-тесты.
+- [ ] **W3.3** Оптимизировать `vpn-ctl select`: объединить `preflight + activate` в один вызов `ubuntu_vpn.cli` (честный цикл `preflight -> atomic write -> 1 быстрый рестарт -> параллельный live-чек`, без hot-swap) + добавить `sudo vpn-ctl select --best [--no-lte] [--clean] [--source <name>]`.
+- [ ] **W3.4** Сделать `vpn-ctl status` строго offline (`< 0.3 с`) + добавить `vpn-ctl status --refresh`; перевести `vpn-watchdog.sh` на параллельный probe (`--connect-timeout 2 --max-time 4`) + экспоненциальный backoff; обновить `vpn-status-server.py` (`:9099`) для отображения источника и кэш-метрик.
+
+## Wave 4 (P1–P2) — Жизненный цикл, надёжность и финальные гейты
+- [ ] **W4.1** Усилить `install.sh`: повторное использование установленного `sing-box` с проверкой SHA256, бэкап `lib/` и state-файлов перед апгрейдом, автоматический откат при ошибке `sing-box check` или `vpn-ctl init`.
+- [ ] **W4.2** Проверить и усилить `hooks/devinfra-vpn-sleep`, `hooks/90-devinfra-vpn`, `rp_filter=2` и авторотацию кэшей (`cache.db`, `diag/`).
+- [ ] **W4.3** Добавить benchmark-тест (парсинг + дедупликация + фильтрация 1000 узлов из 2 подписок `< 250 мс`) и проверить, что `./scripts/verify-all.sh` включает все новые гейты.
+
+## Final — Документация, релизный отчёт и закрытие
+- [ ] **F1** Обновить `CHANGELOG.md` (запись `[3.0.0]`) и `README.md` (мультиподписка, `vpn-ctl diag`, `vpn-ctl logs`, `select --best`, `status --refresh`).
+- [ ] **F2** Создать `FINAL_REPORT.md` (итоги по всем волнам + результаты `./scripts/verify-all.sh`) и `V3_ACCEPTANCE.md` (5-командный smoke-чеклист для живой проверки на Ubuntu VM).
+- [ ] **F3** Прогнать финальный `./scripts/verify-all.sh`, сменить заголовок выше на `STATUS: V2_COMPLETE` и сделать финальный коммит.
+
+---
+
+## Gate History
+| Дата (UTC) | Шаг | Результат `./scripts/verify-all.sh` | Коммит |
+| :--- | :--- | :--- | :--- |
+| baseline | v2.1.4 | PASS (initial baseline) | baseline |
+
+## Blockers
+*(Пока нет. Заполняется только при срабатывании Circuit Breaker после 3 попыток.)*

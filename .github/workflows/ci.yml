@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Syntax, LF, unit tests & dry-run preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check bash syntax & LF line endings
+        run: |
+          set -euo pipefail
+          for f in install.sh uninstall.sh lib/*.sh hooks/*; do
+            bash -n "$f"
+            if grep -q $'\r' "$f"; then
+              echo "CRLF detected in $f" >&2
+              exit 1
+            fi
+          done
+
+      - name: Validate JSON config template & Python bytecode
+        run: |
+          set -euo pipefail
+          python3 -m json.tool config/config.json.example >/dev/null
+          python3 -m py_compile lib/vpn-sub-updater.py lib/vpn-status-server.py tests/*.py
+
+      - name: Run unit test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Verify installer & uninstaller dry-run
+        run: |
+          set -euo pipefail
+          bash install.sh --dry-run
+          bash uninstall.sh --dry-run --purge
+          bash lib/vpn-diag.sh --dry-run

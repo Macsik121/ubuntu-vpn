@@ -5,11 +5,13 @@
 
 Standalone native Linux host VPN daemon built and **verified on Ubuntu** (`systemd` + `sing-box 1.12.8`, `stack: "mixed"`), structured with pluggable OS adapters for broader Linux compatibility.
 
-### Key Architecture Highlights (v2)
-- **Full 500+ Server Catalog + Single-Node Pinning (`VPN_SINGLE_NODE_MODE=1`):** saves every valid server from your subscription into `/var/lib/devinfra-vpn/nodes.catalog.json` (`sudo vpn-ctl list [filter] [--no-lte]`) while running **strictly 1 selected server** in `sing-box` — no 30-node cap and no background `urltest` noise.
+### Key Architecture Highlights (v2.1)
+- **Happ / Remnawave HWID Subscription Support:** works out of the box with HWID-enforced subscriptions (including `happ://add/...` deep links) by sending `User-Agent: Happ/2.4.0` + persistent per-host `x-hwid` (`/var/lib/devinfra-vpn/hwid`, `0600`), `x-device-os`, `x-ver-os`, and `x-device-model` — never burning extra device slots.
+- **Full-Catalog URLTest + Explicit VPN/Proxy IP Flag Check (`vpn-ctl urltest`):** benchmarks all catalog servers via ephemeral no-TUN `sing-box` L7 URLTest (`generate_204`) and bulk IP reputation check, then displays **BOTH latency (`ms`/`TIMEOUT`) and explicit VPN/Proxy/Hosting/Clean IP flags right next to every server name** in `vpn-ctl select` and `vpn-ctl list`.
+- **Full 500+ Server Catalog + Single-Node Pinning (`VPN_SINGLE_NODE_MODE=1`):** saves every valid server from your subscription into `/var/lib/devinfra-vpn/nodes.catalog.json` while running **strictly 1 selected server** in `sing-box` — no 30-node cap and no background `urltest` noise.
 - **Zero Silent Auto-Switching (`VPN_AUTO_FAILOVER=0` default):** your pinned server is persisted in `/var/lib/devinfra-vpn/selected_node` (survives reboots & 6h subscription refreshes) and is **never** switched behind your back on transient network jitter.
 - **0ms Boot Leak Window & Host-Safe Kill-Switch:** `Before=network-pre.target` + dedicated chains (`DEVINFRA_OUT`, `DEVINFRA_OUT6`, `DEVINFRA_DNS_NAT`, `DEVINFRA_FWD`, `DEVINFRA_MASQ`) that never flush UFW, firewalld, Docker, or Tailscale rules.
-- **Rich Server Card & IP Reputation Check:** `vpn-ctl status` and `vpn-ctl check-ip` show protocol/flow/uTLS/SNI, endpoint `host:port`, `sing-box` uptime, TUN IP/MTU, live exit IP, **IP reputation (`hosting`/`proxy`/`mobile`)**, and **Host vs IP timezone mismatch** (`whoerip.com` readiness).
+- **Rich Server Card & Live IP Verification:** `vpn-ctl status` and `vpn-ctl check-ip` show protocol/flow/uTLS/SNI, endpoint `host:port`, `sing-box` uptime, TUN IP/MTU, live exit IP, **explicit VPN/Proxy/Hosting/Tor/Mobile flags (`ipapi.is` + `ip-api.com`)**, and **Host vs IP timezone mismatch**.
 - **LTE/Mobile Node Protection (`VPN_EXCLUDE_LTE=1`):** tags `[LTE]` nodes in the catalog and excludes them from automatic cold-start / `auto-proxy` pools (while keeping them manually selectable).
 
 ### OS Support Matrix
@@ -19,6 +21,8 @@ Standalone native Linux host VPN daemon built and **verified on Ubuntu** (`syste
 | **Primary / Verified** | **Ubuntu** (`systemd` + `systemd-resolved` + `iptables-nft` + NetworkManager) | **V3** — live Ubuntu VM tested (`vpn-ctl diag`, `whoerip.com`, `ipinfo.io/json`, `ipleak.net`, `dnsleaktest.com`) |
 | **Compatible (by design)** | Debian, Fedora, Arch Linux (`systemd` + `iptables-nft`) | **V1** — pluggable adapters & CI tests |
 | **Out of scope** | OpenRC / runit / pure `nftables` without `iptables-nft` | Not shipped as native units |
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) ([Русская версия](docs/ARCHITECTURE.ru.md)) for the portable cross-Linux architectural blueprint (6 OS adapter ports, desktop/server/immutable/OpenWrt/Android/WSL2 adaptation matrix).
 
 ---
 
@@ -56,6 +60,9 @@ Open the local status dashboard in any browser: **`http://127.0.0.1:9099`** (inc
 ubuntu-vpn/
 ├── install.sh                       # Preflight + pinned sing-box 1.12.8 (SHA256) + systemd/hooks/Polkit installer
 ├── uninstall.sh                     # Clean teardown (preserves host UFW/Docker; --purge deletes /etc/devinfra-vpn)
+├── docs/
+│   ├── ARCHITECTURE.md              # Cross-Linux portable daemon architecture & OS adaptation matrix (EN)
+│   └── ARCHITECTURE.ru.md           # Cross-Linux portable daemon architecture & OS adaptation matrix (RU)
 ├── config/
 │   ├── vpn.env.example              # Host configuration template -> /etc/devinfra-vpn/vpn.env (0600 root:root)
 │   └── config.json.example          # Static sing-box 1.12 fallback config (stack=mixed, dns-in :1053)
@@ -91,15 +98,18 @@ ubuntu-vpn/
 | Command | Description |
 |---|---|
 | `vpn-ctl status` | Read-only detailed server card: mode, pinning, protocol/SNI/uTLS, endpoint, uptime, TUN IP/MTU, exit IP, reputation & TZ check |
-| `vpn-ctl check-ip` | Live non-cached IP reputation (`hosting`/`proxy`/`mobile`) & Host-vs-IP timezone check (`whoerip.com` readiness) |
+| `vpn-ctl check-ip` | Live non-cached explicit VPN/Proxy/Hosting/Tor/Mobile IP check (`ipapi.is` + `ip-api.com`) & Host-vs-IP timezone check |
 | `sudo vpn-ctl diag` | Sequential 7-step diagnostics (`ping -c 4`, `dig`, `curl https://ipinfo.io/json`, IPv6/DNS leak, routes, Docker, MTU) |
-| `sudo vpn-ctl list [filter] [--no-lte]` | Browse & search **all 500+ servers** in your subscription catalog (original `#index` preserved for `select`) |
-| `sudo vpn-ctl select <num\|tag>` | Pin strictly 1 server cleanly (flushes sockets, `cache.db`, and DNS cache; auto-rolls back dead nodes) |
+| `sudo vpn-ctl urltest [filter] [--no-lte] [--clean] [--deep-ip N]` | Benchmark **all catalog servers** (ephemeral no-TUN `sing-box` L7 URLTest + bulk VPN/Proxy IP reputation check) |
+| `sudo vpn-ctl list [filter] [--no-lte] [--clean] [--sort]` | Browse & filter **all 500+ servers** with both latency (`ms`/`TIMEOUT`) and VPN/Proxy IP flags shown next to each name |
+| `sudo vpn-ctl select [<num\|tag> \| --clean --sort]` | Without target: list servers with latency + IP flags; with target: pin strictly 1 server cleanly & verify live exit IP |
 | `sudo vpn-ctl auto` | Opt in to automatic non-LTE `auto-proxy` urltest pool (`interval: 10m`, `tolerance: 200`) |
 | `sudo vpn-ctl strict` | Enforce fail-closed IPv4 + IPv6 + DNS kill-switch (default) |
 | `sudo vpn-ctl direct` | Intentionally stop VPN and switch to direct ISP egress (sends desktop alert) |
 | `sudo vpn-ctl proxy` | Disable TUN; expose local HTTP/SOCKS5 mixed proxy on `127.0.0.1:2080` only |
-| `sudo vpn-ctl update` | Refresh full 500+ server catalog immediately (preserves your pinned server across refreshes) |
+| `sudo vpn-ctl update` | Refresh full 500+ catalog with automatic Happ/Remnawave HWID headers (preserves your pinned server) |
+| `sudo vpn-ctl hwid` | Print the persistent per-host HWID sent to Happ/Remnawave subscription panels |
+| `sudo vpn-ctl export-uris [file\|-]` | Export decoded raw server URIs fetched via HWID (for NekoBox clipboard/file import) |
 | `sudo vpn-ctl restart` | Cleanly restart `sing-box`, dashboard, and watchdog after upgrades |
 | `sudo vpn-ctl export-sfa out.json` | Export Android `sing-box` (SFA) compatible configuration |
 

@@ -1,0 +1,35 @@
+# Secrets & local runtime configs (NEVER commit)
+.env
+.env.*
+config/vpn.env
+config/config.json
+config/config.active.json
+config/config.last-good.json
+*.secret
+clash_secret
+
+# Runtime artifacts & diagnostic dumps
+*.log
+*.pid
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+diagnostics/
+.tools/
+*.tar.gz
+*.zip
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

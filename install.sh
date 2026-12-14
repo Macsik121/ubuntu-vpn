@@ -35,16 +35,22 @@ SLEEP_HOOK_DIR="${HOST_VPN_SLEEP_HOOK_DIR:-/usr/lib/systemd/system-sleep}"
 DRY_RUN=0
 NO_ENABLE=0
 SKIP_SINGBOX_DOWNLOAD=0
+SINGBOX_TARBALL="${VPN_SINGBOX_TARBALL:-}"
+SINGBOX_URL="${VPN_SINGBOX_URL:-}"
+SINGBOX_PROXY="${VPN_INSTALL_PROXY:-}"
 
 usage() {
     cat <<EOF
 Usage: sudo ./install.sh [OPTIONS]
 
 Options:
-  --dry-run                Run preflight & print installation plan without modifying system
-  --no-enable              Install binaries/units without enabling or starting systemd services
-  --skip-singbox-download  Reuse existing sing-box binary at ${LIB_DIR}/sing-box (offline install)
-  -h, --help               Show this help
+  --dry-run                  Run preflight & print installation plan without modifying system
+  --no-enable                Install binaries/units without enabling or starting systemd services
+  --skip-singbox-download    Reuse existing sing-box binary at ${LIB_DIR}/sing-box (offline install)
+  --singbox-tarball <path>   Install sing-box from a local .tar.gz file (SHA256 verified)
+  --singbox-url <url>        Download sing-box tarball from a custom URL/mirror (SHA256 verified)
+  --proxy <url>              Use an HTTP/SOCKS5 proxy for the sing-box download (e.g. socks5h://127.0.0.1:2080)
+  -h, --help                 Show this help
 EOF
 }
 
@@ -53,6 +59,9 @@ while [[ $# -gt 0 ]]; do
         --dry-run)               DRY_RUN=1; shift ;;
         --no-enable)             NO_ENABLE=1; shift ;;
         --skip-singbox-download) SKIP_SINGBOX_DOWNLOAD=1; shift ;;
+        --singbox-tarball)       SINGBOX_TARBALL="${2:?--singbox-tarball requires a path}"; shift 2 ;;
+        --singbox-url)           SINGBOX_URL="${2:?--singbox-url requires a URL}"; shift 2 ;;
+        --proxy)                 SINGBOX_PROXY="${2:?--proxy requires a proxy URL}"; shift 2 ;;
         -h|--help)               usage; exit 0 ;;
         *)                       echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
     esac
@@ -155,7 +164,7 @@ install_singbox() {
         echo "[install] Reusing existing sing-box binary at ${target}"
         return 0
     fi
-    if [[ -x "$target" ]] && "$target" version 2>/dev/null | grep -q "${SING_BOX_VERSION}"; then
+    if [[ -z "$SINGBOX_TARBALL" && -x "$target" ]] && "$target" version 2>/dev/null | grep -q "${SING_BOX_VERSION}"; then
         echo "[install] Pinned sing-box ${SING_BOX_VERSION} already present at ${target}"
         return 0
     fi
@@ -165,14 +174,67 @@ install_singbox() {
     trap 'rm -rf "${tmpdir:-}"' RETURN
 
     local tarball="sing-box-${SING_BOX_VERSION}-linux-${ARCH}.tar.gz"
-    local url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${tarball}"
-    echo "[install] Downloading sing-box ${SING_BOX_VERSION} (${ARCH})..."
-    curl -fsSL --retry 3 --max-time 60 "$url" -o "${tmpdir}/${tarball}"
+    local archive_path="${tmpdir}/${tarball}"
+    local default_url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${tarball}"
+    local url="${SINGBOX_URL:-$default_url}"
+
+    if [[ -n "$SINGBOX_TARBALL" ]]; then
+        if [[ ! -f "$SINGBOX_TARBALL" ]]; then
+            echo "[install] ERROR: Local sing-box tarball not found: ${SINGBOX_TARBALL}" >&2
+            return 1
+        fi
+        echo "[install] Using local sing-box tarball: ${SINGBOX_TARBALL}"
+        cp "$SINGBOX_TARBALL" "$archive_path"
+    else
+        echo "[install] Downloading sing-box ${SING_BOX_VERSION} (${ARCH}) from ${url}..."
+        local -a curl_args=(
+            -fL
+            --connect-timeout 15
+            --speed-time 30
+            --speed-limit 1024
+            -C -
+            -o "$archive_path"
+        )
+        if [[ -t 2 ]]; then
+            curl_args+=(--progress-bar)
+        else
+            curl_args+=(-sS)
+        fi
+        if [[ -n "$SINGBOX_PROXY" ]]; then
+            curl_args+=(--proxy "$SINGBOX_PROXY")
+        fi
+
+        local attempt=1
+        local max_attempts=6
+        local downloaded=0
+        while [[ "$attempt" -le "$max_attempts" ]]; do
+            local rc=0
+            curl "${curl_args[@]}" "$url" || rc=$?
+            if [[ "$rc" -eq 0 ]]; then
+                downloaded=1
+                break
+            fi
+            if [[ "$rc" -eq 33 ]]; then
+                rm -f "$archive_path"
+            fi
+            echo "[install] WARNING: Download interrupted (exit ${rc}, attempt ${attempt}/${max_attempts}); resuming in 3s..." >&2
+            sleep 3
+            attempt=$((attempt + 1))
+        done
+
+        if [[ "$downloaded" -ne 1 ]]; then
+            echo "[install] ERROR: Failed to download ${tarball} after ${max_attempts} resumable attempts (GitHub release CDN may be throttled)." >&2
+            echo "[install] Workaround: download ${tarball} on any device/proxy and run:" >&2
+            echo "            sudo ./install.sh --singbox-tarball /path/to/${tarball}" >&2
+            echo "            (or pass --proxy socks5h://127.0.0.1:<port> / --singbox-url <mirror-url>)" >&2
+            return 1
+        fi
+    fi
 
     echo "[install] Verifying SHA256 checksum..."
-    echo "${EXPECTED_SHA}  ${tmpdir}/${tarball}" | sha256sum -c -
+    echo "${EXPECTED_SHA}  ${archive_path}" | sha256sum -c -
 
-    tar -xzf "${tmpdir}/${tarball}" -C "$tmpdir"
+    tar -xzf "$archive_path" -C "$tmpdir"
     install -m 0755 -o root -g root "${tmpdir}/sing-box-${SING_BOX_VERSION}-linux-${ARCH}/sing-box" "$target"
     "$target" version
 }

@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a defect in ubuntu-vpn (install, kill-switch, DNS, routing, or dashboard)
+labels: ["bug"]
+body:
+  - type: input
+    id: distro
+    attributes:
+      label: Linux Distro & Kernel
+      placeholder: "Ubuntu 24.04 LTS / Linux 6.8 (VirtualBox or bare-metal)"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the expected vs actual behavior (never paste your subscription URL or secrets).
+    validations:
+      required: true
+  - type: textarea
+    id: diag
+    attributes:
+      label: Output of `sudo vpn-ctl diag` (redacted)
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output of `sudo journalctl -u devinfra-sing-box -n 30 --no-pager`
+      render: shell
+    validations:
+      required: false
