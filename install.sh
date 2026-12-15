@@ -20,6 +20,7 @@ SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 SING_BOX_VERSION="1.12.8"
 SING_BOX_SHA256_AMD64="b41d9ae438a4367e5fd5c4aa36fe040d0c1bfe5f91f96a072eef31f61d46670c"
 SING_BOX_SHA256_ARM64="67191d65fbabf2510a1becf865315f7592dd13dfeb07ad990dcb8455975167f5"
+SING_BOX_BIN_SHA256_AMD64="${VPN_SINGBOX_BIN_SHA256_OVERRIDE:-89126dde6342a6847254ae6062d3fcc5f509f89c10d35ab08da3c9a2a4c89dc8}"
 
 ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
 LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
@@ -167,16 +168,95 @@ install -d -m 0750 "$ETC_DIR"
 install -d -m 0755 "$LIB_DIR" "$BIN_DIR" "$RUN_DIR" "$LOG_DIR"
 install -d -m 0700 "$STATE_DIR"
 
+# 3b. Pre-upgrade backup of LIB_DIR and STATE_DIR state files with automatic rollback on failure (W4.1)
+UPGRADE_BACKUP_DIR=""
+UPGRADE_COMMITTED=0
+STATE_BACKUP_FILES=(
+    config.active.json
+    config.last-good.json
+    nodes.catalog.json
+    nodes.metrics.json
+    selected_node
+    sources.state.json
+    sources.cache.json
+    ip_reputation_cache.json
+    hwid
+    nodes.uris.txt
+)
+
+cleanup_or_rollback_upgrade() {
+    local exit_rc=$?
+    if [[ -n "${UPGRADE_BACKUP_DIR:-}" && -d "$UPGRADE_BACKUP_DIR" ]]; then
+        if [[ "$UPGRADE_COMMITTED" -ne 1 ]]; then
+            echo "[install] ERROR: Upgrade failed (rc=${exit_rc}) — executing automatic rollback of ${LIB_DIR} and ${STATE_DIR}..." >&2
+            if [[ -d "${UPGRADE_BACKUP_DIR}/lib" ]]; then
+                find "$LIB_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+                cp -a "${UPGRADE_BACKUP_DIR}/lib/." "${LIB_DIR}/" 2>/dev/null || true
+            fi
+            if [[ -d "${UPGRADE_BACKUP_DIR}/state" ]]; then
+                local sf
+                for sf in "${STATE_BACKUP_FILES[@]}"; do
+                    if [[ -e "${UPGRADE_BACKUP_DIR}/state/${sf}" ]]; then
+                        cp -a "${UPGRADE_BACKUP_DIR}/state/${sf}" "${STATE_DIR}/${sf}" 2>/dev/null || true
+                    fi
+                done
+            fi
+            echo "[install] Rollback complete: previous library and state files restored." >&2
+        fi
+        rm -rf "$UPGRADE_BACKUP_DIR" 2>/dev/null || true
+    fi
+    return "$exit_rc"
+}
+
+if [[ -f "${LIB_DIR}/vpn-ctl.sh" || -f "${LIB_DIR}/sing-box" || -f "${STATE_DIR}/config.active.json" ]]; then
+    UPGRADE_BACKUP_DIR="$(mktemp -d "${STATE_DIR}/.upgrade-backup.XXXXXX")"
+    chmod 0700 "$UPGRADE_BACKUP_DIR"
+    mkdir -p "${UPGRADE_BACKUP_DIR}/lib" "${UPGRADE_BACKUP_DIR}/state"
+    cp -a "${LIB_DIR}/." "${UPGRADE_BACKUP_DIR}/lib/" 2>/dev/null || true
+    for _sf in "${STATE_BACKUP_FILES[@]}"; do
+        if [[ -e "${STATE_DIR}/${_sf}" ]]; then
+            cp -a "${STATE_DIR}/${_sf}" "${UPGRADE_BACKUP_DIR}/state/${_sf}" 2>/dev/null || true
+        fi
+    done
+    trap cleanup_or_rollback_upgrade EXIT
+fi
+
 # 4. Install pinned sing-box 1.12.8 with mandatory SHA256 verification
+verify_existing_singbox_binary() {
+    local bin="$1"
+    [[ -x "$bin" ]] || return 1
+    "$bin" version 2>/dev/null | grep -q "${SING_BOX_VERSION}" || return 1
+    local actual_sha=""
+    actual_sha="$(sha256sum "$bin" 2>/dev/null | awk '{print $1}')"
+    [[ -n "$actual_sha" ]] || return 1
+
+    local expected_bin_sha=""
+    if [[ "$ARCH" == "amd64" ]]; then
+        expected_bin_sha="$SING_BOX_BIN_SHA256_AMD64"
+    elif [[ -r "${LIB_DIR}/.sing-box.sha256" ]]; then
+        expected_bin_sha="$(awk '{print $1}' "${LIB_DIR}/.sing-box.sha256" 2>/dev/null || true)"
+    fi
+    [[ -n "$expected_bin_sha" && "$actual_sha" == "$expected_bin_sha" ]] || return 1
+    printf '%s  %s\n' "$actual_sha" "$bin" > "${LIB_DIR}/.sing-box.sha256" 2>/dev/null || true
+    chmod 0644 "${LIB_DIR}/.sing-box.sha256" 2>/dev/null || true
+    echo "[install] Verified existing sing-box ${SING_BOX_VERSION} SHA256 (${actual_sha:0:12}...) at ${bin}"
+    return 0
+}
+
 install_singbox() {
     local target="${LIB_DIR}/sing-box"
-    if [[ "$SKIP_SINGBOX_DOWNLOAD" -eq 1 && -x "$target" ]]; then
-        echo "[install] Reusing existing sing-box binary at ${target}"
-        return 0
-    fi
-    if [[ -z "$SINGBOX_TARBALL" && -x "$target" ]] && "$target" version 2>/dev/null | grep -q "${SING_BOX_VERSION}"; then
-        echo "[install] Pinned sing-box ${SING_BOX_VERSION} already present at ${target}"
-        return 0
+    if [[ -z "$SINGBOX_TARBALL" && -x "$target" ]]; then
+        if verify_existing_singbox_binary "$target"; then
+            return 0
+        fi
+        if [[ "$SKIP_SINGBOX_DOWNLOAD" -eq 1 ]]; then
+            echo "[install] Reusing existing sing-box binary at ${target} (--skip-singbox-download)"
+            return 0
+        fi
+        echo "[install] WARNING: Existing ${target} failed SHA256 verification; reinstalling clean sing-box ${SING_BOX_VERSION}..." >&2
+    elif [[ "$SKIP_SINGBOX_DOWNLOAD" -eq 1 ]]; then
+        echo "[install] ERROR: --skip-singbox-download specified, but ${target} is missing." >&2
+        return 1
     fi
 
     local tmpdir
@@ -215,7 +295,7 @@ install_singbox() {
         fi
 
         local attempt=1
-        local max_attempts=6
+        local max_attempts="${VPN_INSTALL_CURL_ATTEMPTS:-6}"
         local downloaded=0
         while [[ "$attempt" -le "$max_attempts" ]]; do
             local rc=0
@@ -246,6 +326,8 @@ install_singbox() {
 
     tar -xzf "$archive_path" -C "$tmpdir"
     install -m 0755 "${OWNER_ARGS[@]}" "${tmpdir}/sing-box-${SING_BOX_VERSION}-linux-${ARCH}/sing-box" "$target"
+    sha256sum "$target" > "${LIB_DIR}/.sing-box.sha256" 2>/dev/null || true
+    chmod 0644 "${LIB_DIR}/.sing-box.sha256" 2>/dev/null || true
     "$target" version
 }
 
@@ -319,7 +401,33 @@ if [[ -d "$(dirname "$SLEEP_HOOK_DIR")" ]]; then
     install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/hooks/devinfra-vpn-sleep" "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep"
 fi
 
-# 9. Install & optionally enable systemd units
+# 9. Post-upgrade validation gate (`vpn-ctl sync-config` / `init` + `sing-box check -c`) before committing upgrade
+VPN_CTL_ALLOW_NONROOT_TEST="${ALLOW_STAGE_NONROOT}" \
+HOST_VPN_ETC_DIR="$ETC_DIR" \
+HOST_VPN_LIB_DIR="$LIB_DIR" \
+HOST_VPN_STATE_DIR="$STATE_DIR" \
+HOST_VPN_RUN_DIR="$RUN_DIR" \
+    "${LIB_DIR}/vpn-ctl.sh" sync-config
+
+if "${LIB_DIR}/sing-box" check -h >/dev/null 2>&1; then
+    "${LIB_DIR}/sing-box" check -c "${ETC_DIR}/config.json.example"
+    if [[ -f "${STATE_DIR}/config.active.json" ]]; then
+        echo "[install] Validating active configuration (${STATE_DIR}/config.active.json) with sing-box check..."
+        "${LIB_DIR}/sing-box" check -c "${STATE_DIR}/config.active.json"
+    fi
+fi
+
+if [[ "${VPN_INSTALL_VERIFY_INIT:-0}" == "1" ]] || [[ "$(id -u)" -eq 0 && "$NO_ENABLE" -eq 0 ]]; then
+    echo "[install] Validating host firewall & runtime initialization (vpn-ctl init)..."
+    HOST_VPN_ETC_DIR="$ETC_DIR" \
+    HOST_VPN_LIB_DIR="$LIB_DIR" \
+    HOST_VPN_STATE_DIR="$STATE_DIR" \
+    HOST_VPN_RUN_DIR="$RUN_DIR" \
+    SING_BOX_BIN="${LIB_DIR}/sing-box" \
+        "${LIB_DIR}/vpn-ctl.sh" init
+fi
+
+# 10. Install & optionally enable systemd units
 if [[ "$INIT_BACKEND" == "systemd" && -d "$SYSTEMD_DIR" ]]; then
     for unit in \
         devinfra-vpn.target \
@@ -339,6 +447,8 @@ if [[ "$INIT_BACKEND" == "systemd" && -d "$SYSTEMD_DIR" ]]; then
 else
     echo "[install] Non-systemd init (${INIT_BACKEND}) detected; systemd unit templates left in ${SCRIPT_DIR}/systemd/."
 fi
+
+UPGRADE_COMMITTED=1
 
 echo ""
 echo "Installation complete!"
