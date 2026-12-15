@@ -38,6 +38,7 @@ from ubuntu_vpn.config import (
     tun_cidr_overlaps,
     write_secure_json,
 )
+from ubuntu_vpn.catalog import strip_internal_node_fields
 from ubuntu_vpn.parsers.uris import _node_to_singbox_wireguard_endpoint
 from ubuntu_vpn.sources import load_configured_sources
 
@@ -70,8 +71,8 @@ def build_singbox_config(
     if safe_stack not in VALID_TUN_STACKS:
         safe_stack = DEFAULT_TUN_STACK
 
-    # Copy node dicts so optional upstream-proxy detour never mutates caller's list
-    node_outbounds: List[Dict[str, Any]] = [json.loads(json.dumps(n)) for n in nodes]
+    # Copy node dicts & strip internal catalog keys (source, node_id, raw_tag) before sing-box serialization
+    node_outbounds: List[Dict[str, Any]] = [strip_internal_node_fields(n) for n in nodes]
     upstream_ob = parse_upstream_proxy(upstream_proxy_url) if upstream_proxy_url.strip() else None
     if upstream_ob is not None:
         for n in node_outbounds:

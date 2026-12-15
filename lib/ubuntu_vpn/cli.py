@@ -43,6 +43,7 @@ from ubuntu_vpn.fetcher import (
 )
 from ubuntu_vpn.catalog import (
     _find_catalog_node,
+    _node_matches_source,
     export_raw_subscription_uris,
     extract_node_metadata,
     get_preferred_selected_node,
@@ -96,8 +97,20 @@ def _select_active_nodes_from_catalog(
         return [], "auto-proxy", "AUTO", 0
 
     # 1. If user has a pinned server anywhere in the full 500+ catalog, preserve it strictly
+    #    (falling back to deterministic node_id from active_node.json if provider renamed the tag)
     if prev_selected_node and prev_selected_node not in {"auto-proxy", "direct"}:
         cat_idx, pinned_node = _find_catalog_node(all_nodes, prev_selected_node)
+        if pinned_node is None:
+            meta_p = os.path.join(RUN_VPN_DIR, "active_node.json")
+            if os.path.isfile(meta_p):
+                try:
+                    with open(meta_p, "r", encoding="utf-8") as f:
+                        prev_meta = json.load(f)
+                    prev_nid = str((prev_meta or {}).get("node_id") or "").strip()
+                    if prev_nid:
+                        cat_idx, pinned_node = _find_catalog_node(all_nodes, prev_nid)
+                except Exception:
+                    pass
         if pinned_node is not None:
             if single_node_mode:
                 return [pinned_node], pinned_node["tag"], "MANUAL", cat_idx
@@ -437,12 +450,24 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
     return False
 
 
-def activate_catalog_node(selector: str, skip_validate: bool = False) -> Tuple[bool, str, str]:
+def activate_catalog_node(
+    selector: str,
+    skip_validate: bool = False,
+    source_filter: str = "",
+) -> Tuple[bool, str, str]:
     with acquire_ctl_lock(run_dir=RUN_VPN_DIR, timeout=30.0):
-        return _activate_catalog_node_unlocked(selector=selector, skip_validate=skip_validate)
+        return _activate_catalog_node_unlocked(
+            selector=selector,
+            skip_validate=skip_validate,
+            source_filter=source_filter,
+        )
 
 
-def _activate_catalog_node_unlocked(selector: str, skip_validate: bool = False) -> Tuple[bool, str, str]:
+def _activate_catalog_node_unlocked(
+    selector: str,
+    skip_validate: bool = False,
+    source_filter: str = "",
+) -> Tuple[bool, str, str]:
     """
     Activate ANY server from the full 500+ catalog (or 'auto-proxy') into config.active.json.
     In default VPN_SINGLE_NODE_MODE=1, writes strictly 1 proxy outbound into config.active.json.
@@ -490,14 +515,22 @@ def _activate_catalog_node_unlocked(selector: str, skip_validate: bool = False) 
         if sel.isdigit():
             idx = int(sel)
             if 1 <= idx <= len(catalog):
+                cand = catalog[idx - 1]
+                if not _node_matches_source(cand, source_filter):
+                    return (
+                        False,
+                        "",
+                        f"Node #{idx} ('{cand.get('tag')}') belongs to source '{cand.get('source')}', not '{source_filter}'",
+                    )
                 cat_idx = idx
-                target_node = catalog[idx - 1]
+                target_node = cand
             else:
                 return False, "", f"Node index {idx} out of range (1..{len(catalog)})"
         else:
-            cat_idx, target_node = _find_catalog_node(catalog, sel)
+            cat_idx, target_node = _find_catalog_node(catalog, sel, source_filter=source_filter)
             if target_node is None:
-                return False, "", f"Node '{sel}' not found in {len(catalog)}-server catalog"
+                src_note = f" in source '{source_filter}'" if source_filter else ""
+                return False, "", f"Node '{sel}' not found{src_note} in {len(catalog)}-server catalog"
 
         resolved_tag = str(target_node["tag"])
         pin_mode = "MANUAL"
@@ -574,6 +607,7 @@ def main() -> int:
     parser.add_argument("--list", action="store_true", help="List all servers in the full catalog with latency & IP flags")
     parser.add_argument("--urltest", action="store_true", help="Run URLTest + VPN/Proxy IP reputation check across catalog")
     parser.add_argument("--filter", default="", help="Filter servers by substring when using --list / --urltest")
+    parser.add_argument("--source", default="", help="Filter servers by subscription source name (e.g. happ, neko)")
     parser.add_argument("--no-lte", action="store_true", help="Hide LTE/mobile servers when using --list / --urltest")
     parser.add_argument("--clean", action="store_true", help="Show only CLEAN (non-VPN/non-hosting) servers")
     parser.add_argument("--sort", action="store_true", help="Sort servers by CLEAN status and fastest ping")
@@ -690,7 +724,7 @@ def main() -> int:
         return 0
 
     if args.preflight:
-        ok, tag, ms, err = preflight_catalog_node(args.preflight)
+        ok, tag, ms, err = preflight_catalog_node(args.preflight, source_filter=args.source)
         print(json.dumps({"ok": ok, "tag": tag, "latency_ms": ms, "error": err}, ensure_ascii=False))
         return 0 if ok else 1
 
@@ -699,7 +733,7 @@ def main() -> int:
         return 0
 
     if args.export_uris:
-        return export_raw_subscription_uris(args.export_uris, state_dir=STATE_DIR)
+        return export_raw_subscription_uris(args.export_uris, state_dir=STATE_DIR, source_filter=args.source)
 
     if args.record_metric:
         try:
@@ -731,6 +765,7 @@ def main() -> int:
             sort_results=True if not args.list else args.sort,
             deep_ip_limit=max(0, int(args.deep_ip or 0)),
             tcp_only=args.tcp_only,
+            source_filter=args.source,
         )
 
     if args.list:
@@ -739,6 +774,7 @@ def main() -> int:
             no_lte=args.no_lte,
             clean_only=args.clean,
             sort_results=args.sort,
+            source_filter=args.source,
         )
 
     if args.sync_meta:
@@ -747,7 +783,11 @@ def main() -> int:
 
     if args.activate:
         skip_val = is_truthy(os.environ.get("VPN_CTL_SKIP_VALIDATE", "0"))
-        ok, tag, err = activate_catalog_node(args.activate, skip_validate=skip_val)
+        ok, tag, err = activate_catalog_node(
+            args.activate,
+            skip_validate=skip_val,
+            source_filter=args.source,
+        )
         if not ok:
             sys.stderr.write(f"[vpn-ctl] ERROR: {err}\n")
             return 1

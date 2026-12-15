@@ -37,6 +37,7 @@ from ubuntu_vpn.fetcher import (
     fetch_subscription_with_meta,
     normalize_subscription_url,
 )
+from ubuntu_vpn.catalog import compute_node_id
 from ubuntu_vpn.locking import LockTimeoutError, acquire_metrics_lock
 from ubuntu_vpn.parsers import _assign_unique_tags, parse_subscription_payload
 from ubuntu_vpn.redaction import redact_url
@@ -617,6 +618,7 @@ def fetch_and_parse_source(
 
     for node in last_nodes:
         node["source"] = source.name
+        node["node_id"] = compute_node_id(node, default_source=source.name)
 
     return {
         "source": source.name,
@@ -655,6 +657,9 @@ def disambiguate_merged_node_tags(nodes: List[Dict[str, Any]], multi_source: boo
                 if not tag.startswith(prefix):
                     node["raw_tag"] = tag
                     node["tag"] = f"{prefix}{tag}"
+    for node in nodes:
+        if isinstance(node, dict):
+            node["node_id"] = compute_node_id(node)
     return _assign_unique_tags(nodes)
 
 
@@ -828,6 +833,8 @@ def fetch_all_configured_sources(
                 "ua": res["winning_ua"],
                 "format": res["format"],
                 "source": src.name,
+                "catalog_count": len(src_nodes),
+                "stats": dict(res.get("stats") or {}),
                 "updated_at": now_str,
             }
             if sources_state.get(st_key) != new_st:
@@ -867,6 +874,16 @@ def fetch_all_configured_sources(
                 merged_uris.extend(list(res.get("uris") or []))
                 formats.append(str(res.get("format") or "empty"))
                 unusable_results.append(res)
+                st_key = source_state_key(src)
+                sources_state[st_key] = {
+                    "ua": res.get("winning_ua") or "",
+                    "format": res.get("format") or "empty",
+                    "source": src.name,
+                    "catalog_count": 0,
+                    "stats": dict(res.get("stats") or {}),
+                    "updated_at": now_str,
+                }
+                state_dirty = True
 
     merged_nodes = disambiguate_merged_node_tags(merged_nodes, multi_source=len(sources) > 1)
 

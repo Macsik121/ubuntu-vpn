@@ -34,10 +34,12 @@ from ubuntu_vpn.fetcher import _resolve_ipv4_marked
 from ubuntu_vpn.reputation import _batch_check_ip_reputation, classify_ip_reputation, is_clean_metric
 from ubuntu_vpn.catalog import (
     _find_catalog_node,
+    _node_matches_source,
     list_catalog_nodes,
     load_node_catalog,
     load_node_metrics,
     save_node_metrics,
+    strip_internal_node_fields,
 )
 
 def _probe_single_node(
@@ -152,7 +154,7 @@ def _urltest_batch_via_singbox(
     node_obs: List[Dict[str, Any]] = []
     alias_to_real: Dict[str, str] = {}
     for idx, n in enumerate(nodes):
-        ob = json.loads(json.dumps(n))
+        ob = strip_internal_node_fields(n)
         real_tag = str(ob.get("tag") or f"node-{idx}")
         alias = f"n{idx}"
         ob["tag"] = alias
@@ -333,7 +335,7 @@ def _probe_exit_ip_via_temp_singbox(
     if not (os.path.isfile(sing_box_bin) and os.access(sing_box_bin, os.X_OK)):
         return None
     mixed_port = _pick_free_loopback_port()
-    node_copy = json.loads(json.dumps(node))
+    node_copy = strip_internal_node_fields(node)
     upstream_ob = parse_upstream_proxy(upstream_proxy_url) if upstream_proxy_url.strip() else None
     if upstream_ob is not None:
         node_copy["detour"] = "upstream-proxy"
@@ -499,6 +501,7 @@ def urltest_catalog_nodes(
     deep_ip_limit: int = 0,
     tcp_only: bool = False,
     timeout_ms: int = 4500,
+    source_filter: str = "",
 ) -> int:
     """
     Run full-catalog URLTest (real L7 sing-box HTTPS generate_204 with TCP fallback)
@@ -516,11 +519,14 @@ def urltest_catalog_nodes(
     needle = (filter_text or "").strip().lower()
     targets: List[Tuple[int, Dict[str, Any]]] = []
     for idx, node in enumerate(catalog, 1):
+        if not _node_matches_source(node, source_filter):
+            continue
         tag = str(node.get("tag") or "")
         proto = str(node.get("type") or "")
+        nid = str(node.get("node_id") or "")
         if no_lte and is_lte_node(tag):
             continue
-        if needle and needle not in tag.lower() and needle not in proto.lower():
+        if needle and needle not in tag.lower() and needle not in proto.lower() and needle not in nid.lower():
             continue
         targets.append((idx, node))
 
@@ -660,12 +666,14 @@ def urltest_catalog_nodes(
         no_lte=no_lte,
         clean_only=clean_only,
         sort_results=sort_results,
+        source_filter=source_filter,
     )
 
 
 def preflight_catalog_node(
     selector: str,
     timeout_ms: int = 3500,
+    source_filter: str = "",
 ) -> Tuple[bool, str, Optional[int], str]:
     """
     Zero-downtime preflight check for a catalog server BEFORE tearing down the active VPN tunnel:
@@ -691,13 +699,17 @@ def preflight_catalog_node(
     if sel.isdigit():
         idx = int(sel)
         if 1 <= idx <= len(catalog):
-            target_node = catalog[idx - 1]
+            cand = catalog[idx - 1]
+            if not _node_matches_source(cand, source_filter):
+                return False, "", None, f"Node #{idx} ('{cand.get('tag')}') belongs to source '{cand.get('source')}', not '{source_filter}'"
+            target_node = cand
         else:
             return False, "", None, f"Node index {idx} out of range (1..{len(catalog)})"
     else:
-        _, target_node = _find_catalog_node(catalog, sel)
+        _, target_node = _find_catalog_node(catalog, sel, source_filter=source_filter)
         if target_node is None:
-            return False, "", None, f"Node '{sel}' not found in {len(catalog)}-server catalog"
+            src_note = f" in source '{source_filter}'" if source_filter else ""
+            return False, "", None, f"Node '{sel}' not found{src_note} in {len(catalog)}-server catalog"
 
     tag = str(target_node["tag"])
     now_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())

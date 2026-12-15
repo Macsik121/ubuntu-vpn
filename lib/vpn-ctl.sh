@@ -655,6 +655,7 @@ cmd_update() {
 
 cmd_list() {
     local filter_text=""
+    local source_filter=""
     local no_lte=0
     local clean_only=0
     local sort_results=0
@@ -666,6 +667,13 @@ cmd_list() {
             --no-lte) no_lte=1 ;;
             --clean) clean_only=1 ;;
             --sort) sort_results=1 ;;
+            --source=*) source_filter="${arg#--source=}" ;;
+            --source)
+                if [[ $# -gt 0 ]]; then
+                    source_filter="$1"
+                    shift
+                fi
+                ;;
             --filter=*) filter_text="${arg#--filter=}" ;;
             --filter)
                 if [[ $# -gt 0 ]]; then
@@ -679,13 +687,14 @@ cmd_list() {
     done
 
     local catalog_file="${STATE_DIR}/nodes.catalog.json"
-    if [[ -f "$catalog_file" ]] || [[ -n "$filter_text" || "$no_lte" -eq 1 || "$clean_only" -eq 1 || "$sort_results" -eq 1 ]]; then
+    if [[ -f "$catalog_file" ]] || [[ -n "$filter_text" || -n "$source_filter" || "$no_lte" -eq 1 || "$clean_only" -eq 1 || "$sort_results" -eq 1 ]]; then
         if [[ -f "$catalog_file" && ! -r "$catalog_file" ]]; then
             echo "[vpn-ctl] ERROR: Full server catalog (${catalog_file}) requires root. Run: sudo vpn-ctl list $*" >&2
             exit 1
         fi
         local py_args=(--list)
         [[ -n "$filter_text" ]] && py_args+=(--filter "$filter_text")
+        [[ -n "$source_filter" ]] && py_args+=(--source "$source_filter")
         [[ "$no_lte" -eq 1 ]] && py_args+=(--no-lte)
         [[ "$clean_only" -eq 1 ]] && py_args+=(--clean)
         [[ "$sort_results" -eq 1 ]] && py_args+=(--sort)
@@ -707,6 +716,7 @@ cmd_list() {
 cmd_urltest() {
     require_root "urltest"
     local filter_text=""
+    local source_filter=""
     local no_lte=0
     local clean_only=0
     local tcp_only=0
@@ -719,6 +729,13 @@ cmd_urltest() {
             --no-lte) no_lte=1 ;;
             --clean) clean_only=1 ;;
             --tcp-only) tcp_only=1 ;;
+            --source=*) source_filter="${arg#--source=}" ;;
+            --source)
+                if [[ $# -gt 0 ]]; then
+                    source_filter="$1"
+                    shift
+                fi
+                ;;
             --deep-ip=*) deep_ip="${arg#--deep-ip=}" ;;
             --deep-ip)
                 if [[ $# -gt 0 ]]; then
@@ -745,6 +762,7 @@ cmd_urltest() {
 
     local py_args=(--urltest)
     [[ -n "$filter_text" ]] && py_args+=(--filter "$filter_text")
+    [[ -n "$source_filter" ]] && py_args+=(--source "$source_filter")
     [[ "$no_lte" -eq 1 ]] && py_args+=(--no-lte)
     [[ "$clean_only" -eq 1 ]] && py_args+=(--clean)
     [[ "$tcp_only" -eq 1 ]] && py_args+=(--tcp-only)
@@ -755,11 +773,41 @@ cmd_urltest() {
 }
 
 cmd_select() {
-    local arg="${1:-}"
-    if [[ -z "$arg" || "$arg" == -* ]]; then
-        cmd_list "$@"
+    local orig_args=("$@")
+    local sel_target=""
+    local source_filter=""
+    local list_flag_seen=0
+    local tok
+    while [[ $# -gt 0 ]]; do
+        tok="$1"
+        shift
+        case "$tok" in
+            --source=*)
+                source_filter="${tok#--source=}"
+                ;;
+            --source)
+                if [[ $# -gt 0 ]]; then
+                    source_filter="$1"
+                    shift
+                fi
+                ;;
+            --clean|--sort|--no-lte|--filter|--filter=*)
+                list_flag_seen=1
+                ;;
+            -*)
+                list_flag_seen=1
+                ;;
+            *)
+                [[ -z "$sel_target" ]] && sel_target="$tok"
+                ;;
+        esac
+    done
+
+    if [[ -z "$sel_target" || "$list_flag_seen" -eq 1 ]]; then
+        cmd_list "${orig_args[@]}"
         return $?
     fi
+    local arg="$sel_target"
     require_root "select"
 
     if [[ "${arg,,}" == "direct" ]]; then
@@ -778,11 +826,13 @@ cmd_select() {
     local target="$arg"
 
     if [[ -f "$catalog_file" ]]; then
+        local src_args=()
+        [[ -n "$source_filter" ]] && src_args=(--source "$source_filter")
         # Zero-downtime preflight BEFORE touching config.active.json or restarting active sing-box:
         # rejects dead TCP/TLS nodes in ~1-3.5s while keeping the current working VPN uninterrupted.
         if [[ "${VPN_CTL_SKIP_VERIFY:-0}" != "1" && "${arg,,}" != "auto-proxy" ]]; then
             local preflight_json="" preflight_rc=0
-            preflight_json="$(python3 "$UPDATER_BIN" --preflight "$arg" 2>/dev/null)" || preflight_rc=$?
+            preflight_json="$(python3 "$UPDATER_BIN" --preflight "$arg" "${src_args[@]}" 2>/dev/null)" || preflight_rc=$?
             if [[ "$preflight_rc" -ne 0 && -n "$preflight_json" ]]; then
                 printf '%s' "$preflight_json" | uvpn_ctl preflight-msg reject "$prev_node" >&2
                 exit 1
@@ -792,7 +842,7 @@ cmd_select() {
         fi
         # v2: activate ANY server from the full 500+ persistent catalog in single-node pinning mode
         used_catalog=1
-        target="$(VPN_CTL_SKIP_VALIDATE="${VPN_CTL_SKIP_VERIFY:-0}" python3 "$UPDATER_BIN" --activate "$arg")" || exit 1
+        target="$(VPN_CTL_SKIP_VALIDATE="${VPN_CTL_SKIP_VERIFY:-0}" python3 "$UPDATER_BIN" --activate "$arg" "${src_args[@]}")" || exit 1
     else
         # Legacy fallback when nodes.catalog.json does not exist yet
         local secret_file="${RUN_VPN_DIR}/clash_secret"
@@ -1120,8 +1170,31 @@ cmd_export_sfa() {
 
 cmd_export_uris() {
     require_root "export-uris"
-    local out_path="${1:--}"
-    python3 "$UPDATER_BIN" --export-uris "$out_path"
+    local out_path="-"
+    local out_set=0
+    local source_filter=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --source=*)
+                source_filter="${1#--source=}"
+                shift
+                ;;
+            --source)
+                source_filter="${2:?--source requires a source name}"
+                shift 2
+                ;;
+            *)
+                if [[ "$out_set" -eq 0 ]]; then
+                    out_path="$1"
+                    out_set=1
+                fi
+                shift
+                ;;
+        esac
+    done
+    local py_args=(--export-uris "$out_path")
+    [[ -n "$source_filter" ]] && py_args+=(--source "$source_filter")
+    python3 "$UPDATER_BIN" "${py_args[@]}"
 }
 
 cmd_hwid() {
@@ -1186,7 +1259,7 @@ case "$CMD" in
     list)             cmd_list "$@" ;;
     urltest|bench)    cmd_urltest "$@" ;;
     select)
-        if [[ -z "${1:-}" || "${1:-}" == -* ]]; then
+        if [[ -z "${1:-}" ]] || [[ "$*" == *"--clean"* || "$*" == *"--sort"* || "$*" == *"--no-lte"* || "$*" == *"--filter"* ]] || [[ "$#" -eq 2 && "$1" == "--source" ]] || [[ "$#" -eq 1 && "$1" == --source=* ]]; then
             cmd_select "$@"
         else
             with_ctl_lock cmd_select "$@"

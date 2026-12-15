@@ -384,6 +384,236 @@ class TestWave2MultiSubscription(unittest.TestCase):
                         ],
                     )
 
+    def test_w24_node_id_stability_tag_collision_disambiguation_and_real_singbox_check(self):
+        import shutil
+        import subprocess
+        from ubuntu_vpn import builder, catalog, sources
+
+        n_happ = {
+            "type": "vless",
+            "tag": "DE-Shared-01",
+            "source": "happ",
+            "server": "de1.happ-edge.example.com",
+            "server_port": 443,
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "tls": {
+                "enabled": True,
+                "server_name": "www.cloudflare.com",
+                "utls": {"enabled": True, "fingerprint": "chrome"},
+                "reality": {
+                    "enabled": True,
+                    "public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+                    "short_id": "0123456789abcdef",
+                },
+            },
+        }
+        n_happ_renamed = dict(n_happ, tag="DE-Shared-01 (Renamed)")
+        n_neko = {
+            "type": "vless",
+            "tag": "DE-Shared-01",
+            "source": "neko",
+            "server": "de1.neko-edge.example.net",
+            "server_port": 443,
+            "uuid": "22222222-2222-4222-8222-222222222222",
+            "tls": {
+                "enabled": True,
+                "server_name": "www.microsoft.com",
+                "utls": {"enabled": True, "fingerprint": "chrome"},
+                "reality": {
+                    "enabled": True,
+                    "public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+                    "short_id": "fedcba9876543210",
+                },
+            },
+        }
+        n_unique = {
+            "type": "trojan",
+            "tag": "FI-Unique-02",
+            "source": "neko",
+            "server": "fi2.neko-edge.example.net",
+            "server_port": 443,
+            "password": "trojan-secret-password",
+            "tls": {"enabled": True, "server_name": "fi2.neko-edge.example.net"},
+        }
+
+        id_happ = catalog.compute_node_id(n_happ)
+        self.assertEqual(len(id_happ), 12)
+        self.assertEqual(id_happ, catalog.compute_node_id(n_happ_renamed), "node_id must stay stable across tag rename!")
+        id_neko = catalog.compute_node_id(n_neko)
+        self.assertNotEqual(id_happ, id_neko)
+
+        merged = sources.disambiguate_merged_node_tags([dict(n_happ), dict(n_neko), dict(n_unique)], multi_source=True)
+        self.assertEqual([n["tag"] for n in merged], ["[happ] DE-Shared-01", "[neko] DE-Shared-01", "FI-Unique-02"])
+        for n in merged:
+            n["node_id"] = catalog.compute_node_id(n)
+
+        # Lookup by node_id, disambiguated tag, or raw_tag + source_filter
+        idx_by_id, found_by_id = catalog._find_catalog_node(merged, id_neko)
+        self.assertEqual(idx_by_id, 2)
+        self.assertEqual(found_by_id["tag"], "[neko] DE-Shared-01")
+
+        idx_by_raw_src, found_by_raw_src = catalog._find_catalog_node(
+            merged, "DE-Shared-01", source_filter="neko"
+        )
+        self.assertEqual(idx_by_raw_src, 2)
+        self.assertEqual(found_by_raw_src["source"], "neko")
+
+        # Real sing-box 1.12.8 check MUST pass (internal 'source'/'node_id'/'raw_tag' fields stripped cleanly!)
+        cfg = builder.build_singbox_config(merged, clash_secret="w24secret")
+        for ob in cfg["outbounds"]:
+            for internal_key in ("source", "node_id", "raw_tag", "source_profile"):
+                self.assertNotIn(internal_key, ob)
+
+        sb_bin = (
+            str(ROOT / ".tools" / "sing-box")
+            if (ROOT / ".tools" / "sing-box").is_file()
+            else (
+                "/usr/local/lib/devinfra-vpn/sing-box"
+                if os.path.isfile("/usr/local/lib/devinfra-vpn/sing-box")
+                else (shutil.which("sing-box") or "")
+            )
+        )
+        if sb_bin:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+                json.dump(cfg, tf)
+                tf_path = tf.name
+            try:
+                chk = subprocess.run([sb_bin, "check", "-c", tf_path], capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, f"sing-box check failed: {chk.stderr}\n{chk.stdout}")
+            finally:
+                os.unlink(tf_path)
+
+    def test_w24_source_filter_cli_rejection_breakdown_and_nekobox_export_uris_roundtrip(self):
+        import subprocess
+        from ubuntu_vpn import builder, catalog, cli, config, parsers, sources
+
+        happ_payload = (ROOT / "tests" / "fixtures" / "happ_xray_pinned.json").read_bytes()
+        neko_payload = (ROOT / "tests" / "fixtures" / "nekobox_plain.txt").read_bytes()
+        adv_payload = (ROOT / "tests" / "fixtures" / "adversarial_payloads.txt").read_bytes()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            etc_dir = Path(tmp) / "etc"
+            state_dir = Path(tmp) / "state"
+            run_dir = Path(tmp) / "run"
+            for d in (etc_dir, state_dir, run_dir):
+                d.mkdir()
+            (run_dir / "clash_secret").write_text("w24secret\n", encoding="utf-8")
+
+            subs_conf = etc_dir / "subscriptions.conf"
+            subs_conf.write_text(
+                "happ|https://happ.example.com/sub/h1|happ|hwid=on,pinned_tls_compat=on\n"
+                "neko|https://neko.example.net/sub/n1|nekobox|hwid=off\n"
+                "adv|https://adv.example.org/sub/a1|nekobox|hwid=off,allow_insecure=0\n",
+                encoding="utf-8",
+            )
+            os.chmod(subs_conf, 0o600)
+
+            def fake_fetch(url, **kwargs):
+                if "happ.example.com" in url:
+                    return happ_payload, {}
+                if "neko.example.net" in url:
+                    return neko_payload, {}
+                return adv_payload, {}
+
+            with (
+                mock.patch.object(config, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(config, "STATE_DIR", str(state_dir)),
+                mock.patch.object(config, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(sources, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(sources, "STATE_DIR", str(state_dir)),
+                mock.patch.object(sources, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(catalog, "STATE_DIR", str(state_dir)),
+                mock.patch.object(catalog, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(builder, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(builder, "STATE_DIR", str(state_dir)),
+                mock.patch.object(builder, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(cli, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(cli, "STATE_DIR", str(state_dir)),
+                mock.patch.object(cli, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(cli, "run_bootstrap_cmd", return_value=None),
+                mock.patch.object(sources, "fetch_subscription_with_meta", side_effect=fake_fetch),
+                mock.patch.object(cli, "atomic_apply_config", return_value=(True, True, "")),
+                mock.patch.dict(
+                    os.environ,
+                    {"VPN_PROBE_NODES": "0", "VPN_SINGLE_NODE_MODE": "1", "VPN_INIT_BACKEND": "none"},
+                    clear=False,
+                ),
+            ):
+                self.assertTrue(cli.perform_update(cold_start=False))
+
+            # Every catalog node must carry 'source' and 'node_id'
+            cat_nodes, _ = catalog.load_node_catalog(str(state_dir))
+            self.assertEqual(len(cat_nodes), 12)  # 4 happ + 7 neko + 1 valid adv control node
+            self.assertTrue(all(n.get("node_id") and len(n["node_id"]) == 12 for n in cat_nodes))
+            self.assertEqual({n.get("source") for n in cat_nodes}, {"happ", "neko", "adv"})
+
+            # Per-source rejection breakdown persisted in sources.state.json
+            st_meta = sources.load_sources_state(str(state_dir))
+            happ_stats = st_meta["happ:happ.example.com"]["stats"]
+            self.assertEqual(happ_stats["skipped_xhttp"], 1)
+            adv_stats = st_meta["adv:adv.example.org"]["stats"]
+            self.assertGreaterEqual(adv_stats["skipped_ssrf"], 3)
+            self.assertGreaterEqual(adv_stats["skipped_insecure"], 1)
+
+            # CLI '--source <name>' in vpn-ctl list & export-uris
+            env = os.environ.copy()
+            env.update(
+                {
+                    "VPN_CTL_ALLOW_NONROOT_TEST": "1",
+                    "VPN_ADAPTER_DRY_RUN": "1",
+                    "VPN_CTL_SKIP_VERIFY": "1",
+                    "HOST_VPN_ETC_DIR": str(etc_dir),
+                    "HOST_VPN_STATE_DIR": str(state_dir),
+                    "HOST_VPN_RUN_DIR": str(run_dir),
+                    "HOST_VPN_ENV_FILE": str(etc_dir / "missing.env"),
+                }
+            )
+            ctl_sh = str(ROOT / "lib" / "vpn-ctl.sh")
+
+            r_list_neko = subprocess.run(["bash", ctl_sh, "list", "--source", "neko"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_list_neko.returncode, 0, r_list_neko.stderr)
+            self.assertIn("[neko]", r_list_neko.stdout)
+            self.assertNotIn("[happ]", r_list_neko.stdout)
+            self.assertIn("Showing 7 of 12 servers", r_list_neko.stdout)
+
+            # Export URIs for ALL sources (including XRAY_JSON 'happ' nodes!) and verify NekoBox round-trip parse
+            r_exp_all = subprocess.run(["bash", ctl_sh, "export-uris", "-"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_exp_all.returncode, 0, r_exp_all.stderr)
+            exp_lines = [ln for ln in r_exp_all.stdout.splitlines() if ln.strip()]
+            self.assertEqual(len(exp_lines), 12)
+
+            rt_nodes, rt_stats, _, _ = parsers.parse_subscription_payload(
+                r_exp_all.stdout.encode("utf-8"),
+                allow_insecure=True,
+                max_nodes=0,
+            )
+            self.assertEqual(len(rt_nodes), 12, f"Exported URIs failed round-trip parse: {rt_stats}")
+            self.assertEqual(rt_stats["skipped_invalid"], 0)
+
+            # Export URIs filtered by --source happ (4 XRAY_JSON nodes synthesized to vless:// URIs!)
+            r_exp_happ = subprocess.run(
+                ["bash", ctl_sh, "export-uris", "-", "--source", "happ"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_exp_happ.returncode, 0, r_exp_happ.stderr)
+            happ_lines = [ln for ln in r_exp_happ.stdout.splitlines() if ln.strip()]
+            self.assertEqual(len(happ_lines), 4)
+
+            # Select by node_id with --source validation
+            target_neko_node = next(n for n in cat_nodes if n["source"] == "neko")
+            r_sel = subprocess.run(
+                ["bash", ctl_sh, "select", target_neko_node["node_id"], "--source", "neko"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_sel.returncode, 0, r_sel.stderr + r_sel.stdout)
+            active_meta = json.loads((run_dir / "active_node.json").read_text(encoding="utf-8"))
+            self.assertEqual(active_meta["node_id"], target_neko_node["node_id"])
+            self.assertEqual(active_meta["source"], "neko")
+
 
 if __name__ == "__main__":
     unittest.main()

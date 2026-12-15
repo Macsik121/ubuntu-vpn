@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+import urllib.parse
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ubuntu_vpn import SCHEMA_VERSION
 from ubuntu_vpn.locking import LockTimeoutError, acquire_metrics_lock
@@ -29,10 +32,232 @@ from ubuntu_vpn.reputation import (
     is_clean_metric,
 )
 
+INTERNAL_CATALOG_NODE_KEYS: Tuple[str, ...] = ("source", "node_id", "raw_tag", "source_profile")
+
+
+def strip_internal_node_fields(node: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return a deep copy of a catalog node with internal ubuntu-vpn metadata stripped for sing-box."""
+    cleaned: Dict[str, Any] = json.loads(json.dumps(dict(node)))
+    for key in INTERNAL_CATALOG_NODE_KEYS:
+        cleaned.pop(key, None)
+    return cleaned
+
+
+def compute_node_id(node: Mapping[str, Any], default_source: str = "default") -> str:
+    """
+    Deterministic 12-hex-char SHA-256 node identifier derived strictly from
+    (source, proto, server, port, credential, sni, transport_type, path_or_service).
+    Invariant to display-tag renames and disambiguation prefixes.
+    """
+    source = str(node.get("source") or default_source).strip().lower() or "default"
+    proto = str(node.get("type") or "").strip().lower()
+    server = str(node.get("server") or "").strip().lower()
+    port = int(node.get("server_port") or 0)
+    credential = str(
+        node.get("uuid")
+        or node.get("password")
+        or node.get("private_key")
+        or node.get("auth_str")
+        or ""
+    )
+    tls_cfg = node.get("tls") if isinstance(node.get("tls"), dict) else {}
+    sni = str(tls_cfg.get("server_name") or "").strip().lower()
+    tr_cfg = node.get("transport") if isinstance(node.get("transport"), dict) else {}
+    tr_type = str(tr_cfg.get("type") or "").strip().lower()
+    path = str(tr_cfg.get("path") or tr_cfg.get("service_name") or "").strip()
+    canonical = json.dumps(
+        [source, proto, server, port, credential, sni, tr_type, path],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def _format_host_for_uri(server: str) -> str:
+    srv = (server or "").strip()
+    if ":" in srv and not srv.startswith("["):
+        return f"[{srv}]"
+    return srv
+
+
+def node_to_share_uri(node: Mapping[str, Any]) -> str:
+    """Serialize a catalog node back into a standard share URI compatible with NekoBox / v2rayNG."""
+    proto = str(node.get("type") or "").strip().lower()
+    tag = str(node.get("tag") or f"{proto}-node")
+    frag = urllib.parse.quote(tag, safe="")
+    host = _format_host_for_uri(str(node.get("server") or ""))
+    port = int(node.get("server_port") or 443)
+    tls = node.get("tls") if isinstance(node.get("tls"), dict) else {}
+    reality = tls.get("reality") if isinstance(tls.get("reality"), dict) else {}
+    utls = tls.get("utls") if isinstance(tls.get("utls"), dict) else {}
+    tr = node.get("transport") if isinstance(node.get("transport"), dict) else {}
+    tr_type = str(tr.get("type") or "").strip().lower()
+
+    def _add_tr_params(params: List[Tuple[str, str]]) -> None:
+        if tr_type in {"ws", "httpupgrade", "http"}:
+            params.append(("type", "h2" if tr_type == "http" else tr_type))
+            if tr.get("path"):
+                params.append(("path", str(tr["path"])))
+            hdr_host = ""
+            if isinstance(tr.get("headers"), dict):
+                hdr_host = str(tr["headers"].get("Host") or tr["headers"].get("host") or "")
+            elif isinstance(tr.get("host"), list) and tr["host"]:
+                hdr_host = str(tr["host"][0])
+            elif isinstance(tr.get("host"), str):
+                hdr_host = tr["host"]
+            if hdr_host:
+                params.append(("host", hdr_host))
+        elif tr_type == "grpc":
+            params.append(("type", "grpc"))
+            if tr.get("service_name"):
+                params.append(("serviceName", str(tr["service_name"])))
+        else:
+            params.append(("type", "tcp"))
+
+    def _add_tls_params(params: List[Tuple[str, str]], include_security: bool = True) -> None:
+        if reality.get("enabled"):
+            if include_security:
+                params.append(("security", "reality"))
+            if tls.get("server_name"):
+                params.append(("sni", str(tls["server_name"])))
+            if utls.get("fingerprint"):
+                params.append(("fp", str(utls["fingerprint"])))
+            if reality.get("public_key"):
+                params.append(("pbk", str(reality["public_key"])))
+            if reality.get("short_id"):
+                params.append(("sid", str(reality["short_id"])))
+        elif tls.get("enabled"):
+            if include_security:
+                params.append(("security", "tls"))
+            if tls.get("server_name"):
+                params.append(("sni", str(tls["server_name"])))
+            if utls.get("fingerprint"):
+                params.append(("fp", str(utls["fingerprint"])))
+            alpn = tls.get("alpn")
+            if isinstance(alpn, list) and alpn:
+                params.append(("alpn", ",".join(str(x) for x in alpn)))
+            if tls.get("insecure"):
+                params.append(("allowInsecure", "1"))
+        elif include_security:
+            params.append(("security", "none"))
+
+    if proto == "vless":
+        params: List[Tuple[str, str]] = [("encryption", "none")]
+        if node.get("flow"):
+            params.append(("flow", str(node["flow"])))
+        _add_tls_params(params, include_security=True)
+        _add_tr_params(params)
+        q = urllib.parse.urlencode(params)
+        return f"vless://{urllib.parse.quote(str(node.get('uuid') or ''), safe='')}@{host}:{port}?{q}#{frag}"
+
+    if proto == "trojan":
+        params = []
+        _add_tls_params(params, include_security=True)
+        _add_tr_params(params)
+        q = urllib.parse.urlencode(params)
+        return f"trojan://{urllib.parse.quote(str(node.get('password') or ''), safe='')}@{host}:{port}?{q}#{frag}"
+
+    if proto == "hysteria2":
+        params = []
+        if tls.get("server_name"):
+            params.append(("sni", str(tls["server_name"])))
+        if tls.get("insecure"):
+            params.append(("insecure", "1"))
+        alpn = tls.get("alpn")
+        if isinstance(alpn, list) and alpn:
+            params.append(("alpn", ",".join(str(x) for x in alpn)))
+        obfs = node.get("obfs") if isinstance(node.get("obfs"), dict) else {}
+        if obfs.get("type"):
+            params.append(("obfs", str(obfs["type"])))
+            if obfs.get("password"):
+                params.append(("obfs-password", str(obfs["password"])))
+        q = urllib.parse.urlencode(params)
+        q_part = f"?{q}" if q else ""
+        return f"hysteria2://{urllib.parse.quote(str(node.get('password') or ''), safe='')}@{host}:{port}{q_part}#{frag}"
+
+    if proto == "shadowsocks":
+        method = str(node.get("method") or "aes-256-gcm")
+        pwd = str(node.get("password") or "")
+        userinfo = base64.urlsafe_b64encode(f"{method}:{pwd}".encode("utf-8")).decode("ascii").rstrip("=")
+        return f"ss://{userinfo}@{host}:{port}#{frag}"
+
+    if proto == "vmess":
+        hdr_host = ""
+        if isinstance(tr.get("headers"), dict):
+            hdr_host = str(tr["headers"].get("Host") or tr["headers"].get("host") or "")
+        elif isinstance(tr.get("host"), list) and tr["host"]:
+            hdr_host = str(tr["host"][0])
+        elif isinstance(tr.get("host"), str):
+            hdr_host = tr["host"]
+        v2_obj: Dict[str, Any] = {
+            "v": "2",
+            "ps": tag,
+            "add": str(node.get("server") or ""),
+            "port": str(port),
+            "id": str(node.get("uuid") or ""),
+            "aid": str(int(node.get("alter_id") or 0)),
+            "scy": str(node.get("security") or "auto"),
+            "net": "h2" if tr_type == "http" else (tr_type or "tcp"),
+            "type": "none",
+            "host": hdr_host,
+            "path": str(tr.get("path") or tr.get("service_name") or ""),
+            "tls": "tls" if tls.get("enabled") else "",
+            "sni": str(tls.get("server_name") or ""),
+            "fp": str(utls.get("fingerprint") or ""),
+        }
+        alpn = tls.get("alpn")
+        if isinstance(alpn, list) and alpn:
+            v2_obj["alpn"] = ",".join(str(x) for x in alpn)
+        if tls.get("insecure"):
+            v2_obj["allowInsecure"] = 1
+        b64 = base64.b64encode(json.dumps(v2_obj, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        return f"vmess://{b64}"
+
+    if proto == "tuic":
+        params = [
+            ("congestion_control", str(node.get("congestion_control") or "bbr")),
+            ("udp_relay_mode", str(node.get("udp_relay_mode") or "native")),
+        ]
+        if tls.get("server_name"):
+            params.append(("sni", str(tls["server_name"])))
+        alpn = tls.get("alpn")
+        if isinstance(alpn, list) and alpn:
+            params.append(("alpn", ",".join(str(x) for x in alpn)))
+        if tls.get("insecure"):
+            params.append(("allow_insecure", "1"))
+        q = urllib.parse.urlencode(params)
+        u_uuid = urllib.parse.quote(str(node.get("uuid") or ""), safe="")
+        u_pwd = urllib.parse.quote(str(node.get("password") or ""), safe="")
+        return f"tuic://{u_uuid}:{u_pwd}@{host}:{port}?{q}#{frag}"
+
+    if proto == "wireguard":
+        addrs = node.get("local_address")
+        addr_str = ",".join(str(a) for a in addrs) if isinstance(addrs, list) else str(addrs or "10.7.0.2/32")
+        params = [
+            ("publickey", str(node.get("peer_public_key") or "")),
+            ("address", addr_str),
+        ]
+        if node.get("mtu"):
+            params.append(("mtu", str(int(node["mtu"]))))
+        res_b = node.get("reserved")
+        if isinstance(res_b, list) and res_b:
+            params.append(("reserved", ",".join(str(int(x)) for x in res_b)))
+        if node.get("pre_shared_key"):
+            params.append(("presharedkey", str(node["pre_shared_key"])))
+        q = urllib.parse.urlencode(params)
+        pk = urllib.parse.quote(str(node.get("private_key") or ""), safe="")
+        return f"wireguard://{pk}@{host}:{port}?{q}#{frag}"
+
+    return ""
+
+
 def save_node_catalog(nodes: List[Dict[str, Any]], state_dir: Optional[str] = None) -> str:
     """Persist the complete parsed server catalog (all 500+ nodes) with 0600 permissions."""
     base_state = state_dir or STATE_DIR
     os.makedirs(base_state, exist_ok=True)
+    for n in nodes:
+        if isinstance(n, dict) and not n.get("node_id"):
+            n["node_id"] = compute_node_id(n)
     updated_at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -101,6 +326,8 @@ def extract_node_metadata(
     return {
         "schema_version": SCHEMA_VERSION,
         "tag": tag,
+        "node_id": str(ob.get("node_id") or (compute_node_id(ob) if tag else "")),
+        "source": str(ob.get("source") or ""),
         "catalog_index": int(catalog_index),
         "catalog_total": int(catalog_total),
         "type": ob_type,
@@ -163,19 +390,51 @@ def persist_selected_node(
             pass
 
 
+def _node_matches_source(node: Mapping[str, Any], source_filter: str) -> bool:
+    sf = (source_filter or "").strip().lower()
+    if not sf:
+        return True
+    return str(node.get("source") or "default").strip().lower() == sf
+
+
 def _find_catalog_node(
     catalog: List[Dict[str, Any]],
     selector: str,
+    source_filter: str = "",
 ) -> Tuple[int, Optional[Dict[str, Any]]]:
     key = (selector or "").strip()
     if not key:
         return 0, None
+    id_key = key[3:].strip().lower() if key.lower().startswith("id:") else key.lower()
+
+    # 1. Exact node_id match
     for idx, node in enumerate(catalog, 1):
+        if not _node_matches_source(node, source_filter):
+            continue
+        nid = str(node.get("node_id") or "").strip().lower()
+        if nid and nid == id_key:
+            return idx, node
+
+    # 2. Exact tag match
+    for idx, node in enumerate(catalog, 1):
+        if not _node_matches_source(node, source_filter):
+            continue
         if str(node.get("tag") or "") == key:
             return idx, node
+
+    # 3. Exact raw_tag match (pre-disambiguation original server name, especially useful with --source)
+    for idx, node in enumerate(catalog, 1):
+        if not _node_matches_source(node, source_filter):
+            continue
+        if str(node.get("raw_tag") or "") == key:
+            return idx, node
+
+    # 4. Case-insensitive tag or raw_tag match
     key_lower = key.lower()
     for idx, node in enumerate(catalog, 1):
-        if str(node.get("tag") or "").lower() == key_lower:
+        if not _node_matches_source(node, source_filter):
+            continue
+        if str(node.get("tag") or "").lower() == key_lower or str(node.get("raw_tag") or "").lower() == key_lower:
             return idx, node
     return 0, None
 
@@ -326,21 +585,47 @@ def save_raw_subscription_uris(uris: List[str], state_dir: Optional[str] = None)
         pass
 
 
-def export_raw_subscription_uris(out_path: str, state_dir: Optional[str] = None) -> int:
-    """Export decoded URI lines to stdout ('-') or a file (0600) for NekoBox / external client import."""
+def export_raw_subscription_uris(
+    out_path: str,
+    state_dir: Optional[str] = None,
+    source_filter: str = "",
+) -> int:
+    """
+    Export standard share URIs to stdout ('-') or a file (0600) for NekoBox / external client import.
+    Synthesizes URIs directly from `nodes.catalog.json` when available (supporting XRAY_JSON,
+    sing-box JSON, and `--source <name>` filtering), falling back to `nodes.uris.txt` otherwise.
+    """
     base_state = state_dir or STATE_DIR
-    src = os.path.join(base_state, RAW_URIS_FILENAME)
-    if not os.path.isfile(src):
-        sys.stderr.write(
-            "[vpn-ctl] No cached URI list found yet. Run 'sudo vpn-ctl update' first.\n"
-        )
-        return 1
-    try:
-        with open(src, "r", encoding="utf-8") as f:
-            content = f.read()
-    except OSError as exc:
-        sys.stderr.write(f"[vpn-ctl] ERROR: Could not read {src}: {exc}\n")
-        return 1
+    catalog, _ = load_node_catalog(base_state)
+    content = ""
+
+    if catalog:
+        filtered = [n for n in catalog if _node_matches_source(n, source_filter)]
+        if source_filter and not filtered:
+            sys.stderr.write(f"[vpn-ctl] ERROR: No catalog nodes found for source '{source_filter}'.\n")
+            return 1
+        exported = [u for u in (node_to_share_uri(n) for n in filtered) if u]
+        if exported:
+            content = "\n".join(exported) + "\n"
+
+    if not content:
+        if source_filter:
+            sys.stderr.write(
+                f"[vpn-ctl] No server catalog found for source '{source_filter}'. Run 'sudo vpn-ctl update' first.\n"
+            )
+            return 1
+        src = os.path.join(base_state, RAW_URIS_FILENAME)
+        if not os.path.isfile(src):
+            sys.stderr.write(
+                "[vpn-ctl] No cached URI list found yet. Run 'sudo vpn-ctl update' first.\n"
+            )
+            return 1
+        try:
+            with open(src, "r", encoding="utf-8") as f:
+                content = f.read()
+        except OSError as exc:
+            sys.stderr.write(f"[vpn-ctl] ERROR: Could not read {src}: {exc}\n")
+            return 1
 
     if out_path == "-":
         sys.stdout.write(content)
@@ -451,6 +736,7 @@ def list_catalog_nodes(
     no_lte: bool = False,
     clean_only: bool = False,
     sort_results: bool = False,
+    source_filter: str = "",
 ) -> int:
     """
     List ALL nodes from the persistent 500+ server catalog (preserving original 1-based indices)
@@ -483,7 +769,11 @@ def list_catalog_nodes(
 
     active_idx, _ = _find_catalog_node(catalog, active_sel)
     lte_total = sum(1 for n in catalog if is_lte_node(str(n.get("tag") or "")))
-    tested_total = sum(1 for n in catalog if str(n.get("tag") or "") in metrics)
+    tested_total = sum(
+        1
+        for n in catalog
+        if str(n.get("tag") or "") in metrics or str(n.get("node_id") or "") in metrics
+    )
     active_label = f"#{active_idx} {active_sel}" if active_idx else active_sel
     upd_part = f" | updated: {updated_at}" if updated_at else ""
     print(
@@ -491,18 +781,29 @@ def list_catalog_nodes(
         f"Active: {active_label} [{pin_mode}]"
     )
 
+    has_named_sources = any(str(n.get("source") or "") not in {"", "default"} for n in catalog)
     needle = (filter_text or "").strip().lower()
     rows: List[Tuple[int, Dict[str, Any], Optional[Dict[str, Any]], bool]] = []
     for idx, node in enumerate(catalog, 1):
+        if not _node_matches_source(node, source_filter):
+            continue
         tag = str(node.get("tag") or "")
         proto = str(node.get("type") or "?")
+        nid = str(node.get("node_id") or "")
+        src_name = str(node.get("source") or "")
         lte = is_lte_node(tag)
-        m = metrics.get(tag)
+        m = metrics.get(tag) or (metrics.get(nid) if nid else None)
         if no_lte and lte:
             continue
         if clean_only and not is_clean_metric(m):
             continue
-        if needle and needle not in tag.lower() and needle not in proto.lower():
+        if (
+            needle
+            and needle not in tag.lower()
+            and needle not in proto.lower()
+            and needle not in nid.lower()
+            and needle not in src_name.lower()
+        ):
             continue
         rows.append((idx, node, m, lte))
 
@@ -522,14 +823,20 @@ def list_catalog_nodes(
     for idx, node, m, lte in rows:
         tag = str(node.get("tag") or "")
         proto = str(node.get("type") or "?")
+        src_name = str(node.get("source") or "")
         mark = "*" if tag == active_sel else " "
         lte_badge = " [LTE]" if lte else ""
-        display_name = f"{tag}{lte_badge}"
+        src_prefix = (
+            f"[{src_name}] "
+            if (has_named_sources and src_name and src_name != "default" and not tag.startswith(f"[{src_name}]"))
+            else ""
+        )
+        display_name = f"{src_prefix}{tag}{lte_badge}"
         lat_s = format_latency_badge(m)
         rep_s = format_ip_reputation_badge(m)
         print(f" {mark} {idx:4d}. [{proto:<9}] {display_name:<42} | {lat_s} | {rep_s}")
 
-    if needle or no_lte or clean_only or sort_results:
+    if needle or no_lte or clean_only or sort_results or source_filter:
         print(
             f"Showing {len(rows)} of {len(catalog)} servers "
             "(legend: * = exit IP verified through tunnel; use #number with 'sudo vpn-ctl select <num>')."
