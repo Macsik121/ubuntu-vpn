@@ -18,7 +18,10 @@ import os
 import socket
 import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Callable, Dict, List, Optional, Tuple
 
 GENERATE_204_URLS = (
     "https://www.gstatic.com/generate_204",
@@ -650,15 +653,31 @@ def _read_json_fast(path: str) -> Dict[str, Any]:
         return {}
 
 
-def _detect_singbox_running_fast() -> bool:
+def _detect_singbox_running_fast(run_dir: str = "") -> bool:
+    if run_dir:
+        pid_s = _read_text_fast(os.path.join(run_dir, "sing-box.pid"))
+        if pid_s.isdigit():
+            try:
+                fd = os.open(f"/proc/{pid_s}/comm", os.O_RDONLY)
+                try:
+                    if os.read(fd, 32).strip() == b"sing-box":
+                        return True
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
     try:
         for entry in os.scandir("/proc"):
-            if not entry.name.isdigit():
+            name = entry.name
+            if not name[0].isdigit() or not name.isdigit():
                 continue
             try:
-                with open(f"/proc/{entry.name}/comm", "r", encoding="utf-8") as f:
-                    if f.read().strip() == "sing-box":
+                fd = os.open(f"/proc/{name}/comm", os.O_RDONLY)
+                try:
+                    if os.read(fd, 32).strip() == b"sing-box":
                         return True
+                finally:
+                    os.close(fd)
             except OSError:
                 continue
     except OSError:
@@ -701,7 +720,7 @@ def _build_offline_status_dict(run_dir: str, state_dir: str, tun_iface: str) -> 
     tun_up = os.path.isdir(sys_net)
     mtu_s = _read_text_fast(f"{sys_net}/mtu")
     tun_mtu = int(mtu_s) if mtu_s.isdigit() else int(ni.get("mtu") or 0)
-    sb_up = _detect_singbox_running_fast()
+    sb_up = _detect_singbox_running_fast(run_dir)
     cat_total = int(ni.get("catalog_total") or 0)
     return {
         "mode": mode,

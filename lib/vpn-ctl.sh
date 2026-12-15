@@ -28,6 +28,31 @@ else
 fi
 HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-$SCRIPT_DIR}"
 
+# W3.4 ultra-fast unprivileged `vpn-ctl status` path (< 0.3s SLO even under VM CPU load):
+# skip parsing 611 lines of adapters.sh + 1300 lines of admin functions when vpn.env is unreadable/absent.
+if [[ "${1:-status}" == "status" && ! -r "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn/vpn.env}" ]] && command -v python3 >/dev/null 2>&1; then
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+    shift || true
+    _fast_refresh="0"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --refresh|-r) _fast_refresh="1"; shift ;;
+            -h|--help) echo "Usage: vpn-ctl status [--refresh]"; exit 0 ;;
+            *) echo "[vpn-ctl] ERROR: Unknown status option '$1' (expected: --refresh)." >&2; exit 1 ;;
+        esac
+    done
+    _uvpn_dir="${HOST_VPN_LIB_DIR}"
+    [[ -f "${_uvpn_dir}/ubuntu_vpn/ctl.py" ]] || _uvpn_dir="$SCRIPT_DIR"
+    _status_port="${VPN_STATUS_PORT:-9099}"
+    exec python3 -E -s "${_uvpn_dir}/ubuntu_vpn/ctl.py" status \
+        "${VPN_STATUS_URL:-http://127.0.0.1:${_status_port}}" \
+        "${_status_port}" \
+        "${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}" \
+        "${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}" \
+        "${VPN_TUN_IFACE:-sing-tun}" \
+        "${_fast_refresh}"
+fi
+
 # shellcheck source=/dev/null
 source "${HOST_VPN_LIB_DIR}/adapters.sh"
 
