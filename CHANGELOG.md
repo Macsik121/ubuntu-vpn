@@ -2,6 +2,31 @@
 
 All notable changes to `ubuntu-vpn` are documented in this file.
 
+## [3.0.0] - 2026-12-15
+
+### Added
+- **First-Class Multi-Subscription Engine (`subscriptions.conf` & `VPN_SUBSCRIPTION_URLS`):** supports multiple simultaneous subscription sources (e.g., Happ/Remnawave + NekoBox) via `/etc/devinfra-vpn/subscriptions.conf` (`0600`, `name|url|profile|options`) or `VPN_SUBSCRIPTION_URLS`, while preserving 100% zero-config backward compatibility with single-URL `VPN_SUBSCRIPTION_URL` in `/etc/devinfra-vpn/vpn.env`.
+- **Per-Source Profiles & Strict `x-hwid` Isolation:** independent per-source settings (`profile=auto|happ|nekobox|singbox|xray`, `hwid=on|off`, `pinned_tls_compat=on|off`, `allow_insecure=0|1`). Device headers (`x-hwid`, `x-device-*`) are strictly isolated to `happ` / `hwid=on` sources and are never leaked to `nekobox`, arbitrary `auto` domains on initial contact, or cross-domain HTTP redirects.
+- **Deterministic Catalog Model (`node_id`, `[source]`, `--source`) & Portable URI Export:** assigns stable 12-hex-char `node_id`s and `[source]` badges with automatic cross-source tag collision disambiguation; adds `--source <name>` filtering across `vpn-ctl list`, `urltest`, `select`, and `export-uris`; logs detailed rejection breakdowns (`skipped_xhttp`, `skipped_insecure`, `skipped_ssrf`, `skipped_invalid`, `skipped_unsupported`); synthesizes portable NekoBox-ready share URIs from all catalog protocols (`vless`, `hysteria2`, `trojan`, `ss`, `vmess`, `tuic`, `wireguard`).
+- **TUIC & WireGuard (`sing-box 1.12` `endpoints`) Support:** added `tuic://` and `wireguard://` parsers alongside `vless`, `hysteria2`/`hy2`, `trojan`, `ss`, `vmess`, `XRAY_JSON`, and native `sing-box JSON`.
+- **Auto-Saving Two-Layer Redacted `vpn-ctl diag` & Unified `vpn-ctl logs`:**
+  - `vpn-ctl diag` defaults to `--fast` (`≤ 5s` parallel HTTPS/DNS probes; `--full` runs parallel `ping -c 4`; `--no-save` / `--out <path>` supported) and auto-saves a single attachable bundle in `/var/log/devinfra-vpn/diag/diag-YYYYMMDD-HHMMSS/diag-report.txt` (+ `latest` symlink, keep-last-10 rotation, `O_NOFOLLOW`, `0600`, safe `$SUDO_USER` read access; `~/.local/state/ubuntu-vpn/diag/` without `sudo`) with 7-step checks, `journalctl` tails for all 4 systemd units, and redacted snapshots of `vpn.env`, `config.active.json`, `active_node.json`, routes, and `DEVINFRA_*` chains.
+  - Added `vpn-ctl logs [sing-box|updater|watchdog|status|all] [-n N] [-f] [--save] [--out <path>]` piped through the unified structural + regex secret redactor.
+- **Smart Best-Node Selection (`vpn-ctl select --best`):** added `sudo vpn-ctl select --best [--no-lte] [--clean] [--source <name>]` to rank catalog servers by `CLEAN` IP reputation and latency and L7-verify the top live server before switching.
+
+### Improved
+- **Sub-300ms Offline `vpn-ctl status` & Live `status --refresh`:** `vpn-ctl status` now reads strictly local runtime/catalog/cached-reputation metadata (`< 0.3s`, zero blocking external GeoIP requests); `vpn-ctl status --refresh` performs a live parallel exit-IP and reputation refresh (`≤ 4s`).
+- **2-Phase VM-Safe `vpn-ctl urltest` & Disk TTL IP Reputation Cache:**
+  - Phase 1 runs a fast `1.2s` parallel TCP+DNS filter (passing UDP/QUIC protocols through) before Phase 2 benchmarks reachable nodes via ephemeral no-TUN `sing-box` with VM-NAT-safe concurrency (`VPN_URLTEST_CONCURRENCY=14` default and automatic `14 -> 8 -> 4` step-down on timeout bursts), live progress in `stderr`, and graceful `SIGINT` (`Ctrl+C`) saving partial metrics.
+  - Added persistent TTL cache `/var/lib/devinfra-vpn/ip_reputation_cache.json` (`0644`, `schema_version: 1`) strictly separating `kind: "entry_ip"` (TTL 24h) from `kind: "exit_ip"` (TTL 72h, verified `*` badge).
+- **Resilient Parallel Multi-Source Fetch & Single-Process `select`:** fetches all subscriptions in parallel inside one batched `bootstrap-allow` window, caches `(User-Agent, format)` per domain in `sources.state.json`, falls back to per-source last-good cache (`sources.cache.json`) on upstream 5xx/timeouts, and merges `--preflight` + `--activate` into a single Python invocation.
+- **Parallel Watchdog Backoff & Offline `:9099` Dashboard Metrics:** `vpn-watchdog.sh` uses parallel `--connect-timeout 2 --max-time 4` probes with exponential failure backoff (`15 -> 30 -> 60 -> 120s`); `vpn-status-server.py` (`:9099`) surfaces `[source]` badges and cached `urltest`/reputation metrics without extra network calls.
+
+### Architecture & Security
+- **Modular `lib/ubuntu_vpn/` Package & Inter-Process `flock` Synchronization:** decomposed the 5100-line updater monolith and 12 inline Bash heredocs into a 15-module Python 3.10+ stdlib-only package (`lib/ubuntu_vpn/`) behind a backward-compatible `lib/vpn-sub-updater.py` shim, coordinated by `fcntl.flock` (`/run/devinfra-vpn/ctl.lock` and `/run/devinfra-vpn/metrics.lock`) and versioned state schemas (`schema_version: 1`).
+- **Safe Upgrade-in-Place with Automatic Rollback & Cache Hygiene:** `install.sh` reuses SHA256-verified existing `sing-box 1.12.8`, snapshots `lib/` and state files prior to upgrade, and automatically rolls back both code and state if post-install `sing-box check` or `vpn-ctl init` fails; hardened sleep/NetworkManager roaming hooks, dynamic bridge `rp_filter=2`, and `16 MiB` `cache.db` rotation.
+- **V2 Automated Verification Gate (`scripts/verify-all.sh`):** enforces LF-only, `+x` bits, `bash -n`/`shellcheck`, `py_compile`/`ruff`/stdlib-only AST audit, Anti-Regression Red Lines, 78 unit/integration tests (including golden fixtures, canary redaction test, and `< 250ms` 1000-node multi-subscription benchmark), and real `sing-box 1.12.8 check -c` validation.
+
 ## [2.1.4] - 2026-12-14
 
 ### Improved
