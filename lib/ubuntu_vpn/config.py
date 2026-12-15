@@ -170,28 +170,35 @@ def is_ssrf_host(host: str) -> bool:
         return True
     if cleaned.endswith(".localhost"):
         return True
-    try:
-        ip = ipaddress.ip_address(cleaned)
-        if (
-            ip.is_loopback
-            or ip.is_unspecified
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_private
-            or ip.is_reserved
-        ):
-            return True
-    except ValueError:
-        if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
-            return True
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return True
+    if ":" in cleaned or cleaned.replace(".", "").isdigit():
+        try:
+            ip = ipaddress.ip_address(cleaned)
+            if (
+                ip.is_loopback
+                or ip.is_unspecified
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_private
+                or ip.is_reserved
+            ):
+                return True
+        except ValueError:
+            pass
     return False
+
+
+_TAG_CRLF_RE = re.compile(r"[\r\n\t]+")
+_TAG_STRIP_RE = re.compile(r"[^\w\-\.\s\(\)\[\]/:+@]+")
+_TAG_WS_RE = re.compile(r"\s+")
 
 
 def sanitize_tag(raw_tag: str, fallback: str) -> str:
     tag = urllib.parse.unquote(raw_tag or "").strip()
-    tag = re.sub(r"[\r\n\t]+", " ", tag)
-    tag = re.sub(r"[^\w\-\.\s\(\)\[\]/:+@]+", "", tag)
-    tag = re.sub(r"\s+", " ", tag).strip()
+    tag = _TAG_CRLF_RE.sub(" ", tag)
+    tag = _TAG_STRIP_RE.sub("", tag)
+    tag = _TAG_WS_RE.sub(" ", tag).strip()
     return tag[:64] if tag else fallback
 
 

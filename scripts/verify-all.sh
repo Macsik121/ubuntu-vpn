@@ -178,8 +178,14 @@ from pathlib import Path
 
 errors = []
 
-# 1. Never flush host OUTPUT chain in lib/
-for p in Path("lib").rglob("*"):
+# 1. Never flush host OUTPUT chain in lib/, hooks/, install.sh, or uninstall.sh (Red Line #3)
+scan_targets = [
+    *Path("lib").rglob("*"),
+    *Path("hooks").rglob("*"),
+    Path("install.sh"),
+    Path("uninstall.sh"),
+]
+for p in scan_targets:
     if not p.is_file() or p.suffix in {".pyc", ".pyo"}:
         continue
     try:
@@ -190,7 +196,7 @@ for p in Path("lib").rglob("*"):
     if re.search(r'\b(ip6?tables[^\n]*-F\s+OUTPUT|ip6?tables[^\n]*--flush\s+OUTPUT)\b', code_lines):
         errors.append(f"Forbidden host OUTPUT chain flush found in {p}")
 
-# 2. Static config.json.example must never include 'direct' in proxy-select
+# 2. Static config.json.example must never include 'direct' in proxy-select (Red Line #2)
 cfg_ex = Path("config/config.json.example")
 if cfg_ex.is_file():
     cfg = json.loads(cfg_ex.read_text(encoding="utf-8"))
@@ -199,7 +205,7 @@ if cfg_ex.is_file():
             if "direct" in (ob.get("outbounds") or []):
                 errors.append("Forbidden 'direct' outbound inside proxy-select in config/config.json.example")
 
-# 3. Default VPN_AUTO_FAILOVER=0 and VPN_SINGLE_NODE_MODE=1 in vpn.env.example
+# 3. Default VPN_AUTO_FAILOVER=0, VPN_SINGLE_NODE_MODE=1, VPN_ALLOW_INSECURE=0 in vpn.env.example (Red Lines #1, #4)
 env_ex = Path("config/vpn.env.example")
 if env_ex.is_file():
     env_txt = env_ex.read_text(encoding="utf-8")
@@ -207,6 +213,23 @@ if env_ex.is_file():
         errors.append("VPN_AUTO_FAILOVER must default to 0 in config/vpn.env.example")
     if re.search(r'^VPN_SINGLE_NODE_MODE\s*=\s*["\']?0["\']?\s*$', env_txt, re.M):
         errors.append("VPN_SINGLE_NODE_MODE must default to 1 in config/vpn.env.example")
+    if re.search(r'^VPN_ALLOW_INSECURE\s*=\s*["\']?1["\']?\s*$', env_txt, re.M):
+        errors.append("VPN_ALLOW_INSECURE must default to 0 in config/vpn.env.example")
+
+# 4. Strict HWID isolation & Strangler Fig shim invariants (Red Lines #5, #8)
+if not Path("lib/vpn-sub-updater.py").is_file() or not Path("lib/ubuntu_vpn/__init__.py").is_file():
+    errors.append("Missing Strangler Fig shim lib/vpn-sub-updater.py or package lib/ubuntu_vpn/__init__.py")
+else:
+    sys.path.insert(0, str(Path("lib").resolve()))
+    from ubuntu_vpn.sources import PROFILE_USER_AGENTS, SubscriptionSource, source_sends_hwid_initially
+
+    if source_sends_hwid_initially(SubscriptionSource(name="n", url="https://example.net/sub", profile="nekobox", hwid="off")):
+        errors.append("source_sends_hwid_initially leaked HWID to nekobox profile")
+    if source_sends_hwid_initially(SubscriptionSource(name="a", url="https://example.org/sub", profile="auto", hwid="auto")):
+        errors.append("source_sends_hwid_initially leaked HWID to untrusted auto profile on initial contact")
+    for ua in PROFILE_USER_AGENTS.get("nekobox", ()):
+        if "clash" in ua.lower() or "mihomo" in ua.lower():
+            errors.append(f"Out-of-scope Clash/Mihomo UA found in nekobox profile: {ua}")
 
 if errors:
     for e in errors:

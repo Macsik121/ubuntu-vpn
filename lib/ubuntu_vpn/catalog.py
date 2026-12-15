@@ -66,12 +66,8 @@ def compute_node_id(node: Mapping[str, Any], default_source: str = "default") ->
     tr_cfg = node.get("transport") if isinstance(node.get("transport"), dict) else {}
     tr_type = str(tr_cfg.get("type") or "").strip().lower()
     path = str(tr_cfg.get("path") or tr_cfg.get("service_name") or "").strip()
-    canonical = json.dumps(
-        [source, proto, server, port, credential, sni, tr_type, path],
-        separators=(",", ":"),
-        ensure_ascii=True,
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+    raw_key = "\x1f".join((source, proto, server, str(port), credential, sni, tr_type, path))
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
 
 
 def _format_host_for_uri(server: str) -> str:

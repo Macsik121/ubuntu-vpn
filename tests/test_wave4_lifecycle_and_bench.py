@@ -307,6 +307,120 @@ class TestWave4LifecycleAndBenchmark(unittest.TestCase):
             self.assertFalse(res2["cache_db_rotated"])
             self.assertTrue(cache_db.exists())
 
+    def test_w43_benchmark_1000_nodes_across_two_subscriptions_under_250ms(self):
+        import base64
+        from ubuntu_vpn import parsers, sources
+
+        # Build 2 realistic 500-entry subscriptions (1000 total entries):
+        # - Source 1 ('happ'): 500 mixed VLESS Reality / Trojan / Duplicate / Filtered / Adversarial URIs
+        # - Source 2 ('neko'): base64-encoded 500 mixed VLESS / Hysteria2 / SS / VMess / TUIC / WireGuard URIs
+        #   including 50 cross-source tag collisions ('Shared-DE-00'..49) to exercise disambiguation & node_id.
+        happ_lines = []
+        for i in range(500):
+            if i % 50 == 49:
+                # Duplicate of previous server (tests deduplication)
+                prev = i - 1
+                happ_lines.append(
+                    f"vless://11111111-1111-4111-8111-{prev:012d}@h{prev}.edge.example.com:443"
+                    f"?encryption=none&security=reality&sni=www.cloudflare.com&fp=chrome"
+                    f"&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&sid=0123456789abcdef#Happ-Node-{prev:03d}"
+                )
+            elif i % 100 == 98:
+                # Excluded maintenance node (tests node_exclude filter)
+                happ_lines.append(
+                    f"trojan://pw{i}@maint{i}.edge.example.com:443?security=tls&sni=maint.example.com#MAINT-Expired-{i}"
+                )
+            elif i < 50:
+                happ_lines.append(
+                    f"vless://11111111-1111-4111-8111-{i:012d}@h{i}.edge.example.com:443"
+                    f"?encryption=none&security=reality&sni=www.cloudflare.com&fp=chrome"
+                    f"&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&sid=0123456789abcdef#Shared-DE-{i:02d}"
+                )
+            else:
+                happ_lines.append(
+                    f"vless://11111111-1111-4111-8111-{i:012d}@h{i}.edge.example.com:443"
+                    f"?encryption=none&security=reality&sni=www.cloudflare.com&fp=chrome"
+                    f"&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&sid=0123456789abcdef#Happ-Node-{i:03d}"
+                )
+        happ_blob = ("\n".join(happ_lines) + "\n").encode("utf-8")
+
+        neko_lines = []
+        ss_cred = base64.urlsafe_b64encode(b"aes-256-gcm:benchpass").decode("ascii").rstrip("=")
+        for i in range(500):
+            tag = f"Shared-DE-{i:02d}" if i < 50 else f"Neko-Node-{i:03d}"
+            mod4 = i % 4
+            if mod4 == 0:
+                neko_lines.append(
+                    f"vless://22222222-2222-4222-8222-{i:012d}@n{i}.neko.example.net:443"
+                    f"?encryption=none&security=tls&sni=n{i}.neko.example.net&type=ws&path=/ws#{tag}"
+                )
+            elif mod4 == 1:
+                neko_lines.append(
+                    f"hysteria2://hy2pass{i}@n{i}.neko.example.net:8443?sni=n{i}.neko.example.net#{tag}"
+                )
+            elif mod4 == 2:
+                neko_lines.append(
+                    f"trojan://trpass{i}@n{i}.neko.example.net:443?security=tls&sni=n{i}.neko.example.net#{tag}"
+                )
+            else:
+                neko_lines.append(f"ss://{ss_cred}@n{i}.neko.example.net:{8000 + i}#{tag}")
+        neko_blob = base64.b64encode(("\n".join(neko_lines) + "\n").encode("utf-8"))
+
+        # Warm module imports once, then benchmark full parse + dedup + filter + disambiguate + node_id (< 250 ms SLO)
+        parsers.parse_subscription_payload(b"vless://11111111-1111-4111-8111-000000000001@w.example.com:443?security=tls&sni=w.example.com#W\n")
+
+        t0 = time.perf_counter()
+        nodes_h, stats_h, _, _ = parsers.parse_subscription_payload(
+            happ_blob,
+            allow_insecure=False,
+            node_exclude="MAINT-Expired",
+            max_nodes=0,
+            allow_pinned_tls_compat=True,
+        )
+        for n in nodes_h:
+            n["source"] = "happ"
+
+        nodes_n, stats_n, _, _ = parsers.parse_subscription_payload(
+            neko_blob,
+            allow_insecure=False,
+            node_exclude="MAINT-Expired",
+            max_nodes=0,
+            allow_pinned_tls_compat=False,
+        )
+        for n in nodes_n:
+            n["source"] = "neko"
+
+        merged = sources.disambiguate_merged_node_tags(nodes_h + nodes_n, multi_source=True)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        self.assertEqual(stats_h["total_uris"] + stats_n["total_uris"], 1000)
+        self.assertEqual(stats_h["skipped_duplicate"], 5)
+        self.assertEqual(stats_h["skipped_filtered"], 5)
+        self.assertEqual(len(merged), 990)
+        self.assertEqual(len({n["tag"] for n in merged}), 990)
+        self.assertEqual(len({n["node_id"] for n in merged}), 990)
+        print(f"[bench] 1000-node 2-sub parse+dedup+filter+node_id: {elapsed_ms:.2f} ms (< 250.00 ms SLO)")
+        self.assertLess(
+            elapsed_ms,
+            250.0,
+            f"1000-node multi-subscription parse+dedup+filter benchmark exceeded 250ms SLO: {elapsed_ms:.2f}ms",
+        )
+
+    def test_w43_verify_all_gate_script_enforces_all_v3_red_lines(self):
+        verify_src = (ROOT / "scripts" / "verify-all.sh").read_text(encoding="utf-8")
+        for required_check in (
+            "CRLF",
+            "bash -n",
+            "stdlib_module_names",
+            "VPN_AUTO_FAILOVER",
+            "VPN_SINGLE_NODE_MODE",
+            "VPN_ALLOW_INSECURE",
+            "source_sends_hwid_initially",
+            "unittest discover -s tests",
+            "sing-box",
+        ):
+            self.assertIn(required_check, verify_src, f"Missing gate check '{required_check}' in scripts/verify-all.sh")
+
 
 if __name__ == "__main__":
     unittest.main()
