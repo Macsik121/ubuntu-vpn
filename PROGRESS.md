@@ -34,7 +34,7 @@ BASELINE: v2.1.4
 
 ## Wave 4 (P1–P2) — Жизненный цикл, надёжность и финальные гейты
 - [x] **W4.1** Усилить `install.sh`: повторное использование установленного `sing-box` с проверкой SHA256, бэкап `lib/` и state-файлов перед апгрейдом, автоматический откат при ошибке `sing-box check` или `vpn-ctl init`.
-- [ ] **W4.2** Проверить и усилить `hooks/devinfra-vpn-sleep`, `hooks/90-devinfra-vpn`, `rp_filter=2` и авторотацию кэшей (`cache.db`, `diag/`).
+- [x] **W4.2** Проверить и усилить `hooks/devinfra-vpn-sleep`, `hooks/90-devinfra-vpn`, `rp_filter=2` и авторотацию кэшей (`cache.db`, `diag/`).
 - [ ] **W4.3** Добавить benchmark-тест (парсинг + дедупликация + фильтрация 1000 узлов из 2 подписок `< 250 мс`) и проверить, что `./scripts/verify-all.sh` включает все новые гейты.
 
 ## Final — Документация, релизный отчёт и закрытие
@@ -65,6 +65,7 @@ BASELINE: v2.1.4
 | 2026-12-15 | W3.3 | PASS (PASS=7, WARN=0, FAIL=0; 69 tests, single-process preflight+activate + select --best) | wave3(w3.3) |
 | 2026-12-15 | W3.4 | PASS (PASS=7, WARN=0, FAIL=0; 72 tests, <0.3s offline status + parallel watchdog backoff + :9099 cache) | wave3(w3.4) |
 | 2026-12-15 | W4.1 | PASS (PASS=7, WARN=0, FAIL=0; 74 tests, SHA256 sing-box reuse + pre-upgrade backup & rollback) | wave4(w4.1) |
+| 2026-12-15 | W4.2 | PASS (PASS=7, WARN=0, FAIL=0; 76 tests, hardened sleep/NM hooks + bridge rp_filter=2 + cache rotation) | wave4(w4.2) |
 
 ## Blockers
 *(Пока нет. Заполняется только при срабатывании Circuit Breaker после 3 попыток.)*

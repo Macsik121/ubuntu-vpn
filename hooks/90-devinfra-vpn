@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
 # NetworkManager dispatcher hook (/etc/NetworkManager/dispatcher.d/90-devinfra-vpn)
-# Re-heals TUN CIDR / Docker exclusions and re-arms DNS on Wi-Fi roaming or DHCP change.
+# Re-arms host-safe DEVINFRA_* chains, fwmark 0xff, rp_filter=2 (for new Docker/Podman bridges),
+# and TUN DNS on Wi-Fi/Ethernet roaming or DHCP renewal without altering selected_node.
 set -euo pipefail
 
 IFACE="${1:-}"
 ACTION="${2:-}"
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
+VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 
 [[ "$IFACE" != "$TUN_IFACE" && "$IFACE" != "lo" ]] || exit 0
 
 case "$ACTION" in
-    up|dhcp4-change|connectivity-change)
-        if [[ -r /run/devinfra-vpn/mode ]]; then
-            MODE="$(tr -d '\r\n' < /run/devinfra-vpn/mode)"
+    up|dhcp4-change|dhcp6-change|connectivity-change)
+        if [[ -r "${RUN_VPN_DIR}/mode" ]]; then
+            MODE="$(tr -d '\r\n' < "${RUN_VPN_DIR}/mode")"
             [[ "$MODE" == "direct" ]] && exit 0
         fi
-        # Re-arm host-safe firewall chains & TUN DNS without restarting/switching the user's pinned server
-        if [[ -x /usr/local/bin/vpn-ctl ]]; then
-            /usr/local/bin/vpn-ctl init >/dev/null 2>&1 || true
+        # Re-arm host-safe firewall chains & TUN DNS under ctl.lock without switching the user's pinned server
+        if [[ -x "$VPN_CTL_BIN" ]]; then
+            VPN_CTL_LOCK_TIMEOUT="${VPN_CTL_LOCK_TIMEOUT:-10}" "$VPN_CTL_BIN" init >/dev/null 2>&1 || true
         fi
         ;;
 esac

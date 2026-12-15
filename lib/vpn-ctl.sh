@@ -277,10 +277,12 @@ apply_docker_bridge_rules() {
     "$IPT4" -t nat -F "$MASQ_CHAIN"
 
     local bridges_found=0
+    local detected_ifaces=()
     local iface cidr net_cidr
     while read -r iface cidr; do
         [[ -n "$iface" && -n "$cidr" ]] || continue
         bridges_found=1
+        detected_ifaces+=("$iface")
         net_cidr="$(_normalize_ipv4_cidr "$cidr")"
         "$IPT4" -t filter -A "$FWD_CHAIN" -i "$iface" -o "$TUN_IFACE" -j ACCEPT
         "$IPT4" -t filter -A "$FWD_CHAIN" -i "$TUN_IFACE" -o "$iface" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
@@ -302,10 +304,17 @@ apply_docker_bridge_rules() {
         "$IPT4" -t filter -I FORWARD 1 -j "$FWD_CHAIN"
         _unlink_jump "$IPT4" nat POSTROUTING "$MASQ_CHAIN"
         "$IPT4" -t nat -I POSTROUTING 1 -j "$MASQ_CHAIN"
-        # ST-G7: loose reverse-path filtering (rp_filter=2) prevents kernel martian drops on Docker -> sing-tun forwarding
+        # ST-G7 + W4.2: loose reverse-path filtering (rp_filter=2) across all/default/TUN/bridges prevents
+        # kernel martian drops when existing or newly created Docker/Podman bridges forward into sing-tun.
         if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] && command -v sysctl >/dev/null 2>&1; then
             sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1 || true
             sysctl -w "net.ipv4.conf.${TUN_IFACE}.rp_filter=2" >/dev/null 2>&1 || true
+            local br_if
+            for br_if in "${detected_ifaces[@]}"; do
+                [[ "$br_if" == *"+"* ]] && continue
+                sysctl -w "net.ipv4.conf.${br_if}.rp_filter=2" >/dev/null 2>&1 || true
+            done
         fi
     fi
 }
@@ -492,14 +501,20 @@ cmd_init() {
     mkdir -p "$RUN_VPN_DIR" "$STATE_DIR"
     write_status_env
     sync_active_config_runtime
-    local mode
+    local mode prev_state
     mode="$(read_state_file "${RUN_VPN_DIR}/mode" "${VPN_FAIL_MODE:-strict}")"
+    prev_state="$(read_state_file "${RUN_VPN_DIR}/state" "")"
     write_file_atomic "${RUN_VPN_DIR}/mode" "$mode"
 
     case "$mode" in
         strict)
             apply_strict_rules
-            write_file_atomic "${RUN_VPN_DIR}/state" "STARTING"
+            flush_host_dns_cache
+            if [[ "$prev_state" == "UP" ]] && init_is_singbox_running && command -v ip >/dev/null 2>&1 && ip link show "$TUN_IFACE" >/dev/null 2>&1; then
+                write_file_atomic "${RUN_VPN_DIR}/state" "UP"
+            else
+                write_file_atomic "${RUN_VPN_DIR}/state" "STARTING"
+            fi
             echo "[vpn-ctl] Host kill-switch initialized in STRICT mode (backend: ${IPT4})"
             ;;
         fallback)
@@ -645,9 +660,15 @@ cmd_restart() {
     sync_active_config_runtime
     close_clash_connections
     clear_singbox_cache
-    init_restart_singbox
-    if [[ "$(read_state_file "${RUN_VPN_DIR}/mode" "strict")" == "strict" ]]; then
+    flush_host_dns_cache
+    init_restart_singbox || true
+    local cur_mode
+    cur_mode="$(read_state_file "${RUN_VPN_DIR}/mode" "strict")"
+    if [[ "$cur_mode" == "strict" ]]; then
         apply_strict_rules
+    elif [[ "$cur_mode" == "fallback" ]]; then
+        ensure_fwmark_routing
+        dns_activate_tun "$TUN_IFACE" "1.1.1.1"
     fi
     # ST-G14: also restart/start dashboard & watchdog under systemd so upgrades reload updated code cleanly
     if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" && "$(detect_init_backend)" == "systemd" ]]; then

@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # systemd-sleep hook (/usr/lib/systemd/system-sleep/devinfra-vpn-sleep)
-# Cleanly recovers sing-box sockets & DNS routes after laptop suspend/hibernate resume.
+# Cleanly recovers sing-box sockets, fwmark 0xff, DEVINFRA_* chains, and DNS after suspend/hibernate resume
+# while strictly preserving the user's pinned selected_node.
 set -euo pipefail
 
 PHASE="${1:-}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
+VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
+
 if [[ "$PHASE" == "post" ]]; then
-    if [[ -r /run/devinfra-vpn/mode ]]; then
-        MODE="$(tr -d '\r\n' < /run/devinfra-vpn/mode)"
+    if [[ -r "${RUN_VPN_DIR}/mode" ]]; then
+        MODE="$(tr -d '\r\n' < "${RUN_VPN_DIR}/mode")"
         [[ "$MODE" == "direct" ]] && exit 0
     fi
-    if [[ -x /usr/local/bin/vpn-ctl ]]; then
-        /usr/local/bin/vpn-ctl restart >/dev/null 2>&1 || true
+    if [[ -x "$VPN_CTL_BIN" ]]; then
+        VPN_CTL_LOCK_TIMEOUT="${VPN_CTL_LOCK_TIMEOUT:-15}" "$VPN_CTL_BIN" restart >/dev/null 2>&1 || true
     fi
 fi

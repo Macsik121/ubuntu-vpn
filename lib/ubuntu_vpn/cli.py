@@ -68,6 +68,7 @@ from ubuntu_vpn.builder import (
     harden_static_config,
     heal_active_config,
     restart_singbox,
+    rotate_caches_if_needed,
     run_bootstrap_cmd,
 )
 from ubuntu_vpn.prober import (
@@ -202,6 +203,8 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
     last_good_path = os.path.join(STATE_DIR, "config.last-good.json")
     static_path = os.path.join(ETC_DIR, "config.json")
 
+    if not export_sfa_path:
+        rotate_caches_if_needed(state_dir=STATE_DIR)
     # ST-3: proactively heal persisted config.active.json on host network roaming / new Docker bridges
     healed_existing = False
     if not export_sfa_path and os.path.isfile(active_path):
@@ -948,6 +951,7 @@ def main() -> int:
         )
 
     if args.sync_meta:
+        rotate_caches_if_needed(state_dir=STATE_DIR)
         sync_active_node_metadata_from_disk(state_dir=STATE_DIR, run_vpn_dir=RUN_VPN_DIR)
         return 0
 

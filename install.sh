@@ -212,7 +212,8 @@ if [[ -f "${LIB_DIR}/vpn-ctl.sh" || -f "${LIB_DIR}/sing-box" || -f "${STATE_DIR}
     UPGRADE_BACKUP_DIR="$(mktemp -d "${STATE_DIR}/.upgrade-backup.XXXXXX")"
     chmod 0700 "$UPGRADE_BACKUP_DIR"
     mkdir -p "${UPGRADE_BACKUP_DIR}/lib" "${UPGRADE_BACKUP_DIR}/state"
-    cp -a "${LIB_DIR}/." "${UPGRADE_BACKUP_DIR}/lib/" 2>/dev/null || true
+    cp -al "${LIB_DIR}/." "${UPGRADE_BACKUP_DIR}/lib/" 2>/dev/null \
+        || cp -a "${LIB_DIR}/." "${UPGRADE_BACKUP_DIR}/lib/" 2>/dev/null || true
     for _sf in "${STATE_BACKUP_FILES[@]}"; do
         if [[ -e "${STATE_DIR}/${_sf}" ]]; then
             cp -a "${STATE_DIR}/${_sf}" "${UPGRADE_BACKUP_DIR}/state/${_sf}" 2>/dev/null || true

@@ -394,6 +394,9 @@ def atomic_apply_config(
     return True, changed, ""
 
 
+DEFAULT_MAX_CACHE_DB_BYTES = 16 * 1024 * 1024  # 16 MiB cap for sing-box cache.db
+
+
 def clear_singbox_cache(state_dir: Optional[str] = None) -> None:
     base = state_dir or STATE_DIR
     for suffix in ("cache.db", "cache.db-wal", "cache.db-shm"):
@@ -403,6 +406,61 @@ def clear_singbox_cache(state_dir: Optional[str] = None) -> None:
                 os.remove(p)
         except OSError:
             pass
+
+
+def rotate_caches_if_needed(
+    state_dir: Optional[str] = None,
+    log_dir: Optional[str] = None,
+    max_cache_bytes: Optional[int] = None,
+    keep_diag: int = 10,
+) -> Dict[str, Any]:
+    """
+    Day-2 cache hygiene (W4.2):
+      1) Auto-rotates oversized `sing-box` `cache.db` (default > 16 MiB) to prevent unbounded disk/RAM growth.
+      2) Prunes diagnostic bundles in `<log_dir>/diag/diag-*` keeping the newest `keep_diag` (10) directories.
+    """
+    base_state = state_dir or STATE_DIR
+    base_log = log_dir or os.environ.get("HOST_VPN_LOG_DIR", "/var/log/devinfra-vpn")
+    if max_cache_bytes is None:
+        raw_cap = os.environ.get("VPN_MAX_CACHE_DB_BYTES", "").strip()
+        try:
+            max_cache_bytes = int(raw_cap) if raw_cap else DEFAULT_MAX_CACHE_DB_BYTES
+        except ValueError:
+            max_cache_bytes = DEFAULT_MAX_CACHE_DB_BYTES
+
+    total_cache_sz = 0
+    for fname in ("cache.db", "cache.db-wal", "cache.db-shm"):
+        p = os.path.join(base_state, fname)
+        try:
+            if os.path.isfile(p):
+                total_cache_sz += os.path.getsize(p)
+        except OSError:
+            pass
+
+    cache_rotated = False
+    if max_cache_bytes > 0 and total_cache_sz > max_cache_bytes:
+        clear_singbox_cache(base_state)
+        cache_rotated = True
+
+    diag_removed = 0
+    diag_root = os.path.join(base_log, "diag")
+    if keep_diag > 0 and os.path.isdir(diag_root):
+        try:
+            bundles = sorted(
+                name
+                for name in os.listdir(diag_root)
+                if name.startswith("diag-")
+                and os.path.isdir(os.path.join(diag_root, name))
+                and not os.path.islink(os.path.join(diag_root, name))
+            )
+            if len(bundles) > keep_diag:
+                for old_name in bundles[: len(bundles) - keep_diag]:
+                    shutil.rmtree(os.path.join(diag_root, old_name), ignore_errors=True)
+                    diag_removed += 1
+        except OSError:
+            pass
+
+    return {"cache_db_rotated": cache_rotated, "cache_bytes": total_cache_sz, "diag_removed": diag_removed}
 
 
 def detect_init_restart_cmd() -> Optional[List[str]]:

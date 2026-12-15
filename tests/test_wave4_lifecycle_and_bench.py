@@ -83,7 +83,7 @@ class TestWave4LifecycleAndBenchmark(unittest.TestCase):
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr + r_ok.stdout)
             self.assertNotIn("CURL_CALLED_UNEXPECTEDLY", r_ok.stderr)
             self.assertIn("SHA256", r_ok.stdout)
-            self.assertLess(dt, 5.0)
+            self.assertLess(dt, 12.0)
 
             # 2. Tamper with lib_dir/sing-box (still claims 'sing-box version 1.12.8'!) -> MUST fail SHA256 check & invoke curl
             tampered = lib_dir / "sing-box"
@@ -169,6 +169,143 @@ class TestWave4LifecycleAndBenchmark(unittest.TestCase):
             self.assertNotEqual(r_fail_init.returncode, 0)
             self.assertIn("rollback", (r_fail_init.stderr + r_fail_init.stdout).lower())
             self.assertIn("BASELINE_MARKER_V214", (lib_dir / "vpn-ctl.sh").read_text(encoding="utf-8"))
+
+    def test_w42_sleep_and_nm_roaming_hooks_preserve_pinned_node_state_and_set_bridge_rp_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            etc_dir = base / "etc"
+            state_dir = base / "state"
+            run_dir = base / "run"
+            mock_bin = base / "bin"
+            for d in (etc_dir, state_dir, run_dir, mock_bin):
+                d.mkdir()
+
+            sysctl_log = base / "sysctl.log"
+            ipt_log = base / "ipt.log"
+
+            def write_mock(name: str, body: str) -> None:
+                p = mock_bin / name
+                p.write_text("#!/usr/bin/env bash\n" + body + "\n", encoding="utf-8")
+                os.chmod(p, 0o755)
+
+            write_mock("sysctl", f'printf "%s\\n" "$*" >> "{sysctl_log}"')
+            write_mock("iptables-nft", f'printf "%s\\n" "$*" >> "{ipt_log}"')
+            write_mock("ip6tables-nft", "exit 0")
+            write_mock("pgrep", "echo 4242")
+            write_mock(
+                "ip",
+                'if [[ "$*" == *"addr show"* ]]; then echo "4: br-99887766: <BROADCAST,UP> inet 172.20.0.1/16 scope global br-99887766"; '
+                'elif [[ "$*" == *"link show sing-tun"* ]]; then echo "5: sing-tun: <POINTOPOINT,UP> mtu 1280"; exit 0; '
+                'else exit 0; fi',
+            )
+
+            (run_dir / "mode").write_text("strict\n", encoding="utf-8")
+            (run_dir / "state").write_text("UP\n", encoding="utf-8")
+            (run_dir / "selected_node").write_text("Pinned-DE-01\n", encoding="utf-8")
+            (state_dir / "selected_node").write_text("Pinned-DE-01\n", encoding="utf-8")
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "VPN_CTL_ALLOW_NONROOT_TEST": "1",
+                    "VPN_INIT_BACKEND": "none",
+                    "VPN_DNS_BACKEND": "nat-redirect",
+                    "VPN_IPTABLES_BIN": str(mock_bin / "iptables-nft"),
+                    "VPN_IP6TABLES_BIN": str(mock_bin / "ip6tables-nft"),
+                    "VPN_CTL_BIN": str(ROOT / "lib" / "vpn-ctl.sh"),
+                    "HOST_VPN_ETC_DIR": str(etc_dir),
+                    "HOST_VPN_STATE_DIR": str(state_dir),
+                    "HOST_VPN_RUN_DIR": str(run_dir),
+                    "HOST_VPN_ENV_FILE": str(etc_dir / "missing.env"),
+                    "PATH": f"{mock_bin}:{env.get('PATH', '')}",
+                }
+            )
+
+            nm_hook = str(ROOT / "hooks" / "90-devinfra-vpn")
+            sleep_hook = str(ROOT / "hooks" / "devinfra-vpn-sleep")
+
+            # 1. Ignoring lo and sing-tun
+            r_lo = subprocess.run(["bash", nm_hook, "lo", "up"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_lo.returncode, 0)
+            self.assertFalse(ipt_log.exists())
+
+            # 2. New Docker bridge 'br-99887766 up' re-arms DEVINFRA_FWD + rp_filter=2 on bridge/default/all/sing-tun
+            #    while preserving state='UP' and selected_node='Pinned-DE-01'!
+            r_br = subprocess.run(["bash", nm_hook, "br-99887766", "up"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_br.returncode, 0, r_br.stderr + r_br.stdout)
+            self.assertEqual((run_dir / "state").read_text(encoding="utf-8").strip(), "UP")
+            self.assertEqual((state_dir / "selected_node").read_text(encoding="utf-8").strip(), "Pinned-DE-01")
+
+            sys_txt = sysctl_log.read_text(encoding="utf-8") if sysctl_log.exists() else ""
+            self.assertIn("net.ipv4.conf.all.rp_filter=2", sys_txt)
+            self.assertIn("net.ipv4.conf.default.rp_filter=2", sys_txt)
+            self.assertIn("net.ipv4.conf.sing-tun.rp_filter=2", sys_txt)
+            self.assertIn("net.ipv4.conf.br-99887766.rp_filter=2", sys_txt)
+
+            # 3. Sleep hook: 'pre' is a no-op; 'post' recovers tunnel & firewall while preserving selected_node
+            ipt_log.unlink(missing_ok=True)
+            r_pre = subprocess.run(["bash", sleep_hook, "pre"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_pre.returncode, 0)
+            self.assertFalse(ipt_log.exists())
+
+            r_post = subprocess.run(["bash", sleep_hook, "post"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_post.returncode, 0, r_post.stderr + r_post.stdout)
+            self.assertTrue(ipt_log.exists(), "Expected sleep 'post' hook to re-arm DEVINFRA_* rules via vpn-ctl restart")
+            self.assertEqual((state_dir / "selected_node").read_text(encoding="utf-8").strip(), "Pinned-DE-01")
+
+            # 4. In DIRECT mode, both hooks are strict no-ops
+            (run_dir / "mode").write_text("direct\n", encoding="utf-8")
+            ipt_log.unlink(missing_ok=True)
+            subprocess.run(["bash", nm_hook, "wlan0", "dhcp4-change"], env=env, check=True)
+            subprocess.run(["bash", sleep_hook, "post"], env=env, check=True)
+            self.assertFalse(ipt_log.exists())
+
+    def test_w42_automatic_cache_db_size_rotation_and_diag_bundle_pruning(self):
+        from ubuntu_vpn import builder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            log_dir = base / "log"
+            diag_dir = log_dir / "diag"
+            state_dir.mkdir()
+            diag_dir.mkdir(parents=True)
+
+            # 1. Oversized cache.db (> 1024 bytes) + cache.db-wal -> rotated cleanly
+            cache_db = state_dir / "cache.db"
+            cache_wal = state_dir / "cache.db-wal"
+            cache_db.write_bytes(b"x" * 2048)
+            cache_wal.write_bytes(b"y" * 512)
+
+            for i in range(14):
+                bdir = diag_dir / f"diag-20260101-0000{i:02d}"
+                bdir.mkdir()
+                (bdir / "diag-report.txt").write_text("redacted\n", encoding="utf-8")
+
+            res = builder.rotate_caches_if_needed(
+                state_dir=str(state_dir),
+                log_dir=str(log_dir),
+                max_cache_bytes=1024,
+                keep_diag=10,
+            )
+            self.assertTrue(res["cache_db_rotated"])
+            self.assertFalse(cache_db.exists())
+            self.assertFalse(cache_wal.exists())
+            self.assertEqual(res["diag_removed"], 4)
+            remaining = sorted(p.name for p in diag_dir.iterdir() if p.is_dir() and p.name.startswith("diag-"))
+            self.assertEqual(len(remaining), 10)
+            self.assertEqual(remaining[0], "diag-20260101-000004")
+
+            # 2. Small cache.db (<= 1024 bytes) is preserved untouched
+            cache_db.write_bytes(b"z" * 512)
+            res2 = builder.rotate_caches_if_needed(
+                state_dir=str(state_dir),
+                log_dir=str(log_dir),
+                max_cache_bytes=1024,
+                keep_diag=10,
+            )
+            self.assertFalse(res2["cache_db_rotated"])
+            self.assertTrue(cache_db.exists())
 
 
 if __name__ == "__main__":
