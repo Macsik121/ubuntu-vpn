@@ -4,6 +4,7 @@ import os
 import signal
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -181,6 +182,125 @@ class TestWave3Performance(unittest.TestCase):
             self.assertIn("Partial-OK-1", saved)
             self.assertEqual(saved["Partial-OK-1"]["latency_ms"], 52)
             self.assertTrue(saved["Partial-OK-1"]["reachable"])
+
+    def test_w32_ip_reputation_disk_ttl_cache_strict_entry_vs_exit_separation(self):
+        import stat
+        from ubuntu_vpn import catalog, reputation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api_calls = []
+
+            class _FakeResp:
+                def __init__(self, payload):
+                    self._raw = json.dumps(payload).encode("utf-8")
+
+                def read(self):
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            class _FakeOpener:
+                def open(self, req, timeout=5):
+                    body = json.loads(req.data.decode("utf-8"))
+                    api_calls.append(list(body))
+                    rows = []
+                    for ip_s in body:
+                        rows.append(
+                            {
+                                "query": ip_s,
+                                "status": "success",
+                                "countryCode": "DE",
+                                "org": "Clean Residential",
+                                "as": "AS6805",
+                                "mobile": False,
+                                "proxy": False,
+                                "hosting": ip_s.endswith(".74"),
+                            }
+                        )
+                    return _FakeResp(rows)
+
+            t0 = 1_700_000_000.0
+            with mock.patch.object(reputation.urllib.request, "build_opener", return_value=_FakeOpener()):
+                # 1. Cold miss at t0 -> 1 batch API call for both IPs
+                res1 = reputation._batch_check_ip_reputation(
+                    ["93.184.216.34", "194.34.133.74"],
+                    state_dir=tmp,
+                    now_ts=t0,
+                )
+                self.assertEqual(len(api_calls), 1)
+                self.assertEqual(res1["93.184.216.34"]["ip_flag"], "CLEAN")
+                self.assertFalse(res1["93.184.216.34"].get("verified_exit", False))
+                self.assertEqual(res1["194.34.133.74"]["ip_flag"], "VPN/HOSTING")
+
+                cache_file = Path(tmp) / "ip_reputation_cache.json"
+                self.assertTrue(cache_file.is_file())
+                self.assertEqual(stat.S_IMODE(cache_file.stat().st_mode), 0o644)
+                raw_cache = json.loads(cache_file.read_text(encoding="utf-8"))
+                self.assertEqual(raw_cache["schema_version"], 1)
+                self.assertEqual(raw_cache["entry_ip"]["93.184.216.34"]["kind"], "entry_ip")
+                self.assertFalse(raw_cache["entry_ip"]["93.184.216.34"]["verified_exit"])
+
+                # 2. Warm hit at t0 + 23h (< 24h entry_ip TTL) -> ZERO network API calls!
+                res2 = reputation._batch_check_ip_reputation(
+                    ["93.184.216.34", "194.34.133.74"],
+                    state_dir=tmp,
+                    now_ts=t0 + 23 * 3600,
+                )
+                self.assertEqual(len(api_calls), 1, "Expected 0 extra API calls within 24h entry_ip TTL!")
+                self.assertEqual(res2["93.184.216.34"]["ip_flag"], "CLEAN")
+
+                # 3. Strict separation: entry_ip cache MUST NOT satisfy exit_ip lookup
+                self.assertIsNone(
+                    reputation.get_cached_ip_reputation("93.184.216.34", kind="exit_ip", state_dir=tmp, now_ts=t0 + 60)
+                )
+
+                # 4. Record verified live exit_ip (72h TTL, verified_exit=True -> '*' badge)
+                catalog.record_live_node_metric(
+                    tag="DE-Res-01",
+                    latency_ms=48,
+                    exit_ip="93.184.216.34",
+                    hosting=False,
+                    proxy=False,
+                    mobile=False,
+                    is_vpn=False,
+                    country="DE",
+                    org="AS6805",
+                    state_dir=tmp,
+                )
+                exit_hit_48h = reputation.get_cached_ip_reputation(
+                    "93.184.216.34",
+                    kind="exit_ip",
+                    state_dir=tmp,
+                    now_ts=time.time() + 48 * 3600,
+                )
+                self.assertIsNotNone(exit_hit_48h)
+                self.assertEqual(exit_hit_48h["kind"], "exit_ip")
+                self.assertTrue(exit_hit_48h["verified_exit"])
+                self.assertEqual(reputation.format_ip_reputation_badge(exit_hit_48h), "CLEAN*")
+
+                # Expired exit_ip after 73h (> 72h TTL) -> None
+                self.assertIsNone(
+                    reputation.get_cached_ip_reputation(
+                        "93.184.216.34",
+                        kind="exit_ip",
+                        state_dir=tmp,
+                        now_ts=time.time() + 73 * 3600,
+                    )
+                )
+
+                # 5. At t0 + 25h (> 24h entry_ip TTL), entry_ip cache expires and re-fetches from network
+                #    AND even though 93.184.216.34 is in exit_ip cache, entry_ip result stays verified_exit=False!
+                res3 = reputation._batch_check_ip_reputation(
+                    ["93.184.216.34"],
+                    state_dir=tmp,
+                    now_ts=t0 + 25 * 3600,
+                )
+                self.assertEqual(len(api_calls), 2)
+                self.assertFalse(res3["93.184.216.34"].get("verified_exit", False))
 
 
 if __name__ == "__main__":

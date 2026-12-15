@@ -33,7 +33,12 @@ from ubuntu_vpn.config import (
 from ubuntu_vpn.parsers.uris import _node_to_singbox_wireguard_endpoint
 from ubuntu_vpn.parsers import _assign_unique_tags, _select_balanced_nodes
 from ubuntu_vpn.fetcher import _resolve_ipv4_marked
-from ubuntu_vpn.reputation import _batch_check_ip_reputation, classify_ip_reputation, is_clean_metric
+from ubuntu_vpn.reputation import (
+    _batch_check_ip_reputation,
+    classify_ip_reputation,
+    is_clean_metric,
+    upsert_ip_reputation_cache,
+)
 from ubuntu_vpn.catalog import (
     _find_catalog_node,
     _node_matches_source,
@@ -847,8 +852,8 @@ def urltest_catalog_nodes(
             )
             return 130
 
-        # 3) Fast batch VPN/Proxy/Hosting check (ip-api.com/batch + automatic HTTPS api.ipapi.is fallback)
-        ip_rep_map = _batch_check_ip_reputation(list(tag_to_ip.values()), timeout=12.0)
+        # 3) Fast batch VPN/Proxy/Hosting check (24h entry_ip TTL cache + ip-api.com/batch + api.ipapi.is fallback)
+        ip_rep_map = _batch_check_ip_reputation(list(tag_to_ip.values()), timeout=12.0, state_dir=STATE_DIR)
 
         if cancel_event.is_set():
             saved_n = _merge_and_persist(only_tested=True)
@@ -888,6 +893,9 @@ def urltest_catalog_nodes(
                             if deep_res:
                                 metrics[tag].update(deep_res)
                                 metrics[tag]["checked_at"] = now_str
+                                deep_ip = str(deep_res.get("exit_ip") or "").strip()
+                                if deep_ip:
+                                    upsert_ip_reputation_cache({deep_ip: deep_res}, kind="exit_ip", state_dir=STATE_DIR)
                         except Exception:
                             pass
                 save_node_metrics(metrics, state_dir=STATE_DIR)

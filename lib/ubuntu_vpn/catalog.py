@@ -30,6 +30,7 @@ from ubuntu_vpn.reputation import (
     format_ip_reputation_badge,
     format_latency_badge,
     is_clean_metric,
+    upsert_ip_reputation_cache,
 )
 
 INTERNAL_CATALOG_NODE_KEYS: Tuple[str, ...] = ("source", "node_id", "raw_tag", "source_profile")
@@ -728,6 +729,8 @@ def record_live_node_metric(
     entry["checked_at"] = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
     metrics[tag] = entry
     save_node_metrics(metrics, state_dir=base_state)
+    if exit_ip:
+        upsert_ip_reputation_cache({exit_ip: entry}, kind="exit_ip", state_dir=base_state)
     return entry
 
 
