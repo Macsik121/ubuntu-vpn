@@ -28,6 +28,7 @@ VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
 CHECK_INTERVAL="${VPN_WATCHDOG_INTERVAL:-15}"
+MAX_BACKOFF="${VPN_WATCHDOG_MAX_BACKOFF:-120}"
 NOTIFY_COOLDOWN="${VPN_NOTIFY_COOLDOWN:-600}"
 # v2 default: OFF (0) — never silently switch the user's pinned server on transient jitter
 AUTO_FAILOVER="${VPN_AUTO_FAILOVER:-0}"
@@ -68,14 +69,61 @@ read_pinned_node() {
 }
 
 check_l7_https() {
-    local url code
-    for url in "https://www.gstatic.com/generate_204" "https://cp.cloudflare.com/generate_204"; do
-        code="$(curl -4 -sS --max-time 6 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || echo 000)"
-        if [[ "$code" == "204" || "$code" == "200" ]]; then
+    # W3.4: Probe Google and Cloudflare generate_204 concurrently (--connect-timeout 2 --max-time 4)
+    # and return 0 immediately as soon as the faster endpoint responds 204/200.
+    local tmp_dir pid1 pid2 url1 url2 c1 c2
+    url1="https://www.gstatic.com/generate_204"
+    url2="https://cp.cloudflare.com/generate_204"
+    tmp_dir="$(mktemp -d "${RUN_VPN_DIR}/wdprobe.XXXXXX" 2>/dev/null || mktemp -d)"
+
+    (
+        curl -4 --noproxy '*' -sS --connect-timeout 2 --max-time 4 -o /dev/null -w '%{http_code}' "$url1" \
+            > "${tmp_dir}/1" 2>/dev/null || true
+    ) &
+    pid1=$!
+    (
+        curl -4 --noproxy '*' -sS --connect-timeout 2 --max-time 4 -o /dev/null -w '%{http_code}' "$url2" \
+            > "${tmp_dir}/2" 2>/dev/null || true
+    ) &
+    pid2=$!
+
+    local _step
+    for _step in 1 2; do
+        wait -n "$pid1" "$pid2" 2>/dev/null || true
+        c1=""
+        c2=""
+        [[ -r "${tmp_dir}/1" ]] && c1="$(< "${tmp_dir}/1")"
+        [[ -r "${tmp_dir}/2" ]] && c2="$(< "${tmp_dir}/2")"
+        if [[ "$c1" == "204" || "$c1" == "200" || "$c2" == "204" || "$c2" == "200" ]]; then
+            kill "$pid1" "$pid2" 2>/dev/null || true
+            wait "$pid1" "$pid2" 2>/dev/null || true
+            rm -rf "$tmp_dir"
             return 0
         fi
     done
-    return 1
+
+    wait "$pid1" "$pid2" 2>/dev/null || true
+    c1=""
+    c2=""
+    [[ -r "${tmp_dir}/1" ]] && c1="$(< "${tmp_dir}/1")"
+    [[ -r "${tmp_dir}/2" ]] && c2="$(< "${tmp_dir}/2")"
+    rm -rf "$tmp_dir"
+    [[ "$c1" == "204" || "$c1" == "200" || "$c2" == "204" || "$c2" == "200" ]]
+}
+
+compute_watchdog_sleep_seconds() {
+    local streak="${1:-${FAIL_STREAK:-0}}"
+    local base="${CHECK_INTERVAL:-15}"
+    local cap="${MAX_BACKOFF:-120}"
+    if (( streak < 4 )); then
+        printf '%d\n' "$base"
+        return 0
+    fi
+    local exp=$(( streak - 3 ))
+    (( exp > 4 )) && exp=4
+    local delay=$(( base * (1 << exp) ))
+    (( delay > cap )) && delay="$cap"
+    printf '%d\n' "$delay"
 }
 
 send_rate_limited_alert() {
@@ -197,10 +245,10 @@ main() {
         exit 0
     fi
 
-    log "Started host-vpn L7 watchdog (interval=${CHECK_INTERVAL}s, cooldown=${NOTIFY_COOLDOWN}s, auto_failover=${AUTO_FAILOVER})"
+    log "Started host-vpn L7 watchdog (interval=${CHECK_INTERVAL}s, max_backoff=${MAX_BACKOFF}s, cooldown=${NOTIFY_COOLDOWN}s, auto_failover=${AUTO_FAILOVER})"
     while true; do
         run_once || true
-        sleep "$CHECK_INTERVAL"
+        sleep "$(compute_watchdog_sleep_seconds "$FAIL_STREAK")"
     done
 }
 

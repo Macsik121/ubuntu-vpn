@@ -1,7 +1,7 @@
 # `ubuntu-vpn` v3.0 — Autonomous Execution Tracker
 
 STATUS: IN_PROGRESS
-CURRENT_WAVE: Wave 3
+CURRENT_WAVE: Wave 4
 BASELINE: v2.1.4
 
 > **Правило для агента:** обновляй этот файл после каждого завершённого шага (`[ ]` → `[~]` → `[x]` или `[BLOCKED]`) перед `git commit`. Не переходи к следующей волне, пока все обязательные пункты текущей не отмечены `[x]` и `./scripts/verify-all.sh` не зелёный.
@@ -30,7 +30,7 @@ BASELINE: v2.1.4
 - [x] **W3.1** Оптимизировать `vpn-ctl urltest`: 2-фазный конвейер (быстрый TCP+DNS фильтр → ephemeral `sing-box` с VM-safe concurrency `12–16` и адаптивным снижением при серии таймаутов), живой прогресс-бар в `stderr`, корректный `SIGINT` с сохранением частичных метрик.
 - [x] **W3.2** Реализовать дисковый TTL-кэш IP-репутации (`ip_reputation_cache.json`, `schema_version: 1`) с жёстким разделением `kind: "entry_ip"` (TTL 24 ч) и `kind: "exit_ip"` (TTL 72 ч, честная метка `*`) + unit-тесты.
 - [x] **W3.3** Оптимизировать `vpn-ctl select`: объединить `preflight + activate` в один вызов `ubuntu_vpn.cli` (честный цикл `preflight -> atomic write -> 1 быстрый рестарт -> параллельный live-чек`, без hot-swap) + добавить `sudo vpn-ctl select --best [--no-lte] [--clean] [--source <name>]`.
-- [ ] **W3.4** Сделать `vpn-ctl status` строго offline (`< 0.3 с`) + добавить `vpn-ctl status --refresh`; перевести `vpn-watchdog.sh` на параллельный probe (`--connect-timeout 2 --max-time 4`) + экспоненциальный backoff; обновить `vpn-status-server.py` (`:9099`) для отображения источника и кэш-метрик.
+- [x] **W3.4** Сделать `vpn-ctl status` строго offline (`< 0.3 с`) + добавить `vpn-ctl status --refresh`; перевести `vpn-watchdog.sh` на параллельный probe (`--connect-timeout 2 --max-time 4`) + экспоненциальный backoff; обновить `vpn-status-server.py` (`:9099`) для отображения источника и кэш-метрик.
 
 ## Wave 4 (P1–P2) — Жизненный цикл, надёжность и финальные гейты
 - [ ] **W4.1** Усилить `install.sh`: повторное использование установленного `sing-box` с проверкой SHA256, бэкап `lib/` и state-файлов перед апгрейдом, автоматический откат при ошибке `sing-box check` или `vpn-ctl init`.
@@ -63,6 +63,7 @@ BASELINE: v2.1.4
 | 2026-12-15 | W3.1 | PASS (PASS=7, WARN=0, FAIL=0; 66 tests, 2-phase urltest + adaptive VM NAT concurrency + SIGINT) | wave3(w3.1) |
 | 2026-12-15 | W3.2 | PASS (PASS=7, WARN=0, FAIL=0; 67 tests, disk TTL ip_reputation_cache.json entry_ip/exit_ip) | wave3(w3.2) |
 | 2026-12-15 | W3.3 | PASS (PASS=7, WARN=0, FAIL=0; 69 tests, single-process preflight+activate + select --best) | wave3(w3.3) |
+| 2026-12-15 | W3.4 | PASS (PASS=7, WARN=0, FAIL=0; 72 tests, <0.3s offline status + parallel watchdog backoff + :9099 cache) | wave3(w3.4) |
 
 ## Blockers
 *(Пока нет. Заполняется только при срабатывании Circuit Breaker после 3 попыток.)*

@@ -9,6 +9,7 @@ Native Linux Host read-only VPN Status Dashboard & JSON API (127.0.0.1:9099).
 
 from __future__ import annotations
 
+import concurrent.futures
 import html
 import json
 import os
@@ -26,6 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 HOST = os.environ.get("VPN_STATUS_BIND", "127.0.0.1")
 PORT = int(os.environ.get("VPN_STATUS_PORT", "9099"))
 RUN_VPN_DIR = os.environ.get("HOST_VPN_RUN_DIR", "/run/devinfra-vpn")
+STATE_DIR = os.environ.get("HOST_VPN_STATE_DIR", "/var/lib/devinfra-vpn")
 LOG_DIR = os.environ.get("HOST_VPN_LOG_DIR", "/var/log/devinfra-vpn")
 CLASH_PORT = int(os.environ.get("VPN_CLASH_PORT", "9090"))
 CLASH_API_URL = os.environ.get("CLASH_API_URL", f"http://127.0.0.1:{CLASH_PORT}")
@@ -72,6 +74,41 @@ def read_active_node_metadata() -> Dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def read_cached_node_metrics(active_tag: str, node_id: str = "") -> Dict[str, Any]:
+    """Read strictly non-secret 0644 `nodes.metrics.json` & `ip_reputation_cache.json` without network calls."""
+    metrics_path = os.path.join(STATE_DIR, "nodes.metrics.json")
+    entry: Dict[str, Any] = {}
+    try:
+        with open(metrics_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        nodes_map = raw.get("nodes") if isinstance(raw, dict) and isinstance(raw.get("nodes"), dict) else raw
+        if isinstance(nodes_map, dict):
+            cand = nodes_map.get(active_tag) or (nodes_map.get(node_id) if node_id else None)
+            if isinstance(cand, dict):
+                entry = dict(cand)
+    except Exception:
+        pass
+
+    ip_s = str(entry.get("exit_ip") or entry.get("server_ip") or "").strip()
+    if ip_s and not entry.get("ip_flag"):
+        rep_path = os.path.join(STATE_DIR, "ip_reputation_cache.json")
+        try:
+            with open(rep_path, "r", encoding="utf-8") as f:
+                rep_cache = json.load(f)
+            if isinstance(rep_cache, dict):
+                kind = "exit_ip" if entry.get("exit_ip") else "entry_ip"
+                bucket = rep_cache.get(kind) if isinstance(rep_cache.get(kind), dict) else {}
+                hit = bucket.get(ip_s)
+                if isinstance(hit, dict) and hit.get("ip_flag"):
+                    entry["ip_flag"] = hit["ip_flag"]
+                    entry["verified_exit"] = (kind == "exit_ip")
+                    entry.setdefault("country", str(hit.get("country") or ""))
+                    entry.setdefault("org", str(hit.get("org") or ""))
+        except Exception:
+            pass
+    return entry
 
 
 def is_tun_up() -> bool:
@@ -324,8 +361,8 @@ def _http_get_text(url: str, timeout: float = 3.0) -> Tuple[bool, str, str]:
 
 def _probe_http_204(timeout: float = 3.0) -> Tuple[bool, str]:
     curl_bin = shutil.which("curl")
-    last_err = "no connectivity"
-    for url in CONNECTIVITY_204_URLS:
+
+    def _one(url: str) -> Tuple[bool, str]:
         if curl_bin:
             try:
                 proc = subprocess.run(
@@ -335,6 +372,8 @@ def _probe_http_204(timeout: float = 3.0) -> Tuple[bool, str]:
                         "--noproxy",
                         "*",
                         "-sS",
+                        "--connect-timeout",
+                        "2",
                         "--max-time",
                         f"{max(1.0, float(timeout)):.1f}",
                         "-o",
@@ -351,14 +390,11 @@ def _probe_http_204(timeout: float = 3.0) -> Tuple[bool, str]:
                 if proc.returncode == 0 and code in {"200", "204"}:
                     return True, ""
                 err_msg = (proc.stderr or f"HTTP {code or '000'}").strip()
-                last_err = err_msg.splitlines()[-1][:180]
-                continue
+                return False, err_msg.splitlines()[-1][:180]
             except subprocess.TimeoutExpired:
-                last_err = f"egress/DNS probe timed out (>{timeout:.1f}s)"
-                continue
+                return False, f"egress/DNS probe timed out (>{timeout:.1f}s)"
             except Exception as exc:
-                last_err = str(exc)[:180]
-                continue
+                return False, str(exc)[:180]
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "devinfra-host-vpn-status/1.0"})
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -366,7 +402,21 @@ def _probe_http_204(timeout: float = 3.0) -> Tuple[bool, str]:
                 if getattr(resp, "status", 200) in {200, 204}:
                     return True, ""
         except Exception as exc:
-            last_err = str(exc)[:180]
+            return False, str(exc)[:180]
+        return False, "no connectivity"
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(CONNECTIVITY_204_URLS))
+    futs = [pool.submit(_one, u) for u in CONNECTIVITY_204_URLS]
+    last_err = "no connectivity"
+    try:
+        for fut in concurrent.futures.as_completed(futs):
+            ok, err = fut.result()
+            if ok:
+                return True, ""
+            if err:
+                last_err = err
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return False, last_err
 
 
@@ -569,6 +619,11 @@ def collect_status(force_egress: bool = False, skip_egress: bool = False, bust_g
     sel_now, leaf_node, delay_ms, reachable_count, total_nodes = resolve_active_node(proxies)
     if leaf_node == "n/a" and node_info.get("tag"):
         leaf_node = str(node_info["tag"])
+    node_id = str(node_info.get("node_id") or "")
+    cached_metric = read_cached_node_metrics(leaf_node, node_id=node_id)
+    if delay_ms is None and isinstance(cached_metric.get("latency_ms"), (int, float)) and cached_metric["latency_ms"] > 0:
+        delay_ms = int(cached_metric["latency_ms"])
+    node_source = str(node_info.get("source") or cached_metric.get("source") or "")
     auto_proxy_now = (proxies.get("auto-proxy") or {}).get("now") or ""
     pin_mode = str(node_info.get("pin_mode") or ("AUTO" if sel_now == "auto-proxy" else "MANUAL"))
     auto_failover = bool(node_info.get("auto_failover", False))
@@ -608,13 +663,16 @@ def collect_status(force_egress: bool = False, skip_egress: bool = False, bust_g
         "selector_now": sel_now,
         "auto_proxy_now": auto_proxy_now,
         "active_node": leaf_node,
+        "source": node_source,
+        "node_id": node_id,
         "delay_ms": delay_ms,
         "reachable_nodes": reachable_count,
         "total_nodes": total_nodes,
         "catalog_total": catalog_total,
         "node_info": node_info,
+        "cached_metric": cached_metric,
         "egress": egress,
-        "recent_errors": tail_singbox_errors(8),
+        "recent_errors": [] if skip_egress else tail_singbox_errors(8),
     }
 
 
@@ -635,6 +693,8 @@ def render_html(st: Dict[str, Any]) -> str:
     cat_total = st.get("catalog_total") or st.get("total_nodes") or 0
     idx_badge = f" (#{cat_idx}/{cat_total})" if cat_idx and cat_total else ""
     lte_badge = " [LTE]" if node_info.get("is_lte") else ""
+    src_name = str(st.get("source") or node_info.get("source") or "").strip()
+    src_badge = f" [{src_name}]" if src_name and src_name != "default" else ""
 
     proto_parts = []
     if node_info.get("type"):
@@ -678,12 +738,17 @@ def render_html(st: Dict[str, Any]) -> str:
         egress_str = f"FAILED: {html.escape(egress.get('error') or 'no egress')}"
 
     rep = egress.get("reputation") or {}
+    cm = st.get("cached_metric") if isinstance(st.get("cached_metric"), dict) else {}
     if rep.get("checked"):
         flags = [name for name in ("hosting", "proxy", "mobile") if rep.get(name)]
         if flags:
             rep_str = f"FLAGGED ({', '.join(flags)}) — whoerip.com may mark VPN: Detected"
         else:
             rep_str = "CLEAN (no hosting/proxy/mobile flags)"
+    elif cm.get("ip_flag"):
+        star = "*" if cm.get("verified_exit") else ""
+        chk_t = f" · {cm['checked_at']}" if cm.get("checked_at") else ""
+        rep_str = f"{cm['ip_flag']}{star} (cached{chk_t})"
     else:
         rep_str = "n/a (run 'vpn-ctl check-ip')"
 
@@ -730,7 +795,7 @@ def render_html(st: Dict[str, Any]) -> str:
       <div class="grid">
         <div class="kv"><div class="k">Mode / State</div><div class="v">{html.escape(st['mode'])} / {html.escape(st['state'])}</div></div>
         <div class="kv"><div class="k">Pinning / Auto-Failover</div><div class="v">{html.escape(st['pin_mode'])} / {'ON' if st['auto_failover'] else 'OFF'}</div></div>
-        <div class="kv"><div class="k">Active Server</div><div class="v">{html.escape(st['active_node'] + idx_badge + lte_badge)} ({delay_str})</div></div>
+        <div class="kv"><div class="k">Active Server</div><div class="v">{html.escape(st['active_node'] + idx_badge + lte_badge + src_badge)} ({delay_str})</div></div>
         <div class="kv"><div class="k">Endpoint</div><div class="v">{html.escape(endpoint_str)}</div></div>
         <div class="kv" style="grid-column: 1 / -1;"><div class="k">Protocol / Transport</div><div class="v">{html.escape(proto_str)}</div></div>
         <div class="kv"><div class="k">sing-box / TUN</div><div class="v">{html.escape(sb_str)} / {html.escape(tun_str)}</div></div>

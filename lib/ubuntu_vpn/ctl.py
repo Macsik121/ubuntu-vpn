@@ -13,19 +13,11 @@ Security notes:
 
 from __future__ import annotations
 
-import concurrent.futures
-import ipaddress
 import json
 import os
-import random
-import shutil
 import socket
-import struct
-import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 GENERATE_204_URLS = (
@@ -61,6 +53,8 @@ def _read_stdin_json() -> Dict[str, Any]:
 
 
 def _curl_bin() -> str:
+    import shutil
+
     return shutil.which("curl") or ""
 
 
@@ -68,6 +62,9 @@ def _curl_bin() -> str:
 # probe-egress: parallel generate_204 check (4s worst case)
 # ------------------------------------------------------------------------------
 def cmd_probe_egress(_args: List[str]) -> int:
+    import concurrent.futures
+    import subprocess
+
     curl_bin = _curl_bin()
     if not curl_bin:
         return 1
@@ -175,6 +172,8 @@ def cmd_sync_runtime(args: List[str]) -> int:
 # Clash API helpers (secret read from file)
 # ------------------------------------------------------------------------------
 def _clash_proxies(api_url: str, secret: str, timeout: float) -> Dict[str, Any]:
+    import urllib.request
+
     req = urllib.request.Request(f"{api_url}/proxies", headers={"Authorization": f"Bearer {secret}"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=timeout) as resp:
@@ -192,6 +191,8 @@ def _configured_selector(active_cfg: str) -> Tuple[List[str], str]:
 
 
 def cmd_clash_list(args: List[str]) -> int:
+    import urllib.error
+
     if len(args) != 4:
         return 64
     api_url, secret_file, cur_mode, active_cfg = args
@@ -283,6 +284,8 @@ def cmd_preflight_msg(args: List[str]) -> int:
 
 
 def _fetch_json(curl_bin: str, url: str, timeout: int = 4, connect_timeout: int = 2) -> Tuple[Optional[Dict[str, Any]], str, int]:
+    import subprocess
+
     proc = subprocess.run(
         [curl_bin, "-4", "--noproxy", "*", "-fsS", "--connect-timeout", str(connect_timeout), "--max-time", str(timeout), url],
         capture_output=True,
@@ -306,6 +309,9 @@ def _ipapi_is_fields(d: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any],
 
 def cmd_live_metric(args: List[str]) -> int:
     """Measure live L7 latency + exit-IP reputation in parallel; print one JSON line."""
+    import concurrent.futures
+    import subprocess
+
     tag = args[0] if args else ""
     curl_bin = _curl_bin()
     if not curl_bin:
@@ -415,23 +421,27 @@ def cmd_print_live_metric(_args: List[str]) -> int:
 # check-ip <host_tz>
 # ------------------------------------------------------------------------------
 def cmd_check_ip(args: List[str]) -> int:
+    import concurrent.futures
+
     host_tz = (args[0] if args else "").strip()
     curl_bin = _curl_bin()
     if not curl_bin:
         sys.stderr.write("[vpn-ctl] ERROR: curl is required for check-ip\n")
         return 1
 
-    ipapi_is, err0, rc0 = _fetch_json(curl_bin, "https://api.ipapi.is/", timeout=5, connect_timeout=3)
-    ipinfo, err1, rc1 = _fetch_json(curl_bin, "https://ipinfo.io/json", timeout=5, connect_timeout=3)
-    if not ipapi_is and not ipinfo and rc0 in (6, 7, 28) and rc1 in (6, 7, 28):
-        ipapi, err2 = None, "skipped (tunnel egress/DNS unreachable)"
-    else:
-        ipapi, err2, _ = _fetch_json(
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        f0 = pool.submit(_fetch_json, curl_bin, "https://api.ipapi.is/", 3, 2)
+        f1 = pool.submit(_fetch_json, curl_bin, "https://ipinfo.io/json", 3, 2)
+        f2 = pool.submit(
+            _fetch_json,
             curl_bin,
             "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,org,as,timezone,mobile,proxy,hosting,query",
-            timeout=5,
-            connect_timeout=3,
+            3,
+            2,
         )
+        ipapi_is, err0, _rc0 = f0.result()
+        ipinfo, err1, _rc1 = f1.result()
+        ipapi, err2, _rc2 = f2.result()
 
     if not ipapi_is and not ipinfo and not ipapi:
         sys.stderr.write(f"[vpn-ctl] ERROR: Live IP check failed (ipapi.is: {err0}; ipinfo: {err1}; ip-api: {err2})\n")
@@ -499,18 +509,19 @@ def cmd_check_ip(args: List[str]) -> int:
 # ------------------------------------------------------------------------------
 # status-card <status_port>  (dashboard /api/status JSON on stdin)
 # ------------------------------------------------------------------------------
-def cmd_status_card(args: List[str]) -> int:
-    status_port = args[0] if args else "9099"
-    raw = sys.stdin.read()
-    try:
-        d = json.loads(raw)
-    except Exception:
-        return 1
-    if not isinstance(d, dict):
-        return 1
+def _format_cached_rep_badge(cm: Dict[str, Any]) -> str:
+    flag = str(cm.get("ip_flag") or "").strip().upper()
+    if not flag:
+        return ""
+    star = "*" if cm.get("verified_exit") else ""
+    return f"{flag}{star}"
+
+
+def _render_status_dict(d: Dict[str, Any], status_port: str) -> int:
     ni = d.get("node_info") or {}
     eg = d.get("egress") or {}
     rep = eg.get("reputation") or {}
+    cm = d.get("cached_metric") if isinstance(d.get("cached_metric"), dict) else {}
 
     if eg.get("ok"):
         country = str(eg.get("country") or "").strip()
@@ -521,8 +532,17 @@ def cmd_status_card(args: List[str]) -> int:
             if loc
             else f"{eg.get('ip', 'n/a')} {eg.get('org', '')}".strip()
         )
+    elif cm.get("exit_ip") or cm.get("server_ip"):
+        c_ip = str(cm.get("exit_ip") or cm.get("server_ip") or "")
+        c_loc = str(cm.get("country") or "").strip()
+        c_org = str(cm.get("org") or "").strip()
+        c_kind = "verified exit cache" if cm.get("verified_exit") else "entry cache"
+        loc_part = f" ({c_loc})" if c_loc else ""
+        org_part = f" {c_org}" if c_org else ""
+        eg_str = f"{c_ip}{loc_part}{org_part} [{c_kind}; run 'vpn-ctl status --refresh' for live check]"
     else:
-        eg_str = f"FAILED: {eg.get('error', 'no egress')}"
+        err_note = str(eg.get("error") or "offline cache (run 'vpn-ctl status --refresh' for live check)")
+        eg_str = err_note if "offline cache" in err_note or "fast-mode" in err_note else f"FAILED: {err_note}"
 
     sb_up = d.get("singbox_running")
     sb_uptime = str(d.get("singbox_uptime") or "").strip()
@@ -538,18 +558,20 @@ def cmd_status_card(args: List[str]) -> int:
     if ni.get("dns_listen_port"):
         tun_parts.append(f"dns :{ni['dns_listen_port']}")
 
-    delay = d.get("delay_ms")
-    delay_str = f"{delay} ms" if delay else "n/a"
-    pin_mode = str(d.get("pin_mode") or "").strip()
+    delay = d.get("delay_ms") or cm.get("latency_ms")
+    delay_str = f"{int(delay)} ms" if isinstance(delay, (int, float)) and delay > 0 else "n/a"
+    pin_mode = str(d.get("pin_mode") or ni.get("pin_mode") or "").strip()
     pin_suffix = ""
     if pin_mode:
-        pin_suffix = f"  [Pinning: {pin_mode} | Auto-Failover: {'ON' if d.get('auto_failover') else 'OFF'}]"
+        af = d.get("auto_failover") if "auto_failover" in d else ni.get("auto_failover", False)
+        pin_suffix = f"  [Pinning: {pin_mode} | Auto-Failover: {'ON' if af else 'OFF'}]"
 
     cat_idx = ni.get("catalog_index") or 0
     cat_total = d.get("catalog_total") or ni.get("catalog_total") or 0
     idx_suffix = f"  [#{cat_idx}/{cat_total}]" if (cat_idx and cat_total) else ""
     lte_suffix = " [LTE]" if ni.get("is_lte") else ""
-    src_suffix = f"  [{ni['source']}]" if ni.get("source") else ""
+    src_val = str(d.get("source") or ni.get("source") or cm.get("source") or "").strip()
+    src_suffix = f"  [{src_val}]" if (src_val and src_val != "default") else ""
 
     print(f"Mode / State    : {d.get('mode')} / {d.get('state')}{pin_suffix}")
     print(f"Active Node     : {d.get('active_node')} ({delay_str}){idx_suffix}{lte_suffix}{src_suffix}")
@@ -576,7 +598,7 @@ def cmd_status_card(args: List[str]) -> int:
     print(f"sing-box / TUN  : {sb_state} / {tun_state} ({' | '.join(tun_parts)})")
     if cat_total and cat_total > (d.get("total_nodes") or 0):
         print(f"Catalog / Pool  : {d.get('total_nodes', 1)} active in sing-box / {cat_total} total in catalog")
-    else:
+    elif d.get("total_nodes") is not None:
         print(f"Reachable Pool  : {d.get('reachable_nodes')}/{d.get('total_nodes')}")
     print(f"Live Egress     : {eg_str}")
 
@@ -586,6 +608,10 @@ def cmd_status_card(args: List[str]) -> int:
             print(f"IP Reputation   : FLAGGED ({', '.join(flags)}) — whoerip.com may mark VPN: Detected")
         else:
             print("IP Reputation   : CLEAN (no hosting/proxy/mobile flags)")
+    else:
+        badge = _format_cached_rep_badge(cm)
+        if badge:
+            print(f"IP Reputation   : {badge} (cached)")
 
     ip_tz = str(eg.get("timezone") or rep.get("timezone") or "").strip()
     host_tz = str(d.get("host_timezone") or "").strip()
@@ -593,6 +619,231 @@ def cmd_status_card(args: List[str]) -> int:
         print(f"Timezone Check  : IP={ip_tz} | Host={host_tz} ({'MATCH' if ip_tz == host_tz else 'MISMATCH'})")
     print(f"Dashboard       : http://127.0.0.1:{status_port}")
     return 0
+
+
+def cmd_status_card(args: List[str]) -> int:
+    status_port = args[0] if args else "9099"
+    raw = sys.stdin.read()
+    try:
+        d = json.loads(raw)
+    except Exception:
+        return 1
+    if not isinstance(d, dict):
+        return 1
+    return _render_status_dict(d, status_port)
+
+
+def _read_text_fast(path: str, default: str = "") -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def _read_json_fast(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _detect_singbox_running_fast() -> bool:
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry.name}/comm", "r", encoding="utf-8") as f:
+                    if f.read().strip() == "sing-box":
+                        return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return False
+
+
+def _load_cached_metric_fast(state_dir: str, tag: str, node_id: str) -> Dict[str, Any]:
+    m_raw = _read_json_fast(os.path.join(state_dir, "nodes.metrics.json"))
+    nodes_map = m_raw.get("nodes") if isinstance(m_raw.get("nodes"), dict) else m_raw
+    entry = {}
+    if isinstance(nodes_map, dict):
+        cand = nodes_map.get(tag) or (nodes_map.get(node_id) if node_id else None)
+        if isinstance(cand, dict):
+            entry = dict(cand)
+    ip_s = str(entry.get("exit_ip") or entry.get("server_ip") or "").strip()
+    if ip_s and not entry.get("ip_flag"):
+        rep_cache = _read_json_fast(os.path.join(state_dir, "ip_reputation_cache.json"))
+        kind = "exit_ip" if entry.get("exit_ip") else "entry_ip"
+        bucket = rep_cache.get(kind) if isinstance(rep_cache.get(kind), dict) else {}
+        hit = bucket.get(ip_s)
+        if isinstance(hit, dict) and hit.get("ip_flag"):
+            entry["ip_flag"] = hit["ip_flag"]
+            entry["verified_exit"] = (kind == "exit_ip")
+    return entry
+
+
+def _build_offline_status_dict(run_dir: str, state_dir: str, tun_iface: str) -> Dict[str, Any]:
+    mode = _read_text_fast(os.path.join(run_dir, "mode"), "unknown")
+    state = _read_text_fast(os.path.join(run_dir, "state"), "UNKNOWN")
+    ni = _read_json_fast(os.path.join(run_dir, "active_node.json"))
+    active_tag = (
+        str(ni.get("tag") or "").strip()
+        or _read_text_fast(os.path.join(run_dir, "selected_node"))
+        or _read_text_fast(os.path.join(state_dir, "selected_node"), "n/a")
+    )
+    nid = str(ni.get("node_id") or "").strip()
+    cm = _load_cached_metric_fast(state_dir, active_tag, nid)
+    sys_net = f"/sys/class/net/{tun_iface}"
+    tun_up = os.path.isdir(sys_net)
+    mtu_s = _read_text_fast(f"{sys_net}/mtu")
+    tun_mtu = int(mtu_s) if mtu_s.isdigit() else int(ni.get("mtu") or 0)
+    sb_up = _detect_singbox_running_fast()
+    cat_total = int(ni.get("catalog_total") or 0)
+    return {
+        "mode": mode,
+        "state": state,
+        "pin_mode": str(ni.get("pin_mode") or ("AUTO" if active_tag == "auto-proxy" else "MANUAL")),
+        "auto_failover": bool(ni.get("auto_failover", False)),
+        "singbox_running": sb_up,
+        "singbox_uptime": "",
+        "tun_up": tun_up,
+        "tun_iface": tun_iface,
+        "tun_ip": str(ni.get("tun_address") or ""),
+        "tun_mtu": tun_mtu,
+        "active_node": active_tag,
+        "source": str(ni.get("source") or cm.get("source") or ""),
+        "node_id": nid,
+        "delay_ms": cm.get("latency_ms"),
+        "reachable_nodes": 1 if cm.get("reachable") else 0,
+        "total_nodes": 1 if ni.get("single_node_mode", True) else 0,
+        "catalog_total": cat_total,
+        "node_info": ni,
+        "cached_metric": cm,
+        "egress": {"ok": False, "error": "offline cache (run 'vpn-ctl status --refresh' for live check)"},
+    }
+
+
+def _fast_loopback_http_json(status_url: str, path_and_query: str, timeout: float) -> Optional[Dict[str, Any]]:
+    """Zero-urllib raw socket HTTP/1.0 GET on loopback for sub-100ms `vpn-ctl status`."""
+    raw = status_url.strip()
+    if raw.startswith("http://"):
+        rest = raw[len("http://") :]
+    else:
+        return None
+    host_port = rest.split("/", 1)[0]
+    if ":" in host_port:
+        host, port_s = host_port.rsplit(":", 1)
+        try:
+            port = int(port_s)
+        except ValueError:
+            return None
+    else:
+        host, port = host_port, 80
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        req = f"GET {path_and_query} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        sock.sendall(req)
+        chunks: List[bytes] = []
+        while True:
+            buf = sock.recv(16384)
+            if not buf:
+                break
+            chunks.append(buf)
+    except OSError:
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    blob = b"".join(chunks)
+    sep = b"\r\n\r\n" if b"\r\n\r\n" in blob else b"\n\n"
+    if sep not in blob:
+        return None
+    hdr_b, body_b = blob.split(sep, 1)
+    first_line = hdr_b.split(b"\n", 1)[0].decode("latin-1", errors="ignore")
+    if " 200" not in first_line:
+        return None
+    try:
+        parsed = json.loads(body_b.decode("utf-8", errors="ignore"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def cmd_status(args: List[str]) -> int:
+    """
+    Fast status command:
+    - Default (`refresh=0`): strictly offline (< 0.3s), querying loopback `/api/status?fast=1`
+      via raw socket (0.10s timeout) or reading local state/cache files directly (0 external network calls).
+    - `--refresh` (`refresh=1`): live parallel egress + IP reputation probe (<= 4.0s).
+    """
+    status_url = (args[0] if len(args) > 0 else "http://127.0.0.1:9099").rstrip("/")
+    status_port = args[1] if len(args) > 1 else "9099"
+    run_dir = args[2] if len(args) > 2 else "/run/devinfra-vpn"
+    state_dir = args[3] if len(args) > 3 else "/var/lib/devinfra-vpn"
+    tun_iface = args[4] if len(args) > 4 else "sing-tun"
+    refresh = (args[5] if len(args) > 5 else "0") == "1"
+
+    api_query = "refresh=1&bust=1" if refresh else "fast=1"
+    http_timeout = 3.8 if refresh else 0.10
+    d = _fast_loopback_http_json(status_url, f"/api/status?{api_query}", timeout=http_timeout)
+    if isinstance(d, dict):
+        ni = d.get("node_info") or {}
+        tag = str(d.get("active_node") or ni.get("tag") or "")
+        nid = str(d.get("node_id") or ni.get("node_id") or "")
+        if not d.get("cached_metric") and tag:
+            cm = _load_cached_metric_fast(state_dir, tag, nid)
+            if cm:
+                d["cached_metric"] = cm
+        return _render_status_dict(d, status_port)
+
+    d_local = _build_offline_status_dict(run_dir, state_dir, tun_iface)
+    if refresh:
+        import concurrent.futures
+
+        curl_bin = _curl_bin()
+        if curl_bin:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f_is = pool.submit(_fetch_json, curl_bin, "https://api.ipapi.is/", 3, 2)
+                f_info = pool.submit(_fetch_json, curl_bin, "https://ipinfo.io/json", 3, 2)
+                ipapi_is, err_is, _ = f_is.result()
+                ipinfo, err_in, _ = f_info.result()
+            if isinstance(ipapi_is, dict) and ipapi_is.get("ip"):
+                loc, asn, comp = _ipapi_is_fields(ipapi_is)
+                d_local["egress"] = {
+                    "ok": True,
+                    "ip": str(ipapi_is.get("ip") or ""),
+                    "country": str(loc.get("country_code") or ""),
+                    "city": str(loc.get("city") or ""),
+                    "org": str(asn.get("org") or comp.get("name") or ""),
+                    "timezone": str(loc.get("timezone") or ""),
+                    "reputation": {
+                        "checked": True,
+                        "hosting": bool(ipapi_is.get("is_datacenter", False) or ipapi_is.get("is_vpn", False)),
+                        "proxy": bool(ipapi_is.get("is_proxy", False)),
+                        "mobile": bool(ipapi_is.get("is_mobile", False)),
+                    },
+                }
+            elif isinstance(ipinfo, dict) and ipinfo.get("ip"):
+                d_local["egress"] = {
+                    "ok": True,
+                    "ip": str(ipinfo.get("ip") or ""),
+                    "country": str(ipinfo.get("country") or ""),
+                    "city": str(ipinfo.get("city") or ""),
+                    "org": str(ipinfo.get("org") or ""),
+                    "timezone": str(ipinfo.get("timezone") or ""),
+                    "reputation": {"checked": False},
+                }
+            else:
+                d_local["egress"] = {"ok": False, "error": err_is or err_in or "live egress unreachable"}
+    return _render_status_dict(d_local, status_port)
 
 
 # ------------------------------------------------------------------------------
@@ -610,6 +861,10 @@ def _skip_name(buf: bytes, o: int) -> int:
 
 
 def resolve_marked(host: str, servers: Tuple[str, ...] = ("1.1.1.1", "8.8.8.8"), timeout: float = 2.0) -> List[str]:
+    import ipaddress
+    import random
+    import struct
+
     host = host.strip()
     try:
         ipaddress.IPv4Address(host)
@@ -674,6 +929,7 @@ COMMANDS: Dict[str, Callable[[List[str]], int]] = {
     "live-metric": cmd_live_metric,
     "print-live-metric": cmd_print_live_metric,
     "check-ip": cmd_check_ip,
+    "status": cmd_status,
     "status-card": cmd_status_card,
     "resolve-marked": cmd_resolve_marked,
 }

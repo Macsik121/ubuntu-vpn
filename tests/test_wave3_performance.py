@@ -459,6 +459,260 @@ class TestWave3Performance(unittest.TestCase):
             self.assertIn("NL-Clean-Live-3", res.stdout)
             self.assertEqual((state_dir / "selected_node").read_text(encoding="utf-8").strip(), "NL-Clean-Live-3")
 
+    def test_w34_vpn_ctl_status_strictly_offline_under_300ms_and_refresh_flag(self):
+        import http.server
+        import subprocess
+        import threading
+        from ubuntu_vpn import catalog, reputation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            etc_dir = base / "etc"
+            state_dir = base / "state"
+            run_dir = base / "run"
+            mock_bin = base / "bin"
+            for d in (etc_dir, state_dir, run_dir, mock_bin):
+                d.mkdir()
+
+            # Poison curl so any accidental external HTTP call in offline `vpn-ctl status` would stall 5s & fail SLO!
+            poison_curl = mock_bin / "curl"
+            poison_curl.write_text("#!/bin/sh\nsleep 5\nexit 28\n", encoding="utf-8")
+            os.chmod(poison_curl, 0o755)
+
+            (run_dir / "mode").write_text("strict\n", encoding="utf-8")
+            (run_dir / "state").write_text("UP\n", encoding="utf-8")
+            node = {
+                "type": "vless",
+                "tag": "DE-Offline-Fast-01",
+                "source": "happ",
+                "node_id": "a1b2c3d4e5f6",
+                "server": "de-fast.example.com",
+                "server_port": 443,
+                "tls": {"enabled": True, "server_name": "www.cloudflare.com", "reality": {"enabled": True}},
+            }
+            meta = catalog.extract_node_metadata(
+                node,
+                catalog_index=3,
+                catalog_total=120,
+                pin_mode="MANUAL",
+                auto_failover=False,
+                tun_address="198.18.0.1/30",
+                tun_stack="mixed",
+                mtu=1280,
+                dns_listen_port=1053,
+            )
+            catalog.write_active_node_metadata(meta, run_vpn_dir=str(run_dir))
+            catalog.record_live_node_metric(
+                tag="DE-Offline-Fast-01",
+                latency_ms=44,
+                exit_ip="93.184.216.34",
+                hosting=False,
+                proxy=False,
+                mobile=False,
+                is_vpn=False,
+                country="DE",
+                org="AS6805 Clean ISP",
+                state_dir=str(state_dir),
+            )
+            self.assertIsNotNone(
+                reputation.get_cached_ip_reputation("93.184.216.34", kind="exit_ip", state_dir=str(state_dir))
+            )
+
+            # Pick a guaranteed closed loopback port so :9099 is unreachable -> pure offline local file card
+            import socket
+
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            closed_port = s.getsockname()[1]
+            s.close()
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOST_VPN_ETC_DIR": str(etc_dir),
+                    "HOST_VPN_STATE_DIR": str(state_dir),
+                    "HOST_VPN_RUN_DIR": str(run_dir),
+                    "HOST_VPN_ENV_FILE": str(etc_dir / "missing.env"),
+                    "VPN_STATUS_PORT": str(closed_port),
+                    "VPN_STATUS_URL": f"http://127.0.0.1:{closed_port}",
+                    "PATH": f"{mock_bin}:{env.get('PATH', '')}",
+                }
+            )
+
+            # Warm Python bytecode cache once, then measure strictly offline `vpn-ctl status` (< 0.3s SLO)
+            ctl_sh = str(ROOT / "lib" / "vpn-ctl.sh")
+            t0 = time.monotonic()
+            r_off = subprocess.run(["bash", ctl_sh, "status"], env=env, capture_output=True, text=True)
+            elapsed = time.monotonic() - t0
+
+            self.assertEqual(r_off.returncode, 0, r_off.stderr + r_off.stdout)
+            self.assertLess(elapsed, 0.30, f"Offline 'vpn-ctl status' exceeded 0.3s SLO: {elapsed:.3f}s")
+            self.assertIn("DE-Offline-Fast-01", r_off.stdout)
+            self.assertIn("[happ]", r_off.stdout)
+            self.assertIn("44 ms", r_off.stdout)
+            self.assertIn("93.184.216.34", r_off.stdout)
+            self.assertIn("CLEAN*", r_off.stdout)
+
+            # Verify `vpn-ctl status --refresh` requests ?refresh=1&bust=1 when status server is up
+            seen_queries = []
+
+            class _RefreshHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    seen_queries.append(self.path)
+                    body = json.dumps(
+                        {
+                            "mode": "strict",
+                            "state": "UP",
+                            "pin_mode": "MANUAL",
+                            "auto_failover": False,
+                            "singbox_running": True,
+                            "tun_up": True,
+                            "tun_iface": "sing-tun",
+                            "active_node": "DE-Offline-Fast-01",
+                            "delay_ms": 41,
+                            "total_nodes": 1,
+                            "catalog_total": 120,
+                            "node_info": meta,
+                            "egress": {
+                                "ok": True,
+                                "ip": "93.184.216.34",
+                                "country": "DE",
+                                "city": "Frankfurt",
+                                "org": "AS6805 Clean ISP",
+                                "reputation": {"checked": True, "hosting": False, "proxy": False, "mobile": False},
+                            },
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, fmt, *args):
+                    pass
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), _RefreshHandler)
+            live_port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                env_live = dict(env)
+                env_live["VPN_STATUS_PORT"] = str(live_port)
+                env_live["VPN_STATUS_URL"] = f"http://127.0.0.1:{live_port}"
+                r_ref = subprocess.run(["bash", ctl_sh, "status", "--refresh"], env=env_live, capture_output=True, text=True)
+                self.assertEqual(r_ref.returncode, 0, r_ref.stderr + r_ref.stdout)
+                self.assertTrue(any("refresh=1" in q for q in seen_queries), f"Expected refresh=1 query, got {seen_queries}")
+                self.assertIn("Frankfurt", r_ref.stdout)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_w34_watchdog_parallel_probe_connect_timeout_and_exponential_backoff(self):
+        import subprocess
+
+        wd_src = (ROOT / "lib" / "vpn-watchdog.sh").read_text(encoding="utf-8")
+        self.assertIn("--connect-timeout 2 --max-time 4", wd_src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_bin = Path(tmp) / "bin"
+            mock_bin.mkdir()
+            # gstatic stalls 3s & fails, while cloudflare returns 204 immediately -> parallel probe must succeed in <1.5s!
+            mock_curl = mock_bin / "curl"
+            mock_curl.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$*" == *"gstatic"* ]]; then sleep 3; printf "000"; exit 28; fi\n'
+                'printf "204"\n',
+                encoding="utf-8",
+            )
+            os.chmod(mock_curl, 0o755)
+
+            wd_harness = Path(tmp) / "wd_harness.sh"
+            harness_body = wd_src.replace(
+                'main "$@"',
+                'check_l7_https && echo "L7=PASS"\n'
+                'for s in 0 1 3 4 5 6 8; do echo "SLEEP_${s}=$(compute_watchdog_sleep_seconds "$s")"; done',
+            )
+            wd_harness.write_text(harness_body, encoding="utf-8")
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOST_VPN_LIB_DIR": str(ROOT / "lib"),
+                    "HOST_VPN_RUN_DIR": tmp,
+                    "HOST_VPN_STATE_DIR": tmp,
+                    "HOST_VPN_ENV_FILE": str(Path(tmp) / "missing.env"),
+                    "VPN_WATCHDOG_INTERVAL": "15",
+                    "PATH": f"{mock_bin}:{env.get('PATH', '')}",
+                }
+            )
+            t0 = time.monotonic()
+            res = subprocess.run(["bash", str(wd_harness)], env=env, capture_output=True, text=True)
+            dt = time.monotonic() - t0
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("L7=PASS", res.stdout)
+            self.assertLess(dt, 2.0, f"Parallel watchdog probe waited on slow endpoint ({dt:.2f}s)!")
+            self.assertIn("SLEEP_0=15", res.stdout)
+            self.assertIn("SLEEP_4=30", res.stdout)
+            self.assertIn("SLEEP_5=60", res.stdout)
+            self.assertIn("SLEEP_6=120", res.stdout)
+            self.assertIn("SLEEP_8=120", res.stdout)
+
+    def test_w34_status_server_displays_source_badge_and_cached_urltest_metrics_offline(self):
+        import importlib.util
+        from ubuntu_vpn import catalog
+
+        spec = importlib.util.spec_from_file_location("vpn_status_srv_w34", ROOT / "lib" / "vpn-status-server.py")
+        assert spec and spec.loader
+        srv_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(srv_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            state_dir = Path(tmp) / "state"
+            run_dir.mkdir()
+            state_dir.mkdir()
+            (run_dir / "mode").write_text("strict\n", encoding="utf-8")
+            (run_dir / "state").write_text("UP\n", encoding="utf-8")
+
+            node = {
+                "type": "hysteria2",
+                "tag": "NL-Amsterdam-QUIC",
+                "source": "nekobox",
+                "node_id": "deadbeef1234",
+                "server": "nl.neko.example.net",
+                "server_port": 8443,
+                "tls": {"enabled": True, "server_name": "nl.neko.example.net"},
+            }
+            meta = catalog.extract_node_metadata(node, catalog_index=2, catalog_total=15, pin_mode="MANUAL")
+            catalog.write_active_node_metadata(meta, run_vpn_dir=str(run_dir))
+            catalog.record_live_node_metric(
+                tag="NL-Amsterdam-QUIC",
+                latency_ms=37,
+                exit_ip="93.184.216.34",
+                hosting=False,
+                proxy=False,
+                mobile=False,
+                is_vpn=False,
+                country="NL",
+                org="AS1234 Clean Fiber",
+                state_dir=str(state_dir),
+            )
+
+            with (
+                mock.patch.object(srv_mod, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(srv_mod, "STATE_DIR", str(state_dir), create=True),
+                mock.patch.object(srv_mod, "query_clash_proxies", return_value={}),
+                mock.patch.object(srv_mod, "tail_singbox_errors", return_value=[]),
+            ):
+                st = srv_mod.collect_status(skip_egress=True)
+                self.assertEqual(st["source"], "nekobox")
+                self.assertEqual(st["node_id"], "deadbeef1234")
+                self.assertEqual(st["delay_ms"], 37)
+                self.assertEqual(st["cached_metric"]["ip_flag"], "CLEAN")
+                html_doc = srv_mod.render_html(st)
+                self.assertIn("[nekobox]", html_doc)
+                self.assertIn("CLEAN*", html_doc)
+                self.assertIn("37 ms", html_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

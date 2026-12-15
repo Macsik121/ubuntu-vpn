@@ -16,8 +16,16 @@
 set -euo pipefail
 
 # ST-G0: resolve symlinks (/usr/local/bin/vpn-ctl -> /usr/local/lib/devinfra-vpn/vpn-ctl.sh)
-SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
-SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+if [[ -L "${BASH_SOURCE[0]}" ]]; then
+    SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+else
+    SCRIPT_PATH="${BASH_SOURCE[0]}"
+fi
+if [[ "$SCRIPT_PATH" == /* ]]; then
+    SCRIPT_DIR="${SCRIPT_PATH%/*}"
+else
+    SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+fi
 HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-$SCRIPT_DIR}"
 
 # shellcheck source=/dev/null
@@ -986,16 +994,27 @@ cmd_check_ip() {
 }
 
 cmd_status() {
-    local raw_json=""
-    if raw_json="$(curl -fsS --max-time 8 "${VPN_STATUS_URL}/api/status" 2>/dev/null)" && [[ -n "$raw_json" ]]; then
-        if printf '%s' "$raw_json" | uvpn_ctl status-card "$STATUS_PORT"; then
-            return 0
-        fi
+    local refresh="0"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --refresh|-r)
+                refresh="1"
+                shift
+                ;;
+            -h|--help)
+                echo "Usage: vpn-ctl status [--refresh]"
+                return 0
+                ;;
+            *)
+                echo "[vpn-ctl] ERROR: Unknown status option '$1' (expected: --refresh)." >&2
+                exit 1
+                ;;
+        esac
+    done
+    if command -v python3 >/dev/null 2>&1; then
+        exec python3 -E -s "${UVPN_PKG_DIR}/ubuntu_vpn/ctl.py" status "$VPN_STATUS_URL" "$STATUS_PORT" "$RUN_VPN_DIR" "$STATE_DIR" "$TUN_IFACE" "$refresh"
     fi
-
-    echo "Mode / State    : $(read_state_file "${RUN_VPN_DIR}/mode" "unknown") / $(read_state_file "${RUN_VPN_DIR}/state" "UNKNOWN")"
-    echo "sing-box        : $(init_is_singbox_running && echo RUNNING || echo STOPPED)"
-    echo "Dashboard       : unreachable at ${VPN_STATUS_URL}"
+    curl -fsS --max-time 8 "${VPN_STATUS_URL}/api/status?fast=1" 2>/dev/null || true
 }
 
 cmd_bootstrap_allow() {
@@ -1242,7 +1261,7 @@ usage() {
 Usage: vpn-ctl <command> [args]
 
 Read-only commands (no root required):
-  status                      Show detailed server card (protocol, endpoint, IP reputation, TZ check)
+  status [--refresh]          Show fast offline server card (<0.3s) or live egress refresh (--refresh)
   check-ip                    Live non-cached IP reputation (VPN/Proxy/Hosting/Tor/Mobile) & TZ check
   diag [--fast|--full]        Run 7-step network diagnostics & save redacted report bundle
   logs [unit] [-n N] [-f] [--save]
