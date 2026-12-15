@@ -1,0 +1,16 @@
+#!/usr/bin/bash
+
+echo "Go through a list of the servers available by the subscription:"
+sudo vpn-ctl select | more
+
+read -p "From which number to start iterating the servers: " serverNum
+read -p "Until which number to start iterating the servers: " serversUntil
+
+for (( i=$serverNum; i<=$serversUntil; i++ ))
+do
+    echo "====== Iterating server number " $i " ==============="
+    sudo vpn-ctl select $i && sudo vpn-ctl status && sudo vpn-ctl check-ip
+#    sudo vpn-ctl status | grep lagged
+    echo "======"
+    echo ""
+done

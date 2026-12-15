@@ -1,0 +1,13 @@
+#!/usr/bin/bash
+
+read -p "Would you like to look at the servers list? (y/n) [default: n] " showServers
+
+if [ $showServers == 'y' ]; then
+    sudo vpn-ctl select | more
+else
+    echo "Say 'y' to show the list; Any other key to skip it"
+fi
+
+read -p "Choose the number of the server to proxy the traffic through: " serv
+
+sudo vpn-ctl select $serv && sudo vpn-ctl status && sudo vpn-ctl check-ip

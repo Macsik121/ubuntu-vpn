@@ -1,0 +1,619 @@
+====== Iterating server number  250  ===============
+[vpn-ctl] Verified Exit : 134.82.75.162 (FR, Marseille) AS208172 Proton AG
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Андорра' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Андорра (316 ms)  [#250/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:04) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 134.82.75.162 (FR, Marseille) AS208172 Proton AG
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Paris | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 134.82.75.162
+Location        : FR, Marseille
+ASN / Org       : AS208172 Proton AG
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Paris | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  251  ===============
+[vpn-ctl] Verified Exit : 62.197.152.70 (FR, Marseille) AS209854 Cyberzone S.A.
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Андорра 2' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Андорра 2 (310 ms)  [#251/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:03) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 62.197.152.70 (FR, Marseille) AS209854 Cyberzone S.A.
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Paris | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 62.197.152.70
+Location        : FR, Marseille
+ASN / Org       : AS209854 Cyberzone S.A.
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Paris | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  252  ===============
+[vpn-ctl] Verified Exit : 38.180.185.201 (AR, Buenos Aires) AS58061 Scalaxy B.V.
+[vpn-ctl] Reputation    : WARN [hosting] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Аргентина' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Аргентина (1021 ms)  [#252/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.101.5:33443
+sing-box / TUN  : RUNNING (up 00:07) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 38.180.185.201 (AR, Buenos Aires) AS58061 Scalaxy B.V.
+IP Reputation   : FLAGGED (hosting) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=America/Argentina/Buenos_Aires | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 38.180.185.201
+Location        : AR, Buenos Aires
+ASN / Org       : AS58061 Scalaxy B.V.
+IP Reputation   : WARN — FLAGGED (hosting/datacenter)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=America/Argentina/Buenos_Aires | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  253  ===============
+======
+
+====== Iterating server number  254  ===============
+[vpn-ctl] Verified Exit : 190.103.176.150 (AR, Buenos Aires) Sondatech S.a.s.
+[vpn-ctl] Reputation    : WARN [proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Аргентина 3' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Аргентина 3 (784 ms)  [#254/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:08) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 190.103.176.150 (AR, Buenos Aires) Sondatech S.a.s.
+IP Reputation   : FLAGGED (proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=America/Argentina/Buenos_Aires | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 190.103.176.150
+Location        : AR, Buenos Aires
+ASN / Org       : AS263812 SONDATECH S.A.S.
+IP Reputation   : WARN — FLAGGED (proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=America/Argentina/Buenos_Aires | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  255  ===============
+[vpn-ctl] Verified Exit : 89.117.41.84 (BR, Carapicuíba) AS209854 Cyberzone S.A.
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Аргентина 4' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Аргентина 4 (950 ms)  [#255/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:06) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 89.117.41.84 (BR, Carapicuíba) AS209854 Cyberzone S.A.
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=America/Sao_Paulo | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 89.117.41.84
+Location        : BR, Carapicuíba
+ASN / Org       : AS209854 Cyberzone S.A.
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=America/Sao_Paulo | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  256  ===============
+[vpn-ctl] Verified Exit : 149.22.83.20 (AR, Buenos Aires) AS212238 Datacamp Limited
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Аргентина 5' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Аргентина 5 (904 ms)  [#256/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:07) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 149.22.83.20 (AR, Buenos Aires) AS212238 Datacamp Limited
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=America/Argentina/Buenos_Aires | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 149.22.83.20
+Location        : AR, Buenos Aires
+ASN / Org       : AS212238 Datacamp Limited
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=America/Argentina/Buenos_Aires | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  257  ===============
+[vpn-ctl] Verified Exit : 91.198.109.136 (AM, Yerevan) AS216058 Proitlab LLC
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Армения' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Армения (507 ms)  [#257/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.101.5:33443
+sing-box / TUN  : RUNNING (up 00:04) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 91.198.109.136 (AM, Yerevan) AS216058 Proitlab LLC
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Asia/Yerevan | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 91.198.109.136
+Location        : AM, Yerevan
+ASN / Org       : AS216058 Proitlab LLC
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Asia/Yerevan | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  258  ===============
+[vpn-ctl] Verified Exit : 89.249.72.3 (AM, Gavar Municipality) M247 Europe
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Армения 2' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Армения 2 (494 ms)  [#258/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:05) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 89.249.72.3 (AM, Gavar Municipality) M247 Europe
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Asia/Yerevan | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 89.249.72.3
+Location        : AM, Gavar Municipality
+ASN / Org       : AS9009 M247 Europe SRL
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Asia/Yerevan | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  259  ===============
+[vpn-ctl] Verified Exit : 92.62.120.132 (BG, Sofia) AS209854 Cyberzone S.A.
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Армения 3' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Армения 3 (337 ms)  [#259/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:03) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 92.62.120.132 (BG, Sofia) AS209854 Cyberzone S.A.
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 92.62.120.132
+Location        : BG, Sofia
+ASN / Org       : AS209854 Cyberzone S.A.
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  260  ===============
+======
+
+====== Iterating server number  261  ===============
+[vpn-ctl] Verified Exit : 79.135.105.1 (FR, Marseille) AS212238 Datacamp Limited
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Афганистан' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Афганистан (359 ms)  [#261/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:03) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 79.135.105.1 (FR, Marseille) AS212238 Datacamp Limited
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Paris | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 79.135.105.1
+Location        : FR, Marseille
+ASN / Org       : AS212238 Datacamp Limited
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Paris | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  262  ===============
+======
+
+====== Iterating server number  263  ===============
+[vpn-ctl] Verified Exit : 62.197.145.37 (US, Miami) AS209854 Cyberzone S.A.
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Багамские Острова 2' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Багамские Острова 2 (670 ms)  [#263/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:04) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 62.197.145.37 (US, Miami) AS209854 Cyberzone S.A.
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=America/New_York | Host=America/New_York (MATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 62.197.145.37
+Location        : US, Miami
+ASN / Org       : AS209854 Cyberzone S.A.
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=America/New_York | Host=America/New_York -> MATCH
+======
+
+====== Iterating server number  264  ===============
+[vpn-ctl] Verified Exit : 38.60.235.103 (BD, Dhaka) AS138915 Kaopu Cloud HK Limited
+[vpn-ctl] Reputation    : WARN [hosting] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Бангладеш' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Бангладеш (853 ms)  [#264/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.101.5:33443
+sing-box / TUN  : RUNNING (up 00:06) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 38.60.235.103 (BD, Dhaka) AS138915 Kaopu Cloud HK Limited
+IP Reputation   : FLAGGED (hosting) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Asia/Dhaka | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 38.60.235.103
+Location        : BD, Dhaka
+ASN / Org       : AS138915 Kaopu Cloud HK Limited
+IP Reputation   : WARN — FLAGGED (hosting/datacenter)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Asia/Dhaka | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  265  ===============
+[vpn-ctl] Verified Exit : 72.251.222.17 (SG, Singapore) AS208172 Proton AG
+[vpn-ctl] Pinned active node cleanly to 'Бангладеш 2' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Бангладеш 2 (817 ms)  [#265/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:07) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 72.251.222.17 (SG, Singapore) AS208172 Proton AG
+Timezone Check  : IP=Asia/Singapore | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 72.251.222.17
+Location        : BD, Dhaka
+ASN / Org       : AS208172 Proton AG
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Asia/Dhaka | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  266  ===============
+[vpn-ctl] Verified Exit : verified (HTTP 204) ()
+[vpn-ctl] Pinned active node cleanly to 'Бангладеш 3' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Бангладеш 3 (865 ms)  [#266/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:08) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 62.197.153.50 (SG, Singapore) AS209854 Cyberzone S.A.
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Asia/Singapore | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 62.197.153.50
+Location        : SG, Singapore
+ASN / Org       : AS209854 Cyberzone S.A.
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Asia/Singapore | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  267  ===============
+======
+
+====== Iterating server number  268  ===============
+[vpn-ctl] Verified Exit : 149.104.106.228 (BH, Manama) AS154177 LIGHT NODE LIMITED
+[vpn-ctl] Reputation    : WARN [hosting] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Бахрейн' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Бахрейн (656 ms)  [#268/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.101.5:33443
+sing-box / TUN  : RUNNING (up 00:05) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 149.104.106.228 (BH, Manama) AS154177 LIGHT NODE LIMITED
+IP Reputation   : FLAGGED (hosting) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Asia/Bahrain | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 149.104.106.228
+Location        : BH, Manama
+ASN / Org       : AS154177 LIGHT NODE LIMITED
+ISP             : Bedge CO Limited
+IP Reputation   : WARN — FLAGGED (hosting/datacenter)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Asia/Bahrain | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  269  ===============
+[vpn-ctl] Verified Exit : 79.135.105.20 (FR, Marseille) AS212238 Datacamp Limited
+[vpn-ctl] Pinned active node cleanly to 'Бахрейн 2' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Бахрейн 2 (1283 ms)  [#269/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:04) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 79.135.105.20 (FR, Marseille) AS212238 Datacamp Limited
+Timezone Check  : IP=Europe/Paris | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 79.135.105.20
+Location        : FR, Marseille
+ASN / Org       : AS212238 Datacamp Limited
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Paris | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  270  ===============
+======
+
+====== Iterating server number  271  ===============
+[vpn-ctl] Verified Exit : 212.119.33.19 (BZ, Belmopan) Cyberzone
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Белиз 2' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Белиз 2 (716 ms)  [#271/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:04) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 212.119.33.19 (BZ, Belmopan) Cyberzone
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=America/Belize | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 212.119.33.19
+Location        : BZ, Belmopan
+ASN / Org       : AS209854 Cyberzone S.A.
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=America/Belize | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  272  ===============
+======
+
+====== Iterating server number  273  ===============
+[vpn-ctl] Verified Exit : 185.199.38.171 (BG, Sofia) AS8860 Delta HighTech Ltd.
+[vpn-ctl] Reputation    : WARN [proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Болгария' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Болгария (397 ms)  [#273/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.101.5:33443
+sing-box / TUN  : RUNNING (up 00:04) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 185.199.38.171 (BG, Sofia) AS8860 Delta HighTech Ltd.
+IP Reputation   : FLAGGED (proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 185.199.38.171
+Location        : BG, Sofia
+ASN / Org       : AS8860 Delta HighTech Ltd.
+IP Reputation   : WARN — FLAGGED (proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  274  ===============
+[vpn-ctl] Verified Exit : 185.120.136.195 (BG, Sofia) AS56630 Melbikomas UAB
+[vpn-ctl] Reputation    : WARN [proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Болгария 2' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Болгария 2 (326 ms)  [#274/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.101.5:33443
+sing-box / TUN  : RUNNING (up 00:03) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 185.120.136.195 (BG, Sofia) AS56630 Melbikomas UAB
+IP Reputation   : FLAGGED (proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 185.120.136.195
+Location        : BG, Sofia
+ASN / Org       : AS56630 Melbikomas UAB
+IP Reputation   : WARN — FLAGGED (proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  275  ===============
+[vpn-ctl] Verified Exit : 156.146.55.228 (BG, Sofia) AS212238 Datacamp Limited
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Болгария 3' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Болгария 3 (311 ms)  [#275/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:03) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 156.146.55.228 (BG, Sofia) AS212238 Datacamp Limited
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 156.146.55.228
+Location        : BG, Sofia
+ASN / Org       : AS212238 Datacamp Limited
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  276  ===============
+[vpn-ctl] Verified Exit : 185.94.192.68 (BG, Sofia) AS9009 M247 Europe SRL
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Болгария 4' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Болгария 4 (314 ms)  [#276/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:03) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 185.94.192.68 (BG, Sofia) AS9009 M247 Europe SRL
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 185.94.192.68
+Location        : BG, Sofia
+ASN / Org       : AS9009 M247 Europe SRL
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  277  ===============
+[vpn-ctl] Verified Exit : 146.70.188.162 (BG, Sofia) AS9009 M247 Europe SRL
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Болгария 5' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Болгария 5 (406 ms)  [#277/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:03) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 146.70.188.162 (BG, Sofia) AS9009 M247 Europe SRL
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 146.70.188.162
+Location        : BG, Sofia
+ASN / Org       : AS9009 M247 Europe SRL
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Sofia | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  278  ===============
+======
+
+====== Iterating server number  279  ===============
+======
+
+====== Iterating server number  280  ===============
+[vpn-ctl] Verified Exit : 194.169.171.53 (CL, Santiago) AS209854 Cyberzone S.A.
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Боливия 3' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Боливия 3 (864 ms)  [#280/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:06) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 194.169.171.53 (CL, Santiago) AS209854 Cyberzone S.A.
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=America/Santiago | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 194.169.171.53
+Location        : CL, Santiago
+ASN / Org       : AS209854 Cyberzone S.A.
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=America/Santiago | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  281  ===============
+[vpn-ctl] Verified Exit : 185.99.2.70 (BA, Novi Travnik) AS200698 Globalhost d.o.o.
+[vpn-ctl] Reputation    : WARN [hosting] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Босния и Герцеговина' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Босния и Герцеговина (406 ms)  [#281/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.101.5:33443
+sing-box / TUN  : RUNNING (up 00:04) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 185.99.2.70 (BA, Novi Travnik) AS200698 Globalhost d.o.o.
+IP Reputation   : FLAGGED (hosting) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Sarajevo | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 185.99.2.70
+Location        : BA, Novi Travnik
+ASN / Org       : AS200698 Globalhost d.o.o.
+ISP             : Globalhost d.o.o. - Web Hosting Solutions
+IP Reputation   : WARN — FLAGGED (hosting/datacenter)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Sarajevo | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  282  ===============
+[vpn-ctl] Verified Exit : 72.251.214.3 (BA, Sarajevo) AS208172 Proton AG
+[vpn-ctl] Reputation    : WARN [hosting, proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Босния и Герцеговина 2' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Босния и Герцеговина 2 (277 ms)  [#282/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:02) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 72.251.214.3 (BA, Sarajevo) AS208172 Proton AG
+IP Reputation   : FLAGGED (hosting, proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Sarajevo | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 72.251.214.3
+Location        : BA, Sarajevo
+ASN / Org       : AS208172 Proton AG
+IP Reputation   : WARN — FLAGGED (hosting/datacenter, proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Sarajevo | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  283  ===============
+[vpn-ctl] Verified Exit : 89.117.46.52 (BA, Sarajevo) AS209854 Cyberzone S.A.
+[vpn-ctl] Reputation    : WARN [proxy] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Босния и Герцеговина 3' (auto-failover is OFF).
+Mode / State    : strict / UP  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Босния и Герцеговина 3 (336 ms)  [#283/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.99.36:33443
+sing-box / TUN  : RUNNING (up 00:02) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 89.117.46.52 (BA, Sarajevo) AS209854 Cyberzone S.A.
+IP Reputation   : FLAGGED (proxy) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=Europe/Sarajevo | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+Exit IP         : 89.117.46.52
+Location        : BA, Sarajevo
+ASN / Org       : AS209854 Cyberzone S.A.
+IP Reputation   : WARN — FLAGGED (proxy/vpn)
+whoerip Verdict : Likely 'VPN: Detected' due to datacenter/VPN ASN (NOT a kill-switch leak).
+Timezone Check  : IP=Europe/Sarajevo | Host=America/New_York -> MISMATCH (browser JS timezone differs from exit IP)
+======
+
+====== Iterating server number  284  ===============
+======
+
+====== Iterating server number  285  ===============
+[vpn-ctl] Verified Exit : 38.180.220.239 (BR, São Paulo) AS58061 Scalaxy B.V.
+[vpn-ctl] Reputation    : WARN [hosting] — whoerip.com may flag this ASN as VPN/hosting
+[vpn-ctl] Pinned active node cleanly to 'Бразилия' (auto-failover is OFF).
+Mode / State    : strict / DEGRADED_NO_EGRESS  [Pinning: MANUAL | Auto-Failover: OFF]
+Active Node     : Бразилия (830 ms)  [#285/626]
+Protocol        : hysteria2 | tls | SNI=hy.quattro-tech.ru | transport=quic
+Endpoint        : 89.125.101.5:33443
+sing-box / TUN  : RUNNING (up 00:05) / UP (sing-tun | 198.18.0.1/30 | MTU 1280 | stack=mixed | dns :1053)
+Catalog / Pool  : 1 active in sing-box / 626 total in catalog
+Live Egress     : 38.180.220.239 (BR, São Paulo) AS58061 Scalaxy B.V.
+IP Reputation   : FLAGGED (hosting) — whoerip.com may mark VPN: Detected
+Timezone Check  : IP=America/Sao_Paulo | Host=America/New_York (MISMATCH)
+Dashboard       : http://127.0.0.1:9099
+======
+
+====== Iterating server number  286  ===============
+======
+
+====== Iterating server number  287  ===============
+======
+
+====== Iterating server number  288  ===============
