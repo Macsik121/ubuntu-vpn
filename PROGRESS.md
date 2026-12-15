@@ -39,8 +39,8 @@ BASELINE: v2.1.4
 
 ## Final — Документация, релизный отчёт и закрытие
 - [x] **F1** Обновить `CHANGELOG.md` (запись `[3.0.0]`) и `README.md` (мультиподписка, `vpn-ctl diag`, `vpn-ctl logs`, `select --best`, `status --refresh`).
-- [~] **F2** Создать `FINAL_REPORT.md` (итоги по всем волнам + результаты `./scripts/verify-all.sh`) и `V3_ACCEPTANCE.md` (5-командный smoke-чеклист для живой проверки на Ubuntu VM).
-- [ ] **F3** Прогнать финальный `./scripts/verify-all.sh`, сменить заголовок выше на `STATUS: V2_COMPLETE` и сделать финальный коммит.
+- [x] **F2** Создать `FINAL_REPORT.md` (итоги по всем волнам + результаты `./scripts/verify-all.sh`) и `V3_ACCEPTANCE.md` (5-командный smoke-чеклист для живой проверки на Ubuntu VM).
+- [~] **F3** Прогнать финальный `./scripts/verify-all.sh`, сменить заголовок выше на `STATUS: V2_COMPLETE` и сделать финальный коммит.
 
 ---
 
@@ -68,6 +68,7 @@ BASELINE: v2.1.4
 | 2026-12-15 | W4.2 | PASS (PASS=7, WARN=0, FAIL=0; 76 tests, hardened sleep/NM hooks + bridge rp_filter=2 + cache rotation) | wave4(w4.2) |
 | 2026-12-15 | W4.3 | PASS (PASS=7, WARN=0, FAIL=0; 78 tests, 1000-node 2-sub benchmark ~52ms < 250ms SLO) | wave4(w4.3) |
 | 2026-12-15 | F1 | PASS (PASS=7, WARN=0, FAIL=0; 78 tests, CHANGELOG.md & README.md updated for v3.0.0) | docs(v3.0.0) |
+| 2026-12-15 | F2 | PASS (PASS=7, WARN=0, FAIL=0; 78 tests, FINAL_REPORT.md & V3_ACCEPTANCE.md added) | docs(v3.0.0) |
 
 ## Blockers
 *(Пока нет. Заполняется только при срабатывании Circuit Breaker после 3 попыток.)*
