@@ -239,6 +239,151 @@ class TestWave2MultiSubscription(unittest.TestCase):
             self.assertEqual(len(fetch_and_parse_source(src_strict, fetch_fn=fake_fetch, state_dir=tmp)["nodes"]), 0)
             self.assertEqual(len(fetch_and_parse_source(src_loose, fetch_fn=fake_fetch, state_dir=tmp)["nodes"]), 1)
 
+    def test_w23_parallel_fetch_single_batch_bootstrap_window_and_ua_state_cache(self):
+        import threading
+        import urllib.error
+        from ubuntu_vpn import builder, catalog, cli, config, sources
+
+        happ_payload = (ROOT / "tests" / "fixtures" / "happ_xray_pinned.json").read_bytes()
+        neko_payload = (ROOT / "tests" / "fixtures" / "nekobox_base64.txt").read_bytes()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            etc_dir = Path(tmp) / "etc"
+            state_dir = Path(tmp) / "state"
+            run_dir = Path(tmp) / "run"
+            for d in (etc_dir, state_dir, run_dir):
+                d.mkdir()
+            (run_dir / "clash_secret").write_text("w23secret\n", encoding="utf-8")
+
+            subs_conf = etc_dir / "subscriptions.conf"
+            subs_conf.write_text(
+                "happ|https://happ.example.com/sub/h1|happ|hwid=on,pinned_tls_compat=on\n"
+                "neko|https://neko.example.net/sub/n1|nekobox|hwid=off\n",
+                encoding="utf-8",
+            )
+            os.chmod(subs_conf, 0o600)
+
+            barrier = threading.Barrier(2, timeout=3.0)
+            parallel_overlap_confirmed = False
+            bootstrap_calls = []
+            neko_uas_run1 = []
+            lock = threading.Lock()
+
+            def fake_bootstrap(cmd, *hosts):
+                bootstrap_calls.append((cmd, tuple(hosts)))
+
+            def fake_fetch_run1(url, *, use_fwmark=False, user_agent_override=None, send_hwid=None, **kwargs):
+                nonlocal parallel_overlap_confirmed
+                # Both cold-start fetches must run inside the single batch bootstrap-allow window (use_fwmark=True)
+                self.assertTrue(use_fwmark)
+                if "happ.example.com" in url:
+                    try:
+                        barrier.wait()
+                        parallel_overlap_confirmed = True
+                    except threading.BrokenBarrierError:
+                        pass
+                    self.assertTrue(send_hwid)
+                    return happ_payload, {}
+                if "neko.example.net" in url:
+                    with lock:
+                        first_neko = len(neko_uas_run1) == 0
+                        neko_uas_run1.append(user_agent_override)
+                    if first_neko:
+                        try:
+                            barrier.wait()
+                            parallel_overlap_confirmed = True
+                        except threading.BrokenBarrierError:
+                            pass
+                    self.assertFalse(send_hwid)
+                    if user_agent_override == "v2rayNG/1.10.0":
+                        return neko_payload, {}
+                    return b"<html>wrong ua</html>", {}
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            with (
+                mock.patch.object(config, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(config, "STATE_DIR", str(state_dir)),
+                mock.patch.object(config, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(sources, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(sources, "STATE_DIR", str(state_dir)),
+                mock.patch.object(sources, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(catalog, "STATE_DIR", str(state_dir)),
+                mock.patch.object(catalog, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(builder, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(builder, "STATE_DIR", str(state_dir)),
+                mock.patch.object(builder, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(cli, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(cli, "STATE_DIR", str(state_dir)),
+                mock.patch.object(cli, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(cli, "run_bootstrap_cmd", side_effect=fake_bootstrap),
+                mock.patch.object(sources, "fetch_subscription_with_meta", side_effect=fake_fetch_run1),
+                mock.patch.object(cli, "atomic_apply_config", return_value=(True, True, "")),
+                mock.patch.dict(
+                    os.environ,
+                    {"VPN_PROBE_NODES": "0", "VPN_SINGLE_NODE_MODE": "1", "VPN_INIT_BACKEND": "none"},
+                    clear=False,
+                ),
+            ):
+                ok1 = cli.perform_update(cold_start=True)
+                self.assertTrue(ok1)
+                self.assertTrue(parallel_overlap_confirmed, "Expected Happ and NekoBox fetches to execute in parallel!")
+                self.assertEqual(
+                    bootstrap_calls,
+                    [
+                        ("bootstrap-allow", ("happ.example.com", "neko.example.net")),
+                        ("bootstrap-revoke", ()),
+                    ],
+                )
+                self.assertEqual(neko_uas_run1, ["NekoBox/1.3.4", "v2rayNG/1.10.0"])
+
+                cat1, _ = catalog.load_node_catalog(str(state_dir))
+                self.assertEqual(len(cat1), 11)  # 4 Happ + 7 NekoBox
+
+                st_data = sources.load_sources_state(str(state_dir))
+                self.assertEqual(st_data["neko:neko.example.net"]["ua"], "v2rayNG/1.10.0")
+                self.assertEqual(st_data["neko:neko.example.net"]["format"], "uris")
+
+                # Create active config so Run #2 is a warm update
+                (state_dir / "config.active.json").write_text("{}", encoding="utf-8")
+
+                # Run #2: Cached UA ('v2rayNG/1.10.0') must be used on the VERY FIRST request to neko.example.net!
+                neko_uas_run2 = []
+
+                def fake_fetch_run2(url, *, user_agent_override=None, **kwargs):
+                    if "happ.example.com" in url:
+                        return happ_payload, {}
+                    neko_uas_run2.append(user_agent_override)
+                    return neko_payload, {}
+
+                with mock.patch.object(sources, "fetch_subscription_with_meta", side_effect=fake_fetch_run2):
+                    ok2 = cli.perform_update(cold_start=False)
+                    self.assertTrue(ok2)
+                    self.assertEqual(neko_uas_run2, ["v2rayNG/1.10.0"])
+
+                # Run #3 (Partial outage): happ.example.com throws HTTP 502 while neko.example.net succeeds.
+                # Must fall back to last-good cached nodes for 'happ' so catalog stays at 11 nodes!
+                def fake_fetch_outage(url, **kwargs):
+                    if "happ.example.com" in url:
+                        raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)
+                    return neko_payload, {}
+
+                bootstrap_calls.clear()
+                with mock.patch.object(sources, "fetch_subscription_with_meta", side_effect=fake_fetch_outage):
+                    ok3 = cli.perform_update(cold_start=False)
+                    self.assertTrue(ok3)
+                    cat3, _ = catalog.load_node_catalog(str(state_dir))
+                    self.assertEqual(len(cat3), 11)
+                    self.assertEqual(sum(1 for n in cat3 if n.get("source") == "happ"), 4)
+                    self.assertEqual(sum(1 for n in cat3 if n.get("source") == "neko"), 7)
+                    # Failed tunnel fetch retried via scoped bootstrap-allow for happ.example.com only, then revoked
+                    self.assertEqual(
+                        bootstrap_calls,
+                        [
+                            ("bootstrap-allow", ("happ.example.com",)),
+                            ("bootstrap-revoke", ()),
+                        ],
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

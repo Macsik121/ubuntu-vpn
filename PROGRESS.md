@@ -23,7 +23,7 @@ BASELINE: v2.1.4
 ## Wave 2 (P0) — Первоклассная мультиподписка (Happ + NekoBox одновременно)
 - [x] **W2.1** Реализовать Sources Registry (`/etc/devinfra-vpn/subscriptions.conf` и/или `VPN_SUBSCRIPTION_URLS`) с 100% обратной совместимостью со старым `VPN_SUBSCRIPTION_URL` (zero-config upgrade) и `schema_version` во всех JSON state-файлах.
 - [x] **W2.2** Реализовать per-source профили (`auto|happ|nekobox|singbox|xray`, `hwid=on|off`, `pinned_tls_compat=on|off`, `allow_insecure=0|1`) со строгой изоляцией `x-hwid` (никогда не слать на `nekobox`/чужие домены) + unit-тесты на утечку заголовков.
-- [ ] **W2.3** Реализовать отказоустойчивый параллельный fetch всех источников в едином пакетном `bootstrap-allow` окне + кэш успешного `(UA, format)` по домену (`sources.state.json`) + fallback на последний валидный кэш упавшего источника.
+- [x] **W2.3** Реализовать отказоустойчивый параллельный fetch всех источников в едином пакетном `bootstrap-allow` окне + кэш успешного `(UA, format)` по домену (`sources.state.json`) + fallback на последний валидный кэш упавшего источника.
 - [ ] **W2.4** Ввести стабильный `node_id`, метку источника (`[happ]`/`[nekobox]`), дисэмбигуацию коллизий тегов, фильтр `--source <name>` в `list`/`urltest`/`select`, детальную сводку причин отсева (`skipped_xhttp`, `skipped_insecure`, ...) и проверку `export-uris` для NekoBox.
 
 ## Wave 3 (P0) — Производительность `urltest`, `select`, `status`, `watchdog`
@@ -58,6 +58,7 @@ BASELINE: v2.1.4
 | 2026-12-14 | W1.4 | PASS (PASS=7, WARN=0, FAIL=0; 57 tests, staging install/uninstall) | wave1(w1.4) |
 | 2026-12-14 | W2.1 | PASS (PASS=7, WARN=0, FAIL=0; 59 tests, Sources Registry + schema_version) | wave2(w2.1) |
 | 2026-12-14 | W2.2 | PASS (PASS=7, WARN=0, FAIL=0; 61 tests, per-source profiles + x-hwid isolation) | wave2(w2.2) |
+| 2026-12-15 | W2.3 | PASS (PASS=7, WARN=0, FAIL=0; 62 tests, parallel multi-sub fetch + UA/fallback caches) | wave2(w2.3) |
 
 ## Blockers
 *(Пока нет. Заполняется только при срабатывании Circuit Breaker после 3 попыток.)*

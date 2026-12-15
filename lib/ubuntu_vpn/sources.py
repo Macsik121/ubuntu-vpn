@@ -9,12 +9,14 @@ Supports simultaneous subscriptions (e.g. Happ/Remnawave + NekoBox) via:
 
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 import json
 import os
 import re
 import stat
 import time
+import urllib.error
 import urllib.parse
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -31,11 +33,15 @@ from ubuntu_vpn.config import (
 from ubuntu_vpn.fetcher import (
     FALLBACK_SUB_USER_AGENTS,
     detect_hwid_panel_notice,
+    fetch_subscription_bytes,
     fetch_subscription_with_meta,
     normalize_subscription_url,
 )
 from ubuntu_vpn.locking import LockTimeoutError, acquire_metrics_lock
-from ubuntu_vpn.parsers import parse_subscription_payload
+from ubuntu_vpn.parsers import _assign_unique_tags, parse_subscription_payload
+from ubuntu_vpn.redaction import redact_url
+
+_ORIG_FETCH_SUBSCRIPTION_BYTES = fetch_subscription_bytes
 
 VALID_PROFILES = ("auto", "happ", "nekobox", "singbox", "xray")
 SOURCES_CONF_FILENAME = "subscriptions.conf"
@@ -425,8 +431,8 @@ def build_source_ua_candidates(
         ordered.append(cached_ua)
 
     if source.is_legacy_single:
-        primary = source.user_agent or DEFAULT_SUB_USER_AGENT
-        if primary not in ordered:
+        primary = source.user_agent  # "" means default env/DEFAULT_SUB_USER_AGENT (passes None)
+        if primary not in ordered and (primary or DEFAULT_SUB_USER_AGENT not in ordered):
             ordered.append(primary)
         if not source.user_agent or source.user_agent == DEFAULT_SUB_USER_AGENT:
             for alt in FALLBACK_SUB_USER_AGENTS:
@@ -461,6 +467,31 @@ def _response_signals_happ_hwid_challenge(
     return False
 
 
+def _default_fetch_adapter(
+    url: str,
+    *,
+    use_fwmark: bool = False,
+    upstream_proxy_url: str = "",
+    user_agent_override: Optional[str] = None,
+    send_hwid: Optional[bool] = None,
+) -> Tuple[bytes, Dict[str, str]]:
+    if fetch_subscription_bytes is not _ORIG_FETCH_SUBSCRIPTION_BYTES:
+        raw = fetch_subscription_bytes(
+            url,
+            use_fwmark=use_fwmark,
+            upstream_proxy_url=upstream_proxy_url,
+            user_agent_override=user_agent_override,
+        )
+        return raw, {}
+    return fetch_subscription_with_meta(
+        url,
+        use_fwmark=use_fwmark,
+        upstream_proxy_url=upstream_proxy_url,
+        user_agent_override=user_agent_override,
+        send_hwid=send_hwid,
+    )
+
+
 def fetch_and_parse_source(
     source: SubscriptionSource,
     *,
@@ -478,7 +509,7 @@ def fetch_and_parse_source(
     strict HWID isolation, pinned-TLS compatibility, and User-Agent fallback matrix.
     """
     _ = state_dir
-    do_fetch = fetch_fn or fetch_subscription_with_meta
+    do_fetch = fetch_fn or _default_fetch_adapter
     send_hwid = source_sends_hwid_initially(source)
     ua_candidates = build_source_ua_candidates(source, cached_ua=cached_ua)
 
@@ -488,22 +519,31 @@ def fetch_and_parse_source(
     last_stats: Dict[str, int] = {}
     last_uris: List[str] = []
     last_fmt = "empty"
-    winning_ua = ua_candidates[0] if ua_candidates else DEFAULT_SUB_USER_AGENT
+    winning_ua = (ua_candidates[0] if ua_candidates and ua_candidates[0] else DEFAULT_SUB_USER_AGENT)
     first_exc: Optional[Exception] = None
 
     for idx, ua in enumerate(ua_candidates):
+        ua_arg = ua if ua else None
         try:
             raw_bytes, resp_hdrs = do_fetch(
                 source.url,
                 use_fwmark=use_fwmark,
                 upstream_proxy_url=upstream_proxy_url,
-                user_agent_override=ua,
+                user_agent_override=ua_arg,
                 send_hwid=send_hwid,
             )
         except Exception as exc:
             if idx == 0:
                 first_exc = exc
-                # Network/HTTP transport failure on initial request should fail fast for caller retry/fallback
+                # Retry alternate UAs only on client UA rejection (400/403/406) when cached_ua was tried;
+                # fail fast on transport/5xx errors so bootstrap retry or fallback cache triggers without 4x delay.
+                if (
+                    cached_ua
+                    and len(ua_candidates) > 1
+                    and isinstance(exc, urllib.error.HTTPError)
+                    and exc.code in {400, 403, 406}
+                ):
+                    continue
                 raise
             continue
 
@@ -516,6 +556,7 @@ def fetch_and_parse_source(
             max_nodes=0,
             allow_pinned_tls_compat=source.pinned_tls_compat,
         )
+        eff_ua = ua or os.environ.get("VPN_SUB_USER_AGENT", "").strip() or DEFAULT_SUB_USER_AGENT
         last_raw, last_headers, last_nodes, last_stats, last_uris, last_fmt, winning_ua = (
             raw_bytes,
             resp_hdrs,
@@ -523,9 +564,14 @@ def fetch_and_parse_source(
             stats,
             uris,
             fmt,
-            ua,
+            eff_ua,
         )
         if nodes:
+            if idx > 0:
+                log(
+                    f"Subscription UA fallback succeeded with User-Agent='{eff_ua}' "
+                    f"(format={fmt}, catalog={len(nodes)})."
+                )
             break
 
         # Auto profile HWID challenge upgrade: ONLY if initial non-HWID response explicitly signals Happ HWID
@@ -583,4 +629,260 @@ def fetch_and_parse_source(
         "winning_ua": winning_ua,
         "raw_bytes": last_raw,
         "resp_headers": last_headers,
+    }
+
+
+def disambiguate_merged_node_tags(nodes: List[Dict[str, Any]], multi_source: bool) -> List[Dict[str, Any]]:
+    """
+    Disambiguate duplicate display tags across multiple subscription sources by prefixing
+    colliding tags with `[source] ` (keeping non-colliding tags untouched so existing pins stay exact),
+    then enforce global uniqueness across all outbounds.
+    """
+    if not nodes:
+        return nodes
+    if multi_source:
+        sources_by_tag: Dict[str, set[str]] = {}
+        for node in nodes:
+            tag = str(node.get("tag") or "").strip()
+            src = str(node.get("source") or "default").strip()
+            if tag:
+                sources_by_tag.setdefault(tag, set()).add(src)
+        for node in nodes:
+            tag = str(node.get("tag") or "").strip()
+            src = str(node.get("source") or "default").strip()
+            if tag and len(sources_by_tag.get(tag, ())) > 1:
+                prefix = f"[{src}] "
+                if not tag.startswith(prefix):
+                    node["raw_tag"] = tag
+                    node["tag"] = f"{prefix}{tag}"
+    return _assign_unique_tags(nodes)
+
+
+def _empty_agg_stats() -> Dict[str, int]:
+    return {
+        "total_uris": 0,
+        "skipped_xhttp": 0,
+        "skipped_insecure": 0,
+        "skipped_ssrf": 0,
+        "skipped_invalid": 0,
+        "skipped_unsupported": 0,
+        "skipped_filtered": 0,
+        "skipped_duplicate": 0,
+        "pinned_tls_compat": 0,
+    }
+
+
+def fetch_all_configured_sources(
+    sources: List[SubscriptionSource],
+    *,
+    cold_start: bool = False,
+    had_existing_active: bool = False,
+    upstream_proxy_url: str = "",
+    node_filter: str = "",
+    node_exclude: str = "",
+    protocol_order: Optional[List[str]] = None,
+    state_dir: Optional[str] = None,
+    persist_caches: bool = True,
+    bootstrap_fn: Optional[Callable[..., Any]] = None,
+    fetch_fn: Optional[Callable[..., Tuple[bytes, Dict[str, str]]]] = None,
+) -> Dict[str, Any]:
+    """
+    Fetch and parse all configured SubscriptionSources concurrently inside a single
+    batched `bootstrap-allow` window, persist winning `(User-Agent, format)` in
+    `sources.state.json`, and fall back to last-good cached nodes (`sources.cache.json`)
+    for any source experiencing a temporary outage.
+    """
+    base_state = state_dir or STATE_DIR
+    sources_state = load_sources_state(base_state)
+    sources_cache = load_sources_cache(base_state)
+
+    all_hosts = list(
+        dict.fromkeys(
+            h
+            for h in ((urllib.parse.urlsplit(s.url).hostname or "").strip() for s in sources)
+            if h
+        )
+    )
+
+    def _run_pool(
+        batch: List[SubscriptionSource],
+        use_fw: bool,
+    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Exception]]:
+        res_map: Dict[str, Dict[str, Any]] = {}
+        err_map: Dict[str, Exception] = {}
+        if len(batch) == 1:
+            src = batch[0]
+            cached_ua = str((sources_state.get(source_state_key(src)) or {}).get("ua") or "")
+            try:
+                res_map[src.name] = fetch_and_parse_source(
+                    src,
+                    use_fwmark=use_fw,
+                    upstream_proxy_url=upstream_proxy_url,
+                    node_filter=node_filter,
+                    node_exclude=node_exclude,
+                    protocol_order=protocol_order,
+                    cached_ua=cached_ua,
+                    state_dir=base_state,
+                    fetch_fn=fetch_fn,
+                )
+            except Exception as exc:
+                err_map[src.name] = exc
+            return res_map, err_map
+
+        workers = min(8, len(batch))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {
+                pool.submit(
+                    fetch_and_parse_source,
+                    src,
+                    use_fwmark=use_fw,
+                    upstream_proxy_url=upstream_proxy_url,
+                    node_filter=node_filter,
+                    node_exclude=node_exclude,
+                    protocol_order=protocol_order,
+                    cached_ua=str((sources_state.get(source_state_key(src)) or {}).get("ua") or ""),
+                    state_dir=base_state,
+                    fetch_fn=fetch_fn,
+                ): src
+                for src in batch
+            }
+            for fut in concurrent.futures.as_completed(futs):
+                src = futs[fut]
+                try:
+                    res_map[src.name] = fut.result()
+                except Exception as exc:
+                    err_map[src.name] = exc
+        return res_map, err_map
+
+    bootstrap_opened = False
+    results_by_name: Dict[str, Dict[str, Any]] = {}
+    errors_by_name: Dict[str, Exception] = {}
+
+    try:
+        if cold_start and all_hosts and not had_existing_active and bootstrap_fn is not None:
+            log(f"Cold-start bootstrap: temporarily allowing HTTPS to {', '.join(all_hosts)}")
+            bootstrap_fn("bootstrap-allow", *all_hosts)
+            bootstrap_opened = True
+
+        if len(sources) == 1:
+            log(f"Fetching subscription from {redact_url(sources[0].url)}")
+        elif sources:
+            summary_list = ", ".join(f"{s.name}={redact_url(s.url)}" for s in sources)
+            log(f"Fetching {len(sources)} subscriptions in parallel ({summary_list})")
+
+        results_by_name, errors_by_name = _run_pool(sources, bootstrap_opened)
+
+        if errors_by_name and not bootstrap_opened and bootstrap_fn is not None:
+            retry_sources = [
+                s
+                for s in sources
+                if s.name in errors_by_name and (urllib.parse.urlsplit(s.url).hostname or "").strip()
+            ]
+            retry_hosts = list(
+                dict.fromkeys((urllib.parse.urlsplit(s.url).hostname or "").strip() for s in retry_sources)
+            )
+            if retry_hosts:
+                first_err = next(iter(errors_by_name.values()))
+                log(
+                    f"Tunnel fetch failed ({first_err}); retrying once via scoped "
+                    f"bootstrap-allow + fwmark 0xff for {', '.join(retry_hosts)}"
+                )
+                bootstrap_fn("bootstrap-allow", *retry_hosts)
+                bootstrap_opened = True
+                retry_res, retry_errs = _run_pool(retry_sources, True)
+                for s in retry_sources:
+                    if s.name in retry_res:
+                        results_by_name[s.name] = retry_res[s.name]
+                        errors_by_name.pop(s.name, None)
+                    elif s.name in retry_errs:
+                        errors_by_name[s.name] = retry_errs[s.name]
+    finally:
+        if bootstrap_opened and bootstrap_fn is not None:
+            bootstrap_fn("bootstrap-revoke")
+            bootstrap_opened = False
+
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+    merged_nodes: List[Dict[str, Any]] = []
+    merged_uris: List[str] = []
+    agg_stats = _empty_agg_stats()
+    formats: List[str] = []
+    unusable_results: List[Dict[str, Any]] = []
+    state_dirty = False
+    cache_dirty = False
+    used_fallback_sources: List[str] = []
+
+    for src in sources:
+        res = results_by_name.get(src.name)
+        err = errors_by_name.get(src.name)
+        if res is not None and res.get("nodes"):
+            src_nodes = list(res["nodes"])
+            src_uris = list(res.get("uris") or [])
+            merged_nodes.extend(src_nodes)
+            merged_uris.extend(src_uris)
+            for k in agg_stats:
+                agg_stats[k] += int((res.get("stats") or {}).get(k, 0))
+            formats.append(str(res.get("format") or "uris"))
+
+            st_key = source_state_key(src)
+            new_st = {
+                "ua": res["winning_ua"],
+                "format": res["format"],
+                "source": src.name,
+                "updated_at": now_str,
+            }
+            if sources_state.get(st_key) != new_st:
+                sources_state[st_key] = new_st
+                state_dirty = True
+
+            sources_cache[src.name] = {
+                "nodes": src_nodes,
+                "uris": src_uris,
+                "format": res["format"],
+                "updated_at": now_str,
+            }
+            cache_dirty = True
+            continue
+
+        # Live fetch failed or yielded 0 usable nodes -> check last-good per-source cache
+        cached_entry = sources_cache.get(src.name)
+        cached_nodes_raw = cached_entry.get("nodes") if isinstance(cached_entry, dict) else None
+        if isinstance(cached_nodes_raw, list) and cached_nodes_raw:
+            cached_nodes = [dict(n, source=src.name) for n in cached_nodes_raw if isinstance(n, dict)]
+            cached_uris = [str(u) for u in (cached_entry.get("uris") or []) if isinstance(u, str)]
+            reason = str(err) if err is not None else f"0 usable nodes (format={res['format'] if res else 'empty'})"
+            log(
+                f"WARNING: Source '{src.name}' ({redact_url(src.url)}) update failed ({reason}); "
+                f"using {len(cached_nodes)} last-good cached nodes from {cached_entry.get('updated_at', 'cache')}."
+            )
+            merged_nodes.extend(cached_nodes)
+            merged_uris.extend(cached_uris)
+            formats.append(f"{cached_entry.get('format', 'cached')}:cached")
+            used_fallback_sources.append(src.name)
+        else:
+            if err is not None:
+                log(f"Subscription update failed ({redact_url(src.url)}): {err}")
+            elif res is not None:
+                for k in agg_stats:
+                    agg_stats[k] += int((res.get("stats") or {}).get(k, 0))
+                merged_uris.extend(list(res.get("uris") or []))
+                formats.append(str(res.get("format") or "empty"))
+                unusable_results.append(res)
+
+    merged_nodes = disambiguate_merged_node_tags(merged_nodes, multi_source=len(sources) > 1)
+
+    if persist_caches:
+        if state_dirty:
+            save_sources_state(sources_state, state_dir=base_state)
+        if cache_dirty:
+            save_sources_cache(sources_cache, state_dir=base_state)
+
+    fmt_label = "+".join(dict.fromkeys(formats)) if formats else "empty"
+    return {
+        "nodes": merged_nodes,
+        "uris": merged_uris,
+        "stats": agg_stats,
+        "format": fmt_label,
+        "unusable_results": unusable_results,
+        "used_fallback_sources": used_fallback_sources,
+        "errors": errors_by_name,
     }

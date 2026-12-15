@@ -14,6 +14,7 @@ from ubuntu_vpn.config import (
     DEFAULT_TUN_ADDRESS,
     DEFAULT_TUN_IFACE,
     DEFAULT_TUN_STACK,
+    ETC_DIR,
     LAN_EXCLUDE_CIDRS,
     LOOPBACK_EXCLUDE_CIDRS,
     RUN_VPN_DIR,
@@ -38,6 +39,7 @@ from ubuntu_vpn.config import (
     write_secure_json,
 )
 from ubuntu_vpn.parsers.uris import _node_to_singbox_wireguard_endpoint
+from ubuntu_vpn.sources import load_configured_sources
 
 def build_singbox_config(
     nodes: List[Dict[str, Any]],
@@ -590,11 +592,19 @@ def _load_runtime_build_settings() -> Dict[str, Any]:
     except ValueError:
         mtu = 1280
 
+    eff_env = dict(os.environ)
+    if sub_url and not eff_env.get("VPN_SUBSCRIPTION_URL", "").strip():
+        eff_env["VPN_SUBSCRIPTION_URL"] = sub_url
+    sources = load_configured_sources(etc_dir=ETC_DIR, env=eff_env)
+
     agent_policy = os.environ.get("VPN_AGENT_POLICY", "open").strip().lower() or "open"
     allow_presets = os.environ.get("VPN_ALLOW_PRESETS", "ai,git,pkg")
     allow_domains = os.environ.get("VPN_ALLOW_DOMAINS", "")
-    sub_host_for_policy = urllib.parse.urlsplit(sub_url).hostname or "" if sub_url else ""
-    extra_policy_exact = [sub_host_for_policy] if sub_host_for_policy else []
+    extra_policy_exact: List[str] = []
+    for cand_url in [*(src.url for src in sources), sub_url]:
+        host = (urllib.parse.urlsplit(cand_url).hostname or "").strip() if cand_url else ""
+        if host and host not in extra_policy_exact:
+            extra_policy_exact.append(host)
 
     policy_info = resolve_agent_policy(
         policy=agent_policy,
@@ -605,6 +615,7 @@ def _load_runtime_build_settings() -> Dict[str, Any]:
 
     return {
         "sub_url": sub_url,
+        "sources": sources,
         "clash_secret": clash_secret,
         "current_mode": current_mode,
         "proxy_only": proxy_only,

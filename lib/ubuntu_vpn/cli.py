@@ -72,6 +72,10 @@ from ubuntu_vpn.prober import (
     probe_reachable_nodes,
     urltest_catalog_nodes,
 )
+from ubuntu_vpn.sources import (
+    fetch_all_configured_sources,
+    load_configured_sources,
+)
 
 def _select_active_nodes_from_catalog(
     all_nodes: List[Dict[str, Any]],
@@ -203,112 +207,45 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
     explicit_auto_requested = explicit_saved == "auto-proxy"
     prev_selected_node = get_preferred_selected_node(active_path, RUN_VPN_DIR, STATE_DIR)
 
-    sub_url = s["sub_url"]
-    if sub_url:
-        try:
-            sub_url = normalize_subscription_url(sub_url)
-        except ValueError as exc:
-            log(f"Invalid subscription URL: {exc}")
-            sub_url = ""
-    if sub_url:
-        redacted = redact_url(sub_url)
-        sub_host = urllib.parse.urlsplit(sub_url).hostname or ""
+    sources = s.get("sources")
+    if sources is None:
+        sources = load_configured_sources(etc_dir=ETC_DIR)
+
+    if sources:
         had_existing_active = os.path.isfile(active_path)
-        bootstrap_opened = False
-        try:
-            if cold_start and sub_host and not had_existing_active:
-                log(f"Cold-start bootstrap: temporarily allowing HTTPS to {sub_host}")
-                run_bootstrap_cmd("bootstrap-allow", sub_host)
-                bootstrap_opened = True
+        multi_res = fetch_all_configured_sources(
+            sources,
+            cold_start=cold_start,
+            had_existing_active=had_existing_active,
+            upstream_proxy_url=s["upstream_proxy"],
+            node_filter=s["node_filter"],
+            node_exclude=s["node_exclude"],
+            protocol_order=s["protocol_order"],
+            state_dir=STATE_DIR,
+            persist_caches=not bool(export_sfa_path),
+            bootstrap_fn=run_bootstrap_cmd,
+        )
+        all_nodes = multi_res["nodes"]
+        stats = multi_res["stats"]
+        uris = multi_res["uris"]
+        payload_fmt = multi_res["format"]
 
-            log(f"Fetching subscription from {redacted}")
-            try:
-                raw_bytes = fetch_subscription_bytes(
-                    sub_url,
-                    use_fwmark=bootstrap_opened,
-                    upstream_proxy_url=s["upstream_proxy"],
-                )
-            except Exception as tunnel_exc:
-                if sub_host and not bootstrap_opened:
-                    log(
-                        f"Tunnel fetch failed ({tunnel_exc}); retrying once via scoped "
-                        f"bootstrap-allow + fwmark 0xff for {sub_host}"
-                    )
-                    run_bootstrap_cmd("bootstrap-allow", sub_host)
-                    bootstrap_opened = True
-                    raw_bytes = fetch_subscription_bytes(
-                        sub_url,
-                        use_fwmark=True,
-                        upstream_proxy_url=s["upstream_proxy"],
-                    )
-                else:
-                    raise
-
-            all_nodes, stats, uris, payload_fmt = parse_subscription_payload(
-                raw_bytes,
-                allow_insecure=s["allow_insecure"],
-                node_filter=s["node_filter"],
-                node_exclude=s["node_exclude"],
-                protocol_order=s["protocol_order"],
-                max_nodes=0,
-                allow_pinned_tls_compat=s["allow_pinned_tls_compat"],
-            )
-
-            # Smart HWID-preserving UA fallback: if panel served an incompatible format (e.g. encrypted/HTML/YAML)
-            # to the default UA, retry with sing-box / v2rayNG / Happ/3.7 / HiddifyNext while STILL inside
-            # the same bootstrap-allow window (zero extra DNS timeout penalty).
-            explicit_ua = os.environ.get("VPN_SUB_USER_AGENT", "").strip()
-            if not all_nodes and (not explicit_ua or explicit_ua == DEFAULT_SUB_USER_AGENT):
-                for alt_ua in FALLBACK_SUB_USER_AGENTS:
-                    try:
-                        alt_bytes = fetch_subscription_bytes(
-                            sub_url,
-                            use_fwmark=bootstrap_opened,
-                            upstream_proxy_url=s["upstream_proxy"],
-                            user_agent_override=alt_ua,
-                        )
-                    except Exception:
-                        continue
-                    alt_nodes, alt_stats, alt_uris, alt_fmt = parse_subscription_payload(
-                        alt_bytes,
-                        allow_insecure=s["allow_insecure"],
-                        node_filter=s["node_filter"],
-                        node_exclude=s["node_exclude"],
-                        protocol_order=s["protocol_order"],
-                        max_nodes=0,
-                        allow_pinned_tls_compat=s["allow_pinned_tls_compat"],
-                    )
-                    if alt_nodes:
-                        log(
-                            f"Subscription UA fallback succeeded with User-Agent='{alt_ua}' "
-                            f"(format={alt_fmt}, catalog={len(alt_nodes)})."
-                        )
-                        raw_bytes, all_nodes, stats, uris, payload_fmt = (
-                            alt_bytes,
-                            alt_nodes,
-                            alt_stats,
-                            alt_uris,
-                            alt_fmt,
-                        )
-                        break
-
-            # Revoke temporary bootstrap rule strictly BEFORE probing or restarting sing-box
-            if bootstrap_opened:
-                run_bootstrap_cmd("bootstrap-revoke")
-                bootstrap_opened = False
-
+        if all_nodes or not multi_res["errors"]:
             if not all_nodes:
-                hwid_notice = detect_hwid_panel_notice(uris)
-                if hwid_notice:
+                for u_res in multi_res["unusable_results"]:
+                    u_uris = u_res.get("uris") or []
+                    hwid_notice = detect_hwid_panel_notice(u_uris)
+                    if hwid_notice:
+                        log(
+                            f"HWID PANEL NOTICE ({u_res['source']}): '{hwid_notice}' — verify VPN_SUB_SEND_HWID=1, "
+                            f"check device limit in your VPN bot/panel, or set VPN_SUB_HWID in /etc/devinfra-vpn/vpn.env "
+                            f"(current host HWID: {ensure_device_hwid(STATE_DIR)})."
+                        )
                     log(
-                        f"HWID PANEL NOTICE: '{hwid_notice}' — verify VPN_SUB_SEND_HWID=1, "
-                        f"check device limit in your VPN bot/panel, or set VPN_SUB_HWID in /etc/devinfra-vpn/vpn.env "
-                        f"(current host HWID: {ensure_device_hwid(STATE_DIR)})."
+                        f"Subscription diagnostics ({u_res['source']}): "
+                        f"{summarize_unusable_payload(u_res.get('raw_bytes') or b'', u_uris, u_res.get('format') or 'empty')} "
+                        f"(host HWID={ensure_device_hwid(STATE_DIR)})"
                     )
-                log(
-                    f"Subscription diagnostics: {summarize_unusable_payload(raw_bytes, uris, payload_fmt)} "
-                    f"(host HWID={ensure_device_hwid(STATE_DIR)})"
-                )
 
             catalog_updated_at = ""
             if all_nodes and not export_sfa_path:
@@ -348,10 +285,15 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
                 if stats.get("pinned_tls_compat", 0) > 0
                 else ""
             )
+            xhttp_note = (
+                f" skipped_xhttp={stats['skipped_xhttp']}"
+                if stats.get("skipped_xhttp", 0) > 0
+                else ""
+            )
             log(
                 f"Parsed subscription ({payload_fmt}): total={stats['total_uris']} catalog={len(all_nodes)} "
                 f"(lte={lte_count}) active_outbounds={len(nodes)} default={chosen_default} "
-                f"pin_mode={pin_mode}{pinned_compat_note} skipped_insecure={stats['skipped_insecure']} "
+                f"pin_mode={pin_mode}{pinned_compat_note}{xhttp_note} skipped_insecure={stats['skipped_insecure']} "
                 f"skipped_ssrf={stats['skipped_ssrf']} skipped_invalid={stats['skipped_invalid']} "
                 f"skipped_unsupported={stats['skipped_unsupported']} "
                 f"skipped_filtered={stats['skipped_filtered']} skipped_dup={stats['skipped_duplicate']}"
@@ -423,11 +365,6 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
                 log(f"Validation failed for dynamic host config: {err}")
             else:
                 log("No usable proxy nodes remained after parsing/filtering")
-        except Exception as exc:
-            log(f"Subscription update failed ({redacted}): {exc}")
-        finally:
-            if bootstrap_opened:
-                run_bootstrap_cmd("bootstrap-revoke")
 
     # Step 2: Cold-start fallback to config.last-good.json
     if not os.path.isfile(active_path) and os.path.isfile(last_good_path):
