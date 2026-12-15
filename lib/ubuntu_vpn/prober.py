@@ -7,13 +7,15 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ubuntu_vpn.config import (
     DEFAULT_FWMARK,
@@ -42,6 +44,34 @@ from ubuntu_vpn.catalog import (
     strip_internal_node_fields,
 )
 
+UDP_PROTOCOLS = {"hysteria2", "tuic", "wireguard"}
+DEFAULT_URLTEST_CONCURRENCY = 14
+
+
+def get_urltest_concurrency() -> int:
+    """Return VM-NAT-safe L7 URLTest concurrency (default 14, clamped to 2..32)."""
+    raw = os.environ.get("VPN_URLTEST_CONCURRENCY", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            return max(2, min(32, val))
+        except ValueError:
+            pass
+    return DEFAULT_URLTEST_CONCURRENCY
+
+
+def step_down_concurrency(current: int, wave_total: int, wave_timeouts: int) -> int:
+    """
+    Step down L7 URLTest concurrency (e.g. 14 -> 8 -> 4) when a wave of >= 4 probes
+    experiences >= 75% timeouts (prevents VirtualBox / VM NAT conntrack exhaustion).
+    """
+    if current <= 4 or wave_total < 4:
+        return current
+    if (wave_timeouts / float(wave_total)) >= 0.75:
+        return 8 if current > 8 else 4
+    return current
+
+
 def _probe_single_node(
     node: Dict[str, Any], timeout: float = 1.5, fwmark: int = DEFAULT_FWMARK
 ) -> Tuple[bool, float]:
@@ -49,7 +79,7 @@ def _probe_single_node(
     port = int(node["server_port"])
     t0 = time.monotonic()
 
-    if node["type"] == "hysteria2":
+    if str(node.get("type") or "").lower() in UDP_PROTOCOLS:
         if _resolve_ipv4_marked(host, timeout=min(timeout, 1.5), fwmark=fwmark):
             return True, (time.monotonic() - t0) * 1000.0
         try:
@@ -136,6 +166,9 @@ def _urltest_batch_via_singbox(
     timeout_ms: int = 4500,
     upstream_proxy_url: str = "",
     resolved_ips: Optional[Dict[str, str]] = None,
+    concurrency: Optional[int] = None,
+    progress_cb: Optional[Callable[[str, Optional[int]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Optional[Dict[str, Optional[int]]]:
     """
     Run real end-to-end L7 HTTPS URLTest (`generate_204`) on a batch of nodes using an
@@ -288,15 +321,37 @@ def _urltest_batch_via_singbox(
                 return alias, None
 
         delays: Dict[str, Optional[int]] = {real_tag: None for real_tag in alias_to_real.values()}
-        workers = min(12, max(1, len(aliases)))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(_probe_alias, a) for a in aliases]
-            for fut in concurrent.futures.as_completed(futs):
-                try:
-                    alias, ms = fut.result()
-                    delays[alias_to_real[alias]] = ms
-                except Exception:
-                    pass
+        cur_workers = min(concurrency or get_urltest_concurrency(), max(1, len(aliases)))
+        offset = 0
+        while offset < len(aliases):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            wave = aliases[offset : offset + cur_workers]
+            offset += len(wave)
+            wave_timeouts = 0
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                futs = [pool.submit(_probe_alias, a) for a in wave]
+                for fut in concurrent.futures.as_completed(futs):
+                    try:
+                        alias, ms = fut.result()
+                    except Exception:
+                        continue
+                    rtag = alias_to_real[alias]
+                    delays[rtag] = ms
+                    if ms is None:
+                        wave_timeouts += 1
+                    if callable(progress_cb):
+                        try:
+                            progress_cb(rtag, ms)
+                        except Exception:
+                            pass
+            next_workers = step_down_concurrency(cur_workers, len(wave), wave_timeouts)
+            if next_workers < cur_workers:
+                sys.stderr.write(
+                    f"\n[urltest] VM NAT saturation guard: stepping down concurrency {cur_workers} -> {next_workers}\n"
+                )
+                sys.stderr.flush()
+                cur_workers = next_workers
         return delays
     except Exception:
         return None
@@ -493,6 +548,44 @@ def _resolve_node_host_ip(node: Dict[str, Any]) -> Tuple[str, str]:
     return str(node.get("tag") or ""), (ips[0] if ips else "")
 
 
+def _phase1_prefilter_node(
+    node: Dict[str, Any],
+    timeout: float = 1.2,
+    fwmark: int = DEFAULT_FWMARK,
+) -> Tuple[str, str, bool]:
+    """
+    Phase 1 fast DNS + TCP pre-filter (1.2s):
+    - Resolves IPv4 entry address once for both DNS-blocking immunity and IP reputation lookup.
+    - Passes UDP/QUIC protocols (`hysteria2`, `tuic`, `wireguard`) directly to Phase 2 if DNS resolves.
+    - Performs a fast 1.2s marked TCP connect for TCP protocols (`vless`, `trojan`, `vmess`, `shadowsocks`)
+      so 100% dead endpoints are eliminated before launching ephemeral `sing-box`.
+    """
+    tag, ip_str = _resolve_node_host_ip(node)
+    proto = str(node.get("type") or "").strip().lower()
+    if proto in UDP_PROTOCOLS:
+        return tag, ip_str, bool(ip_str)
+    if not ip_str:
+        return tag, "", False
+
+    port = int(node.get("server_port") or 443)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, SO_MARK, fwmark)
+        except OSError:
+            pass
+        sock.connect((ip_str, port))
+        return tag, ip_str, True
+    except OSError:
+        return tag, ip_str, False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
 def urltest_catalog_nodes(
     filter_text: str = "",
     no_lte: bool = False,
@@ -543,111 +636,273 @@ def urltest_catalog_nodes(
         f"[vpn-ctl] Running URLTest + VPN/Proxy IP check on {len(target_nodes)} of {len(catalog)} servers..."
     )
 
-    # 1) Resolve entry IPs in parallel FIRST (used for both DNS-blocking immunity in URLTest & batch IP check)
+    cancel_event = threading.Event()
+    installed_sigint = False
+    prev_sigint: Any = None
+    if threading.current_thread() is threading.main_thread():
+        try:
+            prev_sigint = signal.getsignal(signal.SIGINT)
+
+            def _on_sigint(_signum: int, _frame: Any) -> None:
+                cancel_event.set()
+
+            signal.signal(signal.SIGINT, _on_sigint)
+            installed_sigint = True
+        except Exception:
+            installed_sigint = False
+
     tag_to_ip: Dict[str, str] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, max(1, len(target_nodes)))) as pool:
-        futs = [pool.submit(_resolve_node_host_ip, n) for n in target_nodes]
-        for fut in concurrent.futures.as_completed(futs):
+    latency_map: Dict[str, Optional[int]] = {}
+    ip_rep_map: Dict[str, Dict[str, Any]] = {}
+    tested_tags: set[str] = set()
+    use_singbox = (not tcp_only) and os.path.isfile(SING_BOX_BIN) and os.access(SING_BOX_BIN, os.X_OK)
+    method = "l7-urltest" if use_singbox else "tcp-probe"
+    total_n = len(target_nodes)
+
+    def _emit_progress(msg: str, newline: bool = False) -> None:
+        end_ch = "\n" if newline else ""
+        try:
+            sys.stderr.write(f"\r{msg}{end_ch}")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    def _merge_and_persist(only_tested: bool = False) -> int:
+        persisted_cnt = 0
+        for node in target_nodes:
+            tag = str(node["tag"])
+            if only_tested and tag not in tested_tags:
+                continue
+            persisted_cnt += 1
+            prev = dict(metrics.get(tag) or {})
+            ms = latency_map.get(tag)
+            prev["latency_ms"] = ms
+            prev["reachable"] = ms is not None and ms > 0
+            prev["method"] = method
+            prev["checked_at"] = now_str
+            if node.get("node_id"):
+                prev["node_id"] = str(node["node_id"])
+            if node.get("source"):
+                prev["source"] = str(node["source"])
+            srv_ip = tag_to_ip.get(tag, "")
+            if srv_ip:
+                prev["server_ip"] = srv_ip
+            rep = ip_rep_map.get(srv_ip)
+            if rep and not prev.get("verified_exit"):
+                prev["ip_flag"] = rep["ip_flag"]
+                prev["ip_flags"] = rep["ip_flags"]
+                prev["hosting"] = rep["hosting"]
+                prev["proxy"] = rep["proxy"]
+                prev["mobile"] = rep["mobile"]
+                if "is_vpn" in rep:
+                    prev["is_vpn"] = bool(rep["is_vpn"])
+                prev["country"] = rep.get("country", "")
+                prev["org"] = rep.get("org", "")
+                prev["verified_exit"] = False
+            metrics[tag] = prev
+        if persisted_cnt > 0:
+            save_node_metrics(metrics, state_dir=STATE_DIR)
+        return persisted_cnt
+
+    try:
+        if use_singbox:
+            # Phase 1/2: Fast parallel DNS + 1.2s TCP pre-filter (eliminates dead TCP hosts before sing-box)
+            l7_survivors: List[Dict[str, Any]] = []
+            node_by_tag = {str(n["tag"]): n for n in target_nodes}
+            p1_done = 0
+            p1_alive = 0
+            if not upstream_proxy:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, max(1, total_n))) as pool:
+                    futs = {pool.submit(_phase1_prefilter_node, n, 1.2): str(n["tag"]) for n in target_nodes}
+                    for fut in concurrent.futures.as_completed(futs):
+                        tag = futs[fut]
+                        p1_done += 1
+                        try:
+                            _t, ip_str, alive = fut.result()
+                        except Exception:
+                            ip_str, alive = "", False
+                        if ip_str:
+                            tag_to_ip[tag] = ip_str
+                        if alive:
+                            p1_alive += 1
+                        else:
+                            latency_map[tag] = None
+                            tested_tags.add(tag)
+                        _emit_progress(f"[urltest] Phase 1/2 TCP+DNS pre-filter: {p1_done}/{total_n} ({p1_alive} alive)")
+                        if cancel_event.is_set():
+                            break
+                _emit_progress(
+                    f"[urltest] Phase 1/2 TCP+DNS pre-filter: {p1_done}/{total_n} ({p1_alive} alive, {p1_done - p1_alive} filtered)",
+                    newline=True,
+                )
+                l7_survivors = [n for n in target_nodes if str(n["tag"]) not in tested_tags]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, max(1, total_n))) as pool:
+                    futs_ip = [pool.submit(_resolve_node_host_ip, n) for n in target_nodes]
+                    for fut_ip in concurrent.futures.as_completed(futs_ip):
+                        try:
+                            t, ip_str = fut_ip.result()
+                            if ip_str:
+                                tag_to_ip[t] = ip_str
+                        except Exception:
+                            pass
+                l7_survivors = list(target_nodes)
+                _ = node_by_tag
+
+            if cancel_event.is_set():
+                saved_n = _merge_and_persist(only_tested=True)
+                sys.stderr.write(
+                    f"\n[vpn-ctl] Interrupted (SIGINT) — saved partial metrics for {saved_n} tested servers.\n"
+                )
+                return 130
+
+            # Phase 2/2: Ephemeral no-TUN sing-box L7 URLTest on survivors with VM-safe concurrency (12-16)
+            if l7_survivors:
+                vm_concurrency = get_urltest_concurrency()
+                p2_done = 0
+                p2_ok = 0
+                surv_total = len(l7_survivors)
+                p2_lock = threading.Lock()
+
+                def _on_l7_progress(rtag: str, ms: Optional[int]) -> None:
+                    nonlocal p2_done, p2_ok
+                    with p2_lock:
+                        p2_done += 1
+                        if isinstance(ms, int) and ms > 0:
+                            p2_ok += 1
+                        latency_map[rtag] = ms
+                        tested_tags.add(rtag)
+                        done_snap, ok_snap = p2_done, p2_ok
+                    _emit_progress(
+                        f"[urltest] Phase 2/2 L7 sing-box (c={vm_concurrency}): {done_snap}/{surv_total} ({ok_snap} reachable)"
+                    )
+
+                batch_size = 40
+                for start in range(0, surv_total, batch_size):
+                    if cancel_event.is_set():
+                        break
+                    batch = l7_survivors[start : start + batch_size]
+                    res = _urltest_batch_via_singbox(
+                        batch,
+                        sing_box_bin=SING_BOX_BIN,
+                        timeout_ms=timeout_ms,
+                        upstream_proxy_url=upstream_proxy,
+                        resolved_ips=tag_to_ip,
+                        concurrency=vm_concurrency,
+                        progress_cb=_on_l7_progress,
+                        cancel_event=cancel_event,
+                    )
+                    if res is None:
+                        use_singbox = False
+                        method = "tcp-probe"
+                        break
+                    for btag, bms in res.items():
+                        if btag not in tested_tags and not cancel_event.is_set():
+                            latency_map[btag] = bms
+                            tested_tags.add(btag)
+                if use_singbox:
+                    _emit_progress(
+                        f"[urltest] Phase 2/2 L7 sing-box (c={vm_concurrency}): {p2_done}/{surv_total} ({p2_ok} reachable)",
+                        newline=True,
+                    )
+            else:
+                _emit_progress("[urltest] Phase 2/2 L7 sing-box: 0 survivors after TCP+DNS pre-filter", newline=True)
+
+        if not use_singbox and not cancel_event.is_set():
+            method = "tcp-probe"
+            if not tag_to_ip:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, max(1, total_n))) as pool:
+                    futs_ip = [pool.submit(_resolve_node_host_ip, n) for n in target_nodes]
+                    for fut_ip in concurrent.futures.as_completed(futs_ip):
+                        try:
+                            t, ip_str = fut_ip.result()
+                            if ip_str:
+                                tag_to_ip[t] = ip_str
+                        except Exception:
+                            pass
+            tcp_done = 0
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, max(1, total_n))) as pool:
+                futs_tcp = {
+                    pool.submit(_probe_single_node, n, min(timeout_ms / 1000.0, 2.5)): str(n["tag"])
+                    for n in target_nodes
+                }
+                for fut_tcp in concurrent.futures.as_completed(futs_tcp):
+                    tag = futs_tcp[fut_tcp]
+                    tcp_done += 1
+                    try:
+                        ok, rtt = fut_tcp.result()
+                        latency_map[tag] = int(round(rtt)) if ok and rtt > 0 else None
+                    except Exception:
+                        latency_map[tag] = None
+                    tested_tags.add(tag)
+                    _emit_progress(f"[urltest] TCP probe: {tcp_done}/{total_n}")
+                    if cancel_event.is_set():
+                        break
+            _emit_progress(f"[urltest] TCP probe: {tcp_done}/{total_n}", newline=True)
+
+        if cancel_event.is_set():
+            saved_n = _merge_and_persist(only_tested=True)
+            sys.stderr.write(
+                f"\n[vpn-ctl] Interrupted (SIGINT) — saved partial metrics for {saved_n} tested servers.\n"
+            )
+            return 130
+
+        # 3) Fast batch VPN/Proxy/Hosting check (ip-api.com/batch + automatic HTTPS api.ipapi.is fallback)
+        ip_rep_map = _batch_check_ip_reputation(list(tag_to_ip.values()), timeout=12.0)
+
+        if cancel_event.is_set():
+            saved_n = _merge_and_persist(only_tested=True)
+            sys.stderr.write(
+                f"\n[vpn-ctl] Interrupted (SIGINT) — saved partial metrics for {saved_n} tested servers.\n"
+            )
+            return 130
+
+        # 4) Merge into persistent metrics (preserving verified_exit if already verified and same server)
+        _merge_and_persist(only_tested=False)
+
+        # 5) Optional deep true-exit-IP verification through temp sing-box on top N fastest reachable nodes
+        if deep_ip_limit > 0 and os.path.isfile(SING_BOX_BIN) and os.access(SING_BOX_BIN, os.X_OK):
+            ranked_reachable = sorted(
+                [n for n in target_nodes if (metrics.get(n["tag"]) or {}).get("reachable")],
+                key=lambda n: int((metrics.get(n["tag"]) or {}).get("latency_ms") or 99999),
+            )[:deep_ip_limit]
+            if ranked_reachable:
+                print(
+                    f"[vpn-ctl] Verifying true exit IP VPN/Proxy flags through tunnel for top {len(ranked_reachable)} nodes..."
+                )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(ranked_reachable))) as pool:
+                    futs_deep = {
+                        pool.submit(
+                            _probe_exit_ip_via_temp_singbox,
+                            n,
+                            SING_BOX_BIN,
+                            6.0,
+                            upstream_proxy,
+                        ): n["tag"]
+                        for n in ranked_reachable
+                    }
+                    for fut_deep in concurrent.futures.as_completed(futs_deep):
+                        tag = futs_deep[fut_deep]
+                        try:
+                            deep_res = fut_deep.result()
+                            if deep_res:
+                                metrics[tag].update(deep_res)
+                                metrics[tag]["checked_at"] = now_str
+                        except Exception:
+                            pass
+                save_node_metrics(metrics, state_dir=STATE_DIR)
+    except KeyboardInterrupt:
+        saved_n = _merge_and_persist(only_tested=True)
+        sys.stderr.write(
+            f"\n[vpn-ctl] Interrupted (SIGINT) — saved partial metrics for {saved_n} tested servers.\n"
+        )
+        return 130
+    finally:
+        if installed_sigint:
             try:
-                t, ip_str = fut.result()
-                if ip_str:
-                    tag_to_ip[t] = ip_str
+                signal.signal(signal.SIGINT, prev_sigint)
             except Exception:
                 pass
-
-    # 2) Latency URLTest: real L7 via ephemeral no-TUN sing-box in batches of 40 (TCP fallback if unavailable)
-    use_singbox = (not tcp_only) and os.path.isfile(SING_BOX_BIN) and os.access(SING_BOX_BIN, os.X_OK)
-    latency_map: Dict[str, Optional[int]] = {}
-    method = "l7-urltest"
-    if use_singbox:
-        batch_size = 40
-        for start in range(0, len(target_nodes), batch_size):
-            batch = target_nodes[start : start + batch_size]
-            res = _urltest_batch_via_singbox(
-                batch,
-                sing_box_bin=SING_BOX_BIN,
-                timeout_ms=timeout_ms,
-                upstream_proxy_url=upstream_proxy,
-                resolved_ips=tag_to_ip,
-            )
-            if res is None:
-                use_singbox = False
-                break
-            latency_map.update(res)
-
-    if not use_singbox:
-        method = "tcp-probe"
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, max(1, len(target_nodes)))) as pool:
-            futs = {pool.submit(_probe_single_node, n, min(timeout_ms / 1000.0, 2.5)): n["tag"] for n in target_nodes}
-            for fut in concurrent.futures.as_completed(futs):
-                tag = futs[fut]
-                try:
-                    ok, rtt = fut.result()
-                    latency_map[tag] = int(round(rtt)) if ok and rtt > 0 else None
-                except Exception:
-                    latency_map[tag] = None
-
-    # 3) Fast batch VPN/Proxy/Hosting check (ip-api.com/batch + automatic HTTPS api.ipapi.is fallback)
-    ip_rep_map = _batch_check_ip_reputation(list(tag_to_ip.values()), timeout=12.0)
-
-    # 4) Merge into persistent metrics (preserving verified_exit if already verified and same server)
-    for node in target_nodes:
-        tag = str(node["tag"])
-        prev = dict(metrics.get(tag) or {})
-        ms = latency_map.get(tag)
-        prev["latency_ms"] = ms
-        prev["reachable"] = ms is not None and ms > 0
-        prev["method"] = method
-        prev["checked_at"] = now_str
-        srv_ip = tag_to_ip.get(tag, "")
-        if srv_ip:
-            prev["server_ip"] = srv_ip
-        rep = ip_rep_map.get(srv_ip)
-        if rep and not prev.get("verified_exit"):
-            prev["ip_flag"] = rep["ip_flag"]
-            prev["ip_flags"] = rep["ip_flags"]
-            prev["hosting"] = rep["hosting"]
-            prev["proxy"] = rep["proxy"]
-            prev["mobile"] = rep["mobile"]
-            if "is_vpn" in rep:
-                prev["is_vpn"] = bool(rep["is_vpn"])
-            prev["country"] = rep.get("country", "")
-            prev["org"] = rep.get("org", "")
-            prev["verified_exit"] = False
-        metrics[tag] = prev
-
-    # 5) Optional deep true-exit-IP verification through temp sing-box on top N fastest reachable nodes
-    if deep_ip_limit > 0 and os.path.isfile(SING_BOX_BIN) and os.access(SING_BOX_BIN, os.X_OK):
-        ranked_reachable = sorted(
-            [n for n in target_nodes if (metrics.get(n["tag"]) or {}).get("reachable")],
-            key=lambda n: int((metrics.get(n["tag"]) or {}).get("latency_ms") or 99999),
-        )[:deep_ip_limit]
-        if ranked_reachable:
-            print(
-                f"[vpn-ctl] Verifying true exit IP VPN/Proxy flags through tunnel for top {len(ranked_reachable)} nodes..."
-            )
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(ranked_reachable))) as pool:
-                futs = {
-                    pool.submit(
-                        _probe_exit_ip_via_temp_singbox,
-                        n,
-                        SING_BOX_BIN,
-                        6.0,
-                        upstream_proxy,
-                    ): n["tag"]
-                    for n in ranked_reachable
-                }
-                for fut in concurrent.futures.as_completed(futs):
-                    tag = futs[fut]
-                    try:
-                        deep_res = fut.result()
-                        if deep_res:
-                            metrics[tag].update(deep_res)
-                            metrics[tag]["checked_at"] = now_str
-                    except Exception:
-                        pass
-
-    save_node_metrics(metrics, state_dir=STATE_DIR)
 
     reachable_cnt = sum(1 for n in target_nodes if (metrics.get(n["tag"]) or {}).get("reachable"))
     ip_checked_cnt = sum(1 for n in target_nodes if (metrics.get(n["tag"]) or {}).get("ip_flag"))

@@ -27,7 +27,7 @@ BASELINE: v2.1.4
 - [x] **W2.4** Ввести стабильный `node_id`, метку источника (`[happ]`/`[nekobox]`), дисэмбигуацию коллизий тегов, фильтр `--source <name>` в `list`/`urltest`/`select`, детальную сводку причин отсева (`skipped_xhttp`, `skipped_insecure`, ...) и проверку `export-uris` для NekoBox.
 
 ## Wave 3 (P0) — Производительность `urltest`, `select`, `status`, `watchdog`
-- [ ] **W3.1** Оптимизировать `vpn-ctl urltest`: 2-фазный конвейер (быстрый TCP+DNS фильтр → ephemeral `sing-box` с VM-safe concurrency `12–16` и адаптивным снижением при серии таймаутов), живой прогресс-бар в `stderr`, корректный `SIGINT` с сохранением частичных метрик.
+- [x] **W3.1** Оптимизировать `vpn-ctl urltest`: 2-фазный конвейер (быстрый TCP+DNS фильтр → ephemeral `sing-box` с VM-safe concurrency `12–16` и адаптивным снижением при серии таймаутов), живой прогресс-бар в `stderr`, корректный `SIGINT` с сохранением частичных метрик.
 - [ ] **W3.2** Реализовать дисковый TTL-кэш IP-репутации (`ip_reputation_cache.json`, `schema_version: 1`) с жёстким разделением `kind: "entry_ip"` (TTL 24 ч) и `kind: "exit_ip"` (TTL 72 ч, честная метка `*`) + unit-тесты.
 - [ ] **W3.3** Оптимизировать `vpn-ctl select`: объединить `preflight + activate` в один вызов `ubuntu_vpn.cli` (честный цикл `preflight -> atomic write -> 1 быстрый рестарт -> параллельный live-чек`, без hot-swap) + добавить `sudo vpn-ctl select --best [--no-lte] [--clean] [--source <name>]`.
 - [ ] **W3.4** Сделать `vpn-ctl status` строго offline (`< 0.3 с`) + добавить `vpn-ctl status --refresh`; перевести `vpn-watchdog.sh` на параллельный probe (`--connect-timeout 2 --max-time 4`) + экспоненциальный backoff; обновить `vpn-status-server.py` (`:9099`) для отображения источника и кэш-метрик.
@@ -60,6 +60,7 @@ BASELINE: v2.1.4
 | 2026-12-14 | W2.2 | PASS (PASS=7, WARN=0, FAIL=0; 61 tests, per-source profiles + x-hwid isolation) | wave2(w2.2) |
 | 2026-12-15 | W2.3 | PASS (PASS=7, WARN=0, FAIL=0; 62 tests, parallel multi-sub fetch + UA/fallback caches) | wave2(w2.3) |
 | 2026-12-15 | W2.4 | PASS (PASS=7, WARN=0, FAIL=0; 64 tests, node_id + --source filter + NekoBox URI export) | wave2(w2.4) |
+| 2026-12-15 | W3.1 | PASS (PASS=7, WARN=0, FAIL=0; 66 tests, 2-phase urltest + adaptive VM NAT concurrency + SIGINT) | wave3(w3.1) |
 
 ## Blockers
 *(Пока нет. Заполняется только при срабатывании Circuit Breaker после 3 попыток.)*
