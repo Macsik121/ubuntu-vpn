@@ -302,6 +302,163 @@ class TestWave3Performance(unittest.TestCase):
                 self.assertEqual(len(api_calls), 2)
                 self.assertFalse(res3["93.184.216.34"].get("verified_exit", False))
 
+    def test_w33_combined_preflight_and_activate_single_invocation_and_zero_downtime_reject(self):
+        from ubuntu_vpn import builder, catalog, cli, config, prober
+
+        nodes = [
+            {"type": "vless", "tag": "Dead-Node-1", "source": "happ", "server": "dead.example.com", "server_port": 443, "uuid": "u1"},
+            {"type": "vless", "tag": "Live-Node-2", "source": "neko", "server": "live.example.net", "server_port": 443, "uuid": "u2"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            etc_dir = Path(tmp) / "etc"
+            state_dir = Path(tmp) / "state"
+            run_dir = Path(tmp) / "run"
+            for d in (etc_dir, state_dir, run_dir):
+                d.mkdir()
+            (run_dir / "clash_secret").write_text("w33secret\n", encoding="utf-8")
+            catalog.save_node_catalog(nodes, state_dir=str(state_dir))
+            (state_dir / "config.active.json").write_text('{"sentinel": "untouched"}', encoding="utf-8")
+            catalog.persist_selected_node("Existing-Node", state_dir=str(state_dir), run_vpn_dir=str(run_dir))
+
+            with (
+                mock.patch.object(config, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(config, "STATE_DIR", str(state_dir)),
+                mock.patch.object(config, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(catalog, "STATE_DIR", str(state_dir)),
+                mock.patch.object(catalog, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(builder, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(builder, "STATE_DIR", str(state_dir)),
+                mock.patch.object(builder, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(prober, "STATE_DIR", str(state_dir)),
+                mock.patch.object(prober, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(cli, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(cli, "STATE_DIR", str(state_dir)),
+                mock.patch.object(cli, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(cli, "atomic_apply_config", return_value=(True, True, "")),
+            ):
+                # 1. Dead node rejected in single combined call -> 0ms downtime, config.active.json untouched
+                with mock.patch.object(prober, "_probe_single_node", return_value=(False, 9999.0)):
+                    ok_dead, tag_dead, err_dead = cli.preflight_and_activate_node(
+                        "1", prev_node="Existing-Node", skip_validate=False
+                    )
+                self.assertFalse(ok_dead)
+                self.assertEqual(tag_dead, "Dead-Node-1")
+                self.assertIn("TCP unreachable", err_dead)
+                self.assertEqual(
+                    json.loads((state_dir / "config.active.json").read_text(encoding="utf-8")),
+                    {"sentinel": "untouched"},
+                )
+                self.assertEqual((state_dir / "selected_node").read_text(encoding="utf-8").strip(), "Existing-Node")
+                self.assertFalse(catalog.load_node_metrics(str(state_dir))["Dead-Node-1"]["reachable"])
+
+                # 2. Live node preflighted + activated in one combined call
+                with (
+                    mock.patch.object(prober, "_probe_single_node", return_value=(True, 34.0)),
+                    mock.patch.object(prober, "_resolve_node_host_ip", return_value=("Live-Node-2", "93.184.216.34")),
+                    mock.patch.object(prober, "_urltest_batch_via_singbox", return_value={"Live-Node-2": 61}),
+                ):
+                    ok_live, tag_live, err_live = cli.preflight_and_activate_node(
+                        "2", prev_node="Existing-Node", skip_validate=False
+                    )
+                self.assertTrue(ok_live, err_live)
+                self.assertEqual(tag_live, "Live-Node-2")
+                self.assertEqual((state_dir / "selected_node").read_text(encoding="utf-8").strip(), "Live-Node-2")
+
+    def test_w33_select_best_ranks_clean_and_latency_skips_dead_and_supports_filters(self):
+        import subprocess
+        from ubuntu_vpn import builder, catalog, cli, config, prober
+
+        nodes = [
+            {"type": "vless", "tag": "DE-Mobile-LTE-1", "source": "happ", "server": "s1.example.com", "server_port": 443, "uuid": "u1"},
+            {"type": "vless", "tag": "DE-StaleClean-Dead-2", "source": "happ", "server": "s2.example.com", "server_port": 443, "uuid": "u2"},
+            {"type": "vless", "tag": "NL-Clean-Live-3", "source": "neko", "server": "s3.example.net", "server_port": 443, "uuid": "u3"},
+            {"type": "vless", "tag": "FI-Hosting-Fast-4", "source": "neko", "server": "s4.example.net", "server_port": 443, "uuid": "u4"},
+            {"type": "vless", "tag": "US-KnownTimeout-5", "source": "neko", "server": "s5.example.net", "server_port": 443, "uuid": "u5"},
+        ]
+        metrics = {
+            "DE-Mobile-LTE-1": {"latency_ms": 22, "reachable": True, "ip_flag": "CLEAN", "verified_exit": True},
+            "DE-StaleClean-Dead-2": {"latency_ms": 30, "reachable": True, "ip_flag": "CLEAN", "verified_exit": True},
+            "NL-Clean-Live-3": {"latency_ms": 48, "reachable": True, "ip_flag": "CLEAN", "verified_exit": False},
+            "FI-Hosting-Fast-4": {"latency_ms": 35, "reachable": True, "ip_flag": "VPN/HOSTING", "verified_exit": False},
+            "US-KnownTimeout-5": {"latency_ms": None, "reachable": False, "ip_flag": "CLEAN"},
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            etc_dir = Path(tmp) / "etc"
+            state_dir = Path(tmp) / "state"
+            run_dir = Path(tmp) / "run"
+            for d in (etc_dir, state_dir, run_dir):
+                d.mkdir()
+            (run_dir / "clash_secret").write_text("w33secret\n", encoding="utf-8")
+            catalog.save_node_catalog(nodes, state_dir=str(state_dir))
+            catalog.save_node_metrics(metrics, state_dir=str(state_dir))
+
+            preflighted_order = []
+
+            def fake_preflight(sel, timeout_ms=3500, source_filter=""):
+                _, cand = catalog._find_catalog_node(nodes, sel, source_filter=source_filter)
+                assert cand is not None
+                tag = cand["tag"]
+                preflighted_order.append(tag)
+                if tag == "DE-StaleClean-Dead-2":
+                    m = catalog.load_node_metrics(str(state_dir))
+                    m[tag] = dict(m.get(tag) or {}, reachable=False, latency_ms=None)
+                    catalog.save_node_metrics(m, state_dir=str(state_dir))
+                    return False, tag, None, "TCP unreachable"
+                return True, tag, 51, ""
+
+            with (
+                mock.patch.object(config, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(config, "STATE_DIR", str(state_dir)),
+                mock.patch.object(config, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(catalog, "STATE_DIR", str(state_dir)),
+                mock.patch.object(catalog, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(builder, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(builder, "STATE_DIR", str(state_dir)),
+                mock.patch.object(builder, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(prober, "STATE_DIR", str(state_dir)),
+                mock.patch.object(prober, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(cli, "ETC_DIR", str(etc_dir)),
+                mock.patch.object(cli, "STATE_DIR", str(state_dir)),
+                mock.patch.object(cli, "RUN_VPN_DIR", str(run_dir)),
+                mock.patch.object(cli, "preflight_catalog_node", side_effect=fake_preflight),
+                mock.patch.object(cli, "atomic_apply_config", return_value=(True, True, "")),
+            ):
+                ok, chosen, err = cli.select_best_catalog_node(
+                    no_lte=True,
+                    clean_only=True,
+                    source_filter="",
+                    skip_validate=False,
+                )
+                self.assertTrue(ok, err)
+                self.assertEqual(chosen, "NL-Clean-Live-3")
+                # Must try DE-StaleClean-Dead-2 (30ms CLEAN*) first, fail over to NL-Clean-Live-3 (48ms CLEAN),
+                # and NEVER preflight LTE (#1), Hosting (#4, filtered by --clean), or KnownTimeout (#5)!
+                self.assertEqual(preflighted_order, ["DE-StaleClean-Dead-2", "NL-Clean-Live-3"])
+
+            # Verify CLI end-to-end: `vpn-ctl.sh select --best --no-lte --source neko`
+            env = os.environ.copy()
+            env.update(
+                {
+                    "VPN_CTL_ALLOW_NONROOT_TEST": "1",
+                    "VPN_ADAPTER_DRY_RUN": "1",
+                    "VPN_CTL_SKIP_VERIFY": "1",
+                    "HOST_VPN_ETC_DIR": str(etc_dir),
+                    "HOST_VPN_STATE_DIR": str(state_dir),
+                    "HOST_VPN_RUN_DIR": str(run_dir),
+                    "HOST_VPN_ENV_FILE": str(etc_dir / "missing.env"),
+                }
+            )
+            res = subprocess.run(
+                ["bash", str(ROOT / "lib" / "vpn-ctl.sh"), "select", "--best", "--no-lte", "--source", "neko"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("NL-Clean-Live-3", res.stdout)
+            self.assertEqual((state_dir / "selected_node").read_text(encoding="utf-8").strip(), "NL-Clean-Live-3")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,7 @@ from ubuntu_vpn.config import (
     RUN_VPN_DIR,
     SING_BOX_BIN,
     STATE_DIR,
+    is_low_priority_tag,
     is_lte_node,
     is_truthy,
     log,
@@ -49,6 +50,7 @@ from ubuntu_vpn.catalog import (
     get_preferred_selected_node,
     list_catalog_nodes,
     load_node_catalog,
+    load_node_metrics,
     persist_selected_node,
     record_live_node_metric,
     save_node_catalog,
@@ -56,6 +58,7 @@ from ubuntu_vpn.catalog import (
     sync_active_node_metadata_from_disk,
     write_active_node_metadata,
 )
+from ubuntu_vpn.reputation import is_clean_metric
 from ubuntu_vpn.builder import (
     _load_runtime_build_settings,
     atomic_apply_config,
@@ -590,6 +593,139 @@ def _activate_catalog_node_unlocked(
     return True, resolved_tag, ""
 
 
+def preflight_and_activate_node(
+    selector: str,
+    prev_node: str = "",
+    skip_validate: bool = False,
+    source_filter: str = "",
+) -> Tuple[bool, str, str]:
+    """
+    Single-process zero-downtime preflight + atomic activation:
+      1) Runs TCP+L7 preflight (`preflight_catalog_node`). If the candidate is dead, marks it
+         TIMEOUT in `nodes.metrics.json` and aborts in <= 3.5s with 0ms interruption to active VPN.
+      2) Immediately activates the verified node in the same Python process (`config.active.json`,
+         `selected_node`, `active_node.json`).
+    """
+    sel = (selector or "").strip()
+    if not sel:
+        return False, "", "Empty node selector"
+    if sel.lower() == "direct":
+        return False, "", "'direct' is blocked inside proxy-select; use 'sudo vpn-ctl direct'"
+
+    if not skip_validate and sel.lower() != "auto-proxy":
+        ok_pf, tag_pf, ms_pf, err_pf = preflight_catalog_node(sel, source_filter=source_filter)
+        if not ok_pf:
+            _ = prev_node
+            return False, tag_pf or sel, err_pf or "unreachable"
+        ms_s = f" ({int(ms_pf)} ms)" if isinstance(ms_pf, (int, float)) and ms_pf > 0 else ""
+        if tag_pf:
+            sys.stderr.write(f"[vpn-ctl] Preflight OK: '{tag_pf}'{ms_s} — switching cleanly...\n")
+            sys.stderr.flush()
+
+    return activate_catalog_node(sel, skip_validate=skip_validate, source_filter=source_filter)
+
+
+def select_best_catalog_node(
+    filter_text: str = "",
+    no_lte: bool = False,
+    clean_only: bool = False,
+    source_filter: str = "",
+    skip_validate: bool = False,
+    max_attempts: int = 8,
+) -> Tuple[bool, str, str]:
+    """
+    Automatically pick and activate the highest-ranked live server from `nodes.catalog.json`
+    + `nodes.metrics.json`, prioritizing verified `CLEAN*` -> `CLEAN` -> lowest latency -> untested,
+    skipping known `TIMEOUT` servers, and verifying live L7 reachability via preflight before switching.
+    """
+    sanitize_proxy_env()
+    catalog, _ = load_node_catalog(STATE_DIR)
+    if not catalog:
+        return False, "", "Server catalog is empty; run 'sudo vpn-ctl update' first"
+
+    metrics = load_node_metrics(STATE_DIR)
+    needle = (filter_text or "").strip().lower()
+    candidates: List[Tuple[int, Dict[str, Any], Optional[Dict[str, Any]]]] = []
+    for idx, node in enumerate(catalog, 1):
+        if not _node_matches_source(node, source_filter):
+            continue
+        tag = str(node.get("tag") or "")
+        if not tag or tag in {"direct", "auto-proxy"}:
+            continue
+        if no_lte and is_lte_node(tag):
+            continue
+        proto = str(node.get("type") or "")
+        nid = str(node.get("node_id") or "")
+        src_name = str(node.get("source") or "")
+        if (
+            needle
+            and needle not in tag.lower()
+            and needle not in proto.lower()
+            and needle not in nid.lower()
+            and needle not in src_name.lower()
+        ):
+            continue
+        m = metrics.get(tag) or (metrics.get(nid) if nid else None)
+        if clean_only and not is_clean_metric(m):
+            continue
+        candidates.append((idx, node, m))
+
+    if not candidates:
+        if clean_only:
+            return (
+                False,
+                "",
+                "No CLEAN servers matched criteria. Run 'sudo vpn-ctl urltest --no-lte' first or omit --clean.",
+            )
+        return False, "", "No catalog servers matched --best filter criteria"
+
+    non_timeout = [
+        item for item in candidates if not (isinstance(item[2], dict) and item[2].get("reachable") is False)
+    ]
+    pool = non_timeout if non_timeout else candidates
+
+    def _rank_key(item: Tuple[int, Dict[str, Any], Optional[Dict[str, Any]]]) -> Tuple[int, int, int, int]:
+        idx, node, m = item
+        tag = str(node.get("tag") or "")
+        low_p = 1 if (is_lte_node(tag) or is_low_priority_tag(tag)) else 0
+        if isinstance(m, dict) and m.get("reachable") is True:
+            ms = int(m.get("latency_ms") or 99999)
+            if is_clean_metric(m) and m.get("verified_exit"):
+                return (0, ms, low_p, idx)
+            if is_clean_metric(m):
+                return (1, ms, low_p, idx)
+            return (2, ms, low_p, idx)
+        if isinstance(m, dict) and m.get("reachable") is False:
+            return (4, 999999, low_p, idx)
+        return (3, 999999, low_p, idx)
+
+    pool.sort(key=_rank_key)
+
+    if skip_validate:
+        best_idx, best_node, _ = pool[0]
+        _ = best_idx
+        sel_key = str(best_node.get("node_id") or best_node.get("tag") or "")
+        return activate_catalog_node(sel_key, skip_validate=True, source_filter=source_filter)
+
+    tried = 0
+    last_err = "no candidate passed live preflight"
+    for _idx, node, _m in pool[: max(1, max_attempts)]:
+        tried += 1
+        tag = str(node.get("tag") or "")
+        sel_key = str(node.get("node_id") or tag)
+        ok_pf, tag_pf, ms_pf, err_pf = preflight_catalog_node(sel_key, source_filter=source_filter)
+        if ok_pf:
+            ms_s = f" ({int(ms_pf)} ms)" if isinstance(ms_pf, (int, float)) and ms_pf > 0 else ""
+            sys.stderr.write(f"[vpn-ctl] Best live node verified: '{tag_pf}'{ms_s} — switching cleanly...\n")
+            sys.stderr.flush()
+            return activate_catalog_node(sel_key, skip_validate=False, source_filter=source_filter)
+        last_err = f"{tag}: {err_pf}"
+        sys.stderr.write(f"[vpn-ctl] Skipping unreachable candidate '{tag}' ({err_pf}); trying next best...\n")
+        sys.stderr.flush()
+
+    return False, "", f"All {tried} top candidate servers failed live preflight ({last_err})"
+
+
 def main() -> int:
     # W1.3: unified dispatcher also exposes lightweight vpn-ctl helper subcommands
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
@@ -615,6 +751,7 @@ def main() -> int:
     parser.add_argument("--deep-ip", type=int, default=0, help="Verify true exit IP via tunnel for top N fastest servers")
     parser.add_argument("--preflight", default="", help="Zero-downtime TCP+L7 preflight check for a catalog server")
     parser.add_argument("--activate", default="", help="Activate any server from the full catalog by #index or tag")
+    parser.add_argument("--select-best", action="store_true", help="Automatically preflight and activate the best live server")
     parser.add_argument("--sync-meta", action="store_true", help="Rebuild non-secret active_node.json from disk")
     parser.add_argument("--record-metric", default="", help="Record live verified metric JSON for a node tag")
     parser.add_argument("--redact-stream", action="store_true", help="Stream-redact stdin line by line to stdout")
@@ -721,6 +858,39 @@ def main() -> int:
         sys.stdout.write(redacted_out)
         if saved_path:
             sys.stdout.write(f"\n[vpn-diag] Redacted report saved to: {saved_path}\n")
+        return 0
+
+    if args.preflight and args.activate:
+        skip_val = is_truthy(os.environ.get("VPN_CTL_SKIP_VALIDATE", "0"))
+        prev_n = os.environ.get("VPN_PREV_NODE", "").strip() or "previous server"
+        ok, tag, err = preflight_and_activate_node(
+            args.activate,
+            prev_node=prev_n,
+            skip_validate=skip_val,
+            source_filter=args.source,
+        )
+        if not ok:
+            sys.stderr.write(f"[vpn-ctl] REJECTED: '{tag or args.activate}' failed preflight ({err}).\n")
+            sys.stderr.write(
+                f"[vpn-ctl] Active server '{prev_n}' kept running untouched (0ms downtime; marked TIMEOUT in catalog).\n"
+            )
+            return 1
+        print(tag)
+        return 0
+
+    if args.select_best:
+        skip_val = is_truthy(os.environ.get("VPN_CTL_SKIP_VALIDATE", "0"))
+        ok, tag, err = select_best_catalog_node(
+            filter_text=args.filter,
+            no_lte=args.no_lte,
+            clean_only=args.clean,
+            source_filter=args.source,
+            skip_validate=skip_val,
+        )
+        if not ok:
+            sys.stderr.write(f"[vpn-ctl] ERROR: {err}\n")
+            return 1
+        print(tag)
         return 0
 
     if args.preflight:

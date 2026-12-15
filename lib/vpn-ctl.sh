@@ -776,12 +776,41 @@ cmd_select() {
     local orig_args=("$@")
     local sel_target=""
     local source_filter=""
+    local filter_text=""
+    local no_lte=0
+    local clean_only=0
+    local best_mode=0
     local list_flag_seen=0
     local tok
     while [[ $# -gt 0 ]]; do
         tok="$1"
         shift
         case "$tok" in
+            --best)
+                best_mode=1
+                ;;
+            --no-lte)
+                no_lte=1
+                list_flag_seen=1
+                ;;
+            --clean)
+                clean_only=1
+                list_flag_seen=1
+                ;;
+            --sort)
+                list_flag_seen=1
+                ;;
+            --filter=*)
+                filter_text="${tok#--filter=}"
+                list_flag_seen=1
+                ;;
+            --filter)
+                if [[ $# -gt 0 ]]; then
+                    filter_text="$1"
+                    shift
+                fi
+                list_flag_seen=1
+                ;;
             --source=*)
                 source_filter="${tok#--source=}"
                 ;;
@@ -791,26 +820,27 @@ cmd_select() {
                     shift
                 fi
                 ;;
-            --clean|--sort|--no-lte|--filter|--filter=*)
-                list_flag_seen=1
-                ;;
             -*)
                 list_flag_seen=1
                 ;;
             *)
-                [[ -z "$sel_target" ]] && sel_target="$tok"
+                if [[ "$best_mode" -eq 1 && -z "$filter_text" ]]; then
+                    filter_text="$tok"
+                elif [[ -z "$sel_target" ]]; then
+                    sel_target="$tok"
+                fi
                 ;;
         esac
     done
 
-    if [[ -z "$sel_target" || "$list_flag_seen" -eq 1 ]]; then
+    if [[ "$best_mode" -eq 0 && ( -z "$sel_target" || "$list_flag_seen" -eq 1 ) ]]; then
         cmd_list "${orig_args[@]}"
         return $?
     fi
     local arg="$sel_target"
     require_root "select"
 
-    if [[ "${arg,,}" == "direct" ]]; then
+    if [[ "$best_mode" -eq 0 && "${arg,,}" == "direct" ]]; then
         echo "[vpn-ctl] ERROR: 'direct' is blocked inside proxy-select to prevent silent kill-switch bypass." >&2
         echo "[vpn-ctl] Use 'sudo vpn-ctl direct' explicitly if you want direct ISP egress." >&2
         exit 1
@@ -825,24 +855,29 @@ cmd_select() {
     local used_catalog=0
     local target="$arg"
 
-    if [[ -f "$catalog_file" ]]; then
+    if [[ "$best_mode" -eq 1 ]]; then
+        if [[ ! -f "$catalog_file" ]]; then
+            echo "[vpn-ctl] ERROR: Server catalog not found (${catalog_file}). Run 'sudo vpn-ctl update' first." >&2
+            exit 1
+        fi
+        local best_args=(--select-best)
+        [[ "$no_lte" -eq 1 ]] && best_args+=(--no-lte)
+        [[ "$clean_only" -eq 1 ]] && best_args+=(--clean)
+        [[ -n "$source_filter" ]] && best_args+=(--source "$source_filter")
+        [[ -n "$filter_text" ]] && best_args+=(--filter "$filter_text")
+        used_catalog=1
+        target="$(VPN_CTL_SKIP_VALIDATE="${VPN_CTL_SKIP_VERIFY:-0}" VPN_PREV_NODE="$prev_node" python3 "$UPDATER_BIN" "${best_args[@]}")" || exit 1
+    elif [[ -f "$catalog_file" ]]; then
         local src_args=()
         [[ -n "$source_filter" ]] && src_args=(--source "$source_filter")
-        # Zero-downtime preflight BEFORE touching config.active.json or restarting active sing-box:
-        # rejects dead TCP/TLS nodes in ~1-3.5s while keeping the current working VPN uninterrupted.
-        if [[ "${VPN_CTL_SKIP_VERIFY:-0}" != "1" && "${arg,,}" != "auto-proxy" ]]; then
-            local preflight_json="" preflight_rc=0
-            preflight_json="$(python3 "$UPDATER_BIN" --preflight "$arg" "${src_args[@]}" 2>/dev/null)" || preflight_rc=$?
-            if [[ "$preflight_rc" -ne 0 && -n "$preflight_json" ]]; then
-                printf '%s' "$preflight_json" | uvpn_ctl preflight-msg reject "$prev_node" >&2
-                exit 1
-            elif [[ -n "$preflight_json" ]]; then
-                printf '%s' "$preflight_json" | uvpn_ctl preflight-msg ok "" 2>/dev/null || true
-            fi
-        fi
-        # v2: activate ANY server from the full 500+ persistent catalog in single-node pinning mode
+        # W3.3: Single-process zero-downtime preflight + atomic activation (eliminates redundant Python cold starts
+        # and duplicate nodes.catalog.json loads while rejecting dead servers in <= 3.5s with 0ms VPN downtime).
         used_catalog=1
-        target="$(VPN_CTL_SKIP_VALIDATE="${VPN_CTL_SKIP_VERIFY:-0}" python3 "$UPDATER_BIN" --activate "$arg" "${src_args[@]}")" || exit 1
+        if [[ "${VPN_CTL_SKIP_VERIFY:-0}" != "1" && "${arg,,}" != "auto-proxy" ]]; then
+            target="$(VPN_CTL_SKIP_VALIDATE="0" VPN_PREV_NODE="$prev_node" python3 "$UPDATER_BIN" --preflight "$arg" --activate "$arg" "${src_args[@]}")" || exit 1
+        else
+            target="$(VPN_CTL_SKIP_VALIDATE="${VPN_CTL_SKIP_VERIFY:-0}" python3 "$UPDATER_BIN" --activate "$arg" "${src_args[@]}")" || exit 1
+        fi
     else
         # Legacy fallback when nodes.catalog.json does not exist yet
         local secret_file="${RUN_VPN_DIR}/clash_secret"
@@ -1225,8 +1260,8 @@ Administrative commands (sudo):
                               Browse/filter ALL 500+ servers with latency & VPN/Proxy IP flags
   urltest [filter] [--no-lte] [--clean] [--tcp-only] [--deep-ip N]
                               Benchmark ALL catalog servers (URLTest + explicit VPN/Proxy IP check)
-  select [<num|tag> | --clean --sort --no-lte]
-                              Show servers with latency & IP flags, or pin strictly 1 server cleanly
+  select [<num|tag> | --best [--no-lte] [--clean] [--source <name>] | --clean --sort]
+                              Browse catalog, auto-pick best live server, or pin strictly 1 server cleanly
   auto                        Opt in to automatic non-LTE urltest pool (auto-proxy)
   retest                      Re-benchmark nodes in auto-proxy
   update                      Refresh full 500+ catalog (Happ/Remnawave HWID supported automatically)
@@ -1259,7 +1294,9 @@ case "$CMD" in
     list)             cmd_list "$@" ;;
     urltest|bench)    cmd_urltest "$@" ;;
     select)
-        if [[ -z "${1:-}" ]] || [[ "$*" == *"--clean"* || "$*" == *"--sort"* || "$*" == *"--no-lte"* || "$*" == *"--filter"* ]] || [[ "$#" -eq 2 && "$1" == "--source" ]] || [[ "$#" -eq 1 && "$1" == --source=* ]]; then
+        if [[ "$*" == *"--best"* ]]; then
+            with_ctl_lock cmd_select "$@"
+        elif [[ -z "${1:-}" ]] || [[ "$*" == *"--clean"* || "$*" == *"--sort"* || "$*" == *"--no-lte"* || "$*" == *"--filter"* ]] || [[ "$#" -eq 2 && "$1" == "--source" ]] || [[ "$#" -eq 1 && "$1" == --source=* ]]; then
             cmd_select "$@"
         else
             with_ctl_lock cmd_select "$@"
