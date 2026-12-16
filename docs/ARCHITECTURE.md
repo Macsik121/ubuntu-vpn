@@ -1,152 +1,232 @@
-# Cross-Linux System VPN Daemon Architecture
+# Universal System VPN Daemon Architecture (`v3.0`) & Cross-Linux / Android Adaptation Guide
 
 > Русская версия: [`ARCHITECTURE.ru.md`](ARCHITECTURE.ru.md)
 
-This document defines the portable architectural blueprint behind `ubuntu-vpn` (verified on Ubuntu `v2.0.0`), structured so the same core design can be ported cleanly across desktop, server, immutable, minimal, router, container, and mobile Linux-based operating systems.
-
-## 1. Design Principle: Hexagonal Core + 6 OS Adapters
-
-Attempting to write a single monolithic script that branches on every Linux distribution quickly becomes unmaintainable. Instead, the architecture separates an **OS-agnostic core** (data plane logic, state machine, subscription compiler, verification) from **6 thin OS-specific adapter ports**.
-
-```mermaid
-flowchart TB
-    subgraph CORE["OS-Agnostic Core (shared logic across Linux-based OSs)"]
-        direction TB
-        CAT["Catalog & State Store<br/>- Persistent 500+ node catalog (atomic JSON)<br/>- Reboot-safe pinned node<br/>- Last-good rollback & concurrency lock"]
-        CFG["Config Compiler<br/>- SSRF & TLS validation<br/>- Single-node pinning / opt-in pool<br/>- LTE/bridge exclusion rules"]
-        ENG["Proxy Engine (sing-box / libbox)<br/>- TUN / TPROXY / Mixed inbound<br/>- Outbound: VLESS / Hysteria2 / etc.<br/>- Internal DoH DNS hijack"]
-        CTL["Control Plane & Watchdog<br/>- Modes: STRICT / FALLBACK / PROXY / DIRECT<br/>- L7 HTTPS probe (generate_204)<br/>- IP reputation & timezone check"]
-        CAT --> CFG --> ENG
-        CTL <--> ENG
-        CTL <--> CAT
-    end
-
-    subgraph PORTS["6 OS Adaptation Ports (Platform-Specific Adapters)"]
-        direction LR
-        P1["1. Lifecycle<br/>systemd / OpenRC /<br/>runit / procd /<br/>Android Service"]
-        P2["2. Firewall & Kill-Switch<br/>nftables / iptables /<br/>VpnService / TPROXY"]
-        P3["3. DNS Adapter<br/>resolved / resolvconf /<br/>dnsmasq / NAT:53 /<br/>VpnService DNS"]
-        P4["4. Privilege & MAC<br/>Capabilities / SELinux /<br/>AppArmor / Polkit /<br/>VpnService"]
-        P5["5. Storage & Binary<br/>FHS / Immutable /<br/>tmpfs / Nix /<br/>glibc vs musl / JNI"]
-        P6["6. Events & UX<br/>CLI / Loopback UI /<br/>NM / sleep /<br/>D-Bus / Mobile UI"]
-    end
-
-    CORE <==> PORTS
-```
-
-### Core Architectural Invariants (Platform-Independent)
-
-1. **Anti-Loop Routing:** Outbound packets emitted by the proxy engine itself must bypass the virtual tunnel interface and exit via the physical uplink.
-   - Standard Linux: `SO_MARK` (`fwmark 0xff`) combined with policy routing (`ip rule fwmark 0xff lookup main`).
-   - Non-root Android: `VpnService.protect(socketFd)` IPC to `netd`.
-2. **Host-Safe Fail-Closed Kill-Switch:** Never flush or override the host's default firewall policies (`iptables -F OUTPUT`, `nft flush ruleset`). Operate strictly inside dedicated chains or tables with higher priority than host firewall rules, while explicitly permitting loopback, DHCP renewal, and (optionally) RFC1918 LAN/SSH and local container bridges.
-3. **Intercept-Based DNS Leak Prevention:** All cleartext DNS (`:53` UDP/TCP), DoT (`:853`), and IPv6 DNS traffic is either transparently redirected into the proxy engine's local `dns-in` (resolved over encrypted DoH inside the tunnel) or explicitly rejected in `strict` mode.
-4. **Deterministic State & Zero Silent Failover:**
-   - Keep the full subscription catalog (`500+` nodes) decoupled from the active runtime config (default: strictly `1` pinned outbound in the engine).
-   - Never silently switch away from a manually pinned node on transient jitter unless auto-failover is explicitly enabled.
-   - Apply every configuration change atomically: validate -> atomic swap -> flush active connections, cache DB, and host DNS cache -> verify L7 HTTPS egress -> commit `last-good` or roll back automatically.
-5. **Clean Session Switching & Egress Observability:** Distinguish between *tunnel/DNS leaks* (protocol-level failures) and *exit-node IP reputation* (datacenter/hosting ASN flags and Host-vs-IP timezone mismatches reported by services such as `whoerip.com`).
+This document defines the production architecture of **`ubuntu-vpn` v3.0.0** (verified on Ubuntu Linux + pinned `sing-box 1.12.8`) and provides a **complete engineering blueprint for adapting the daemon across 95–99% of Linux-based operating systems** — including Debian/Ubuntu derivatives, **ALT Linux** and enterprise domestic distributions, Fedora/RHEL with SELinux, Arch/openSUSE/Gentoo, immutable & declarative systems (SteamOS, Silverblue, NixOS), minimal non-systemd environments (Alpine, Void, Devuan), routers (OpenWrt, Entware), containers/WSL2, and the **Android ecosystem** (Non-Root `VpnService`, Rooted Magisk/KernelSU, and Termux).
 
 ---
 
-## 2. Unified Linux Kernel Data Plane
+## 1. Architectural Foundation (`v3.0`): Hexagonal Core + 6 OS Adapter Ports
 
-On standard Linux kernels, system-wide transparent proxying relies on four kernel primitives: `TUN` (or `TPROXY`), policy routing (`ip rule`), `Netfilter` (`nftables`/`iptables`), and local DNS interception.
+Scattering distro-specific `if ubuntu / elif fedora / elif alt / elif alpine` checks across subscription parsers and routing state machines creates fragile software. In `v3.0.0`, the system is strictly partitioned into three layers using **Hexagonal Architecture (Ports & Adapters)**:
+
+1. **OS-Agnostic Control-Plane Core (`lib/ubuntu_vpn/`, Python 3.10+ stdlib-only, zero third-party packages):** multi-subscription registry, strict per-source `x-hwid` isolation, parsers for 7+ proxy protocols and JSON schemas, deterministic `node_id` catalog, 2-phase VM-safe `urltest`, TTL IP reputation cache, config compiler, `fcntl.flock` concurrency locks, and two-layer secret redaction.
+2. **High-Performance Data Plane (`sing-box 1.12.8` / `libbox`):** a single static binary (`CGO_ENABLED=0`) handling encryption, TUN/Mixed proxying (`stack: "mixed"`), and local DoH DNS resolution (`dns-in` on `127.0.0.1:1053`).
+3. **6 Thin Platform Adaptation Ports (`lib/adapters.sh`, `lib/vpn-ctl.sh`, OS units & hooks):** the only layer aware of the host init system, firewall backend, DNS resolver, Mandatory Access Control (SELinux/AppArmor/Parsec), and filesystem layout.
+
+```mermaid
+flowchart TB
+    subgraph CORE["1. OS-Agnostic Control-Plane Core — lib/ubuntu_vpn/ (Python 3.10+ stdlib-only)"]
+        direction TB
+        SRC["sources.py + fetcher.py<br/>- Multi-subscription registry (subscriptions.conf / env)<br/>- Profiles: auto|happ|nekobox|singbox|xray<br/>- Strict x-hwid & cross-domain redirect isolation<br/>- Parallel fetch + per-source fallback cache"]
+        PRS["parsers/ (uris, xray_json, singbox_json)<br/>- VLESS / Hysteria2 / Trojan / SS / VMess / TUIC / WG<br/>- XRAY_JSON pinnedPeerCertSha256 decoy-SNI bridge<br/>- SSRF guard + NekoBox URI & Android SFA export"]
+        CAT["catalog.py + reputation.py + locking.py<br/>- 500+ node catalog (schema_version: 1, node_id)<br/>- TTL reputation cache: entry_ip (24h) vs exit_ip* (72h)<br/>- Inter-process fcntl.flock (ctl.lock / metrics.lock)"]
+        PRB["prober.py + builder.py + ctl.py<br/>- 2-phase URLTest (1.2s TCP -> VM-safe sing-box L7)<br/>- Single-node pinning (1 outbound) + select --best<br/>- Offline status (<0.3s) + auto-heal + cache.db cap"]
+        RED["redaction.py<br/>- 2-layer secret sanitizer (structural + regex)<br/>- Auto-saved diag bundles (O_NOFOLLOW, 0600) & logs"]
+        SRC --> PRS --> CAT --> PRB
+        RED --- CAT
+        RED --- PRB
+    end
+
+    subgraph DPLANE["2. Data Plane — Pinned sing-box 1.12.8 / libbox (CGO_ENABLED=0)"]
+        ENG["TUN (sing-tun, stack=mixed) / TPROXY / Mixed Proxy (:2080)<br/>dns-in (127.0.0.1:1053 -> DoH over tunnel) | Clash API (127.0.0.1:9090)"]
+    end
+
+    subgraph PORTS["3. Six Platform Adaptation Ports (OS Adapters)"]
+        direction LR
+        P1["P1. Init / Lifecycle<br/>systemd / OpenRC /<br/>SysVinit / runit /<br/>procd / VpnService"]
+        P2["P2. Firewall & Routing<br/>iptables-nft / legacy /<br/>native nftables / fw4 /<br/>TPROXY / netd"]
+        P3["P3. System DNS<br/>systemd-resolved /<br/>openresolv / netconfig /<br/>dnsmasq / NAT :53"]
+        P4["P4. Privilege & MAC<br/>Capabilities / Polkit /<br/>AppArmor / SELinux /<br/>Parsec / control"]
+        P5["P5. Storage & Packaging<br/>FHS / Immutable /opt /<br/>tmpfs / Nix store /<br/>deb / rpm / apk / aar"]
+        P6["P6. Events & UX<br/>NetworkManager / etcnet /<br/>netlink / D-Bus sleep /<br/>CLI & :9099 UI"]
+    end
+
+    CORE <==> DPLANE
+    CORE <==> PORTS
+    DPLANE <==> PORTS
+```
+
+---
+
+## 2. Platform-Independent Core Invariants (Mandatory Across All Ports)
+
+1. **Anti-Loop Routing Bypass:**
+   - Standard Linux (root / `CAP_NET_ADMIN`): proxy and bootstrap sockets set `SO_MARK = 0xff` (`routing_mark: 255`), routed via `ip rule add fwmark 0xff lookup main priority 100` directly to the physical uplink. Cold-start DNS lookups (`ctl.py resolve-marked`) also emit `SO_MARK = 255` UDP queries to bypass local `:53` NAT redirection.
+   - Non-Root Android: `VpnService.protect(socketFd)` registers outbound sockets with `netd` so they bypass `tunFd`.
+2. **Host-Safe Fail-Closed Kill-Switch:**
+   - Never execute `iptables -F OUTPUT`, `ip6tables -F OUTPUT`, or `nft flush ruleset` (preserves UFW, `firewalld`, Docker, Podman, Libvirt, Fail2ban, and Tailscale).
+   - Operate strictly inside dedicated jump chains (`DEVINFRA_OUT`, `DEVINFRA_OUT6`, `DEVINFRA_BS`, `DEVINFRA_PROBE`, `DEVINFRA_FWD`, `DEVINFRA_DNS_NAT`, `DEVINFRA_MASQ`) or an isolated `table inet devinfra_vpn`.
+   - Block all IPv4, IPv6, and DoT (`:853`) egress outside `lo`, `sing-tun`, DHCP, permitted LAN/bridges, and `fwmark 0xff` in `strict` mode.
+3. **Dual-Layer DNS Leak Prevention:**
+   - Bind system DNS to the tunnel (`resolvectl` / `resolvconf`) **and** intercept direct UDP/TCP `:53` packets in kernel NAT (`DEVINFRA_DNS_NAT -> 127.0.0.1:1053`), resolving via encrypted DoH inside the tunnel.
+4. **Single-Node Pinning & Zero Silent Failover:**
+   - Keep the full multi-subscription catalog (`500–2000+` nodes in `nodes.catalog.json`) decoupled from `config.active.json` (default `VPN_SINGLE_NODE_MODE=1`, `VPN_AUTO_FAILOVER=0`, and never place `direct` inside `proxy-select`).
+5. **Strict Per-Source `x-hwid` & TLS Isolation:**
+   - Send `x-hwid` / `x-device-*` headers **only** to `profile=happ` / `hwid=on` sources, strip them on cross-domain HTTP redirects, and reject unpinned `allowInsecure: true` nodes when `VPN_ALLOW_INSECURE=0`.
+6. **Inter-Process Locking (`flock`), Batched `bootstrap-allow` & Upgrade Rollback:**
+   - Serialize mutating operations via `/run/devinfra-vpn/ctl.lock` and metric updates via `metrics.lock`; open `DEVINFRA_BS` once per batch of subscription hosts (`UID 0` only) and revoke in `finally`; snapshot and auto-roll back `lib/` and state files on failed upgrades.
+7. **Honest `entry_ip` vs `exit_ip*` Reputation Separation:**
+   - Never conflate DNS-resolved proxy entry IPs (`entry_ip`, TTL 24h) with tunnel-verified exit IPs (`exit_ip*`, TTL 72h) in `ip_reputation_cache.json`.
+8. **Two-Layer Secret Redaction & `O_NOFOLLOW` `0600` Bundles:**
+   - Scrub all `vpn-ctl diag` bundles, `vpn-ctl logs` streams, and `:9099` responses with structural JSON/env masking plus full-text regex sanitization.
+
+---
+
+## 3. Data Plane Lifecycle & Adapter Contracts
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant App as App / Container
-    participant Net as Linux Kernel (Routing + Netfilter)
-    participant DNS as Local DNS Intercept (:53 -> :1053)
-    participant Eng as Proxy Engine (sing-box / TUN)
-    participant NIC as Physical NIC (eth0 / wlan0)
+    participant Kernel as Linux Kernel (Netfilter + Policy Routing)
+    participant DnsIn as sing-box dns-in (127.0.0.1:1053)
+    participant Tun as sing-box TUN (sing-tun, stack=mixed)
+    participant NIC as Physical Uplink (eth0 / wlan0)
 
-    App->>Net: DNS query (:53 UDP/TCP)
-    Net->>DNS: NAT REDIRECT / TUN hijack-dns
-    DNS->>Eng: Query routed via dns-remote (DoH)
-    Eng->>NIC: Encrypted DoH inside tunnel (SO_MARK=0xff -> main)
+    App->>Kernel: DNS query (:53 UDP/TCP to 127.0.0.53 or 8.8.8.8)
+    Kernel->>DnsIn: DEVINFRA_DNS_NAT REDIRECT -> 127.0.0.1:1053 (except fwmark 0xff)
+    DnsIn->>Tun: Encrypted DoH query via pinned proxy outbound
+    Tun->>NIC: Encapsulated packet (SO_MARK=0xff -> ip rule lookup main)
 
-    App->>Net: Regular TCP / UDP / QUIC traffic
-    Net->>Eng: Default route -> TUN (excluding LAN / Docker / fwmark 0xff)
-    Note over Net: Kill-switch drops/rejects any egress<br/>to NIC without fwmark=0xff (IPv4 + IPv6)
-    Eng->>NIC: Encapsulated VLESS / Hysteria2 stream (SO_MARK=0xff)
+    App->>Kernel: Regular TCP / UDP / QUIC traffic
+    Kernel->>Tun: Default route -> sing-tun (excluding LAN / container bridges)
+    Note over Kernel: DEVINFRA_OUT / DEVINFRA_OUT6 reject any<br/>unmarked IPv4/IPv6 or DoT :853 egress to NIC
+    Tun->>NIC: Encapsulated VLESS / Hysteria2 / WG / TUIC stream (SO_MARK=0xff)
 ```
 
----
+All paths and OS backends are parameterized in [`lib/adapters.sh`](../lib/adapters.sh) and [`lib/ubuntu_vpn/config.py`](../lib/ubuntu_vpn/config.py), allowing new OS ports without changing `lib/ubuntu_vpn/`:
 
-## 3. Contracts of the 6 OS Adaptation Ports
-
-Porting the daemon to a new operating system requires implementing only these six interfaces without altering core logic:
-
-| Port | Responsibility | Minimal Interface Contract |
-|---|---|---|
-| **1. LifecycleAdapter** | Pre-network boot start (0ms leak window), restarts, periodic catalog refresh | `start()`, `stop()`, `restart()`, `is_running()`, `enable_pre_network_boot()` |
-| **2. FirewallAdapter** | Isolated IPv4+IPv6 kill-switch, DNS NAT redirect, container/LAN forwarding | `arm_strict()`, `clear()`, `allow_bootstrap(ip)`, `revoke_bootstrap()`, `allow_forward(bridges)` |
-| **3. DnsAdapter** | Bind OS resolution to tunnel DNS and flush caches on node switch | `activate_tun_dns()`, `revert_dns()`, `flush_cache()` |
-| **4. PrivilegeAdapter** | Least-privilege capabilities, MAC labels/profiles, authenticated emergency bypass | `drop_caps()`, `apply_mac_policy()`, `authorize_bypass()` |
-| **5. StorageAdapter** | Config/secret layout (`0600`), persistent state vs ephemeral `tmpfs`, atomic writes | `etc_dir()`, `state_dir()`, `run_dir()`, `atomic_write()` |
-| **6. EventAndUxAdapter** | Network roaming/DHCP hooks, suspend/resume recovery, notifications, local UI | `on_network_up()`, `on_resume()`, `notify(level, msg)`, `status_ui()` |
+| Port | Control Variables in `v3.0` | Currently Shipped Backends | Additions for New OS Targets |
+| :--- | :--- | :--- | :--- |
+| **P1. InitAdapter** | `VPN_INIT_BACKEND` | `systemd`, `openrc`, `runit`, `supervisor` | `sysvinit`, `dinit`, `s6`, `procd` (OpenWrt), Android `VpnService` |
+| **P2. FirewallAdapter** | `VPN_FW_BACKEND` | `iptables-nft`, `iptables-legacy`, `iptables` (`DEVINFRA_*`) | Native atomic `nftables` (`table inet devinfra_vpn`), `fw4`, `TPROXY` |
+| **P3. DnsAdapter** | `VPN_DNS_BACKEND` | `systemd-resolved`, `resolvconf`, `nat-redirect`, `direct-file` | `netconfig` (openSUSE), `dnsmasq` (OpenWrt), `VpnService.addDnsServer` |
+| **P4. PrivilegeAdapter** | Polkit, systemd capabilities, `0600` checks | `pkexec` bypass, `vpnstatus` user, `O_NOFOLLOW`, `vpn.env` audit | SELinux `.te`/labels, AppArmor profile, ALT `control`, Astra Parsec |
+| **P5. StorageAdapter** | `HOST_VPN_{LIB,ETC,STATE,RUN,LOG}_DIR`, `SING_BOX_BIN` | FHS (`/usr/local/lib`, `/etc`, `/var/lib`, `/run`, `/var/log` + XDG) | `/opt` or `/var/lib/.../opt` (Immutable), `/tmp` `tmpfs` (OpenWrt), Nix Store |
+| **P6. EventAndUxAdapter** | `VPN_NOTIFY_BACKEND`, `hooks/*` | `NetworkManager`, `systemd-sleep`, Wayland/X11 `notify-send`, `:9099` | `etcnet` hooks (ALT Linux), `netlink`/D-Bus monitor, `NetworkCallback` |
 
 ---
 
-## 4. Platform Adaptation Matrix and OS-Specific Edge Cases
+## 4. Comprehensive OS Adaptation Matrix (95–99% Linux & Android Coverage)
 
-### A. Mainstream Desktop and Server Distributions
+### A. Debian & Ubuntu Family (~45–50% Desktop/Server Linux Share)
 
-| OS Family | Init / Firewall / DNS | Platform-Specific Caveats and Required Adaptations |
-|---|---|---|
-| **Ubuntu / Debian / Mint / Pop!_OS** *(reference V3)* | `systemd` / `iptables-nft` (+ UFW) / `systemd-resolved` | - **AppArmor (Ubuntu 24.04+):** packaged binaries may require an AppArmor profile; `/usr/local/lib` installs typically run unconfined.<br>- **`127.0.0.53` stub vs `nss-resolve`:** glibc applications talk to `systemd-resolved` over a Unix socket (requires `resolvectl dns <tun>`), whereas static Go binaries and `dig` send UDP/TCP `:53` to `127.0.0.53` (covered by transparent NAT redirect to `:1053`).<br>- **UFW:** operates on top of `iptables-nft`; always use dedicated jump chains (`DEVINFRA_*`) rather than flushing `OUTPUT`/`FORWARD`. |
-| **Fedora / RHEL / Rocky / Alma / CentOS Stream** | `systemd` / `firewalld` (`nftables`) / `systemd-resolved` | - **SELinux Enforcing:** `systemd` will block execution of binaries under `/usr/local/lib` or state writes under `/var/lib` unless labeled properly (`semanage fcontext` + `restorecon -Rv`, or a dedicated `.te` policy module).<br>- **`firewalld` reloads:** prefer a dedicated native `nftables` table (`table inet devinfra_vpn` with `priority -10`) so `firewall-cmd --reload` cannot erase kill-switch rules.<br>- Newer Fedora releases may omit `iptables` wrappers; native `nftables` support is strongly preferred. |
-| **Arch Linux / Manjaro / EndeavourOS / CachyOS** | `systemd` / native `nftables` (or UFW) / user-chosen DNS | - **No fixed networking stack:** users mix `NetworkManager`, `systemd-networkd`, `iwd`, `systemd-resolved`, `openresolv`, or plain `/etc/resolv.conf`. Runtime auto-detection across adapters is mandatory.<br>- **Rolling kernel upgrades:** after `pacman -Syu` (before reboot), loading the `tun` or `nf_tables` module can fail due to kernel/module version mismatch; include a pre-flight check. |
-| **openSUSE (Tumbleweed / Leap)** | `systemd` / `firewalld` (`nftables`) / `netconfig` + `wicked` or NM | - **`netconfig` owns `/etc/resolv.conf`:** direct edits are overwritten; integrate via `netconfig` or rely on transparent `nftables` `:53` NAT redirection.<br>- **`btrfs` + `snapper`:** `/var/lib` is typically excluded from root snapshots while `/etc` rolls back with the OS; keeping mutable state (catalog, pinned node, `config.active.json`) in `/var/lib` aligns cleanly with snapper rollbacks. |
+*Distributions:* **Ubuntu (20.04 / 22.04 / 24.04+ LTS), Debian (11 / 12 / 13), Linux Mint, Pop!_OS, Kali Linux, Zorin OS, Elementary OS, MX Linux, Raspberry Pi OS.**
 
-### B. Immutable and Declarative Linux Distributions
-
-| OS | Core Constraint | Architectural Adaptation |
-|---|---|---|
-| **Fedora Silverblue / Kinoite / Bazzite / SteamOS** | **`/usr` is read-only** (and on SteamOS, `/usr` is wiped on OTA OS updates). | - Relocate binaries out of `/usr/local/lib` into `/opt/` or `/var/lib/devinfra-vpn/bin/` (both `/etc` and `/var` persist across SteamOS updates).<br>- Install systemd units exclusively into `/etc/systemd/system/`.<br>- Account for Flatpak sandboxes and GameScope/Wayland sessions on SteamOS. |
-| **NixOS** | Non-FHS filesystem (no `/usr/local/bin` or `/bin/bash`; `/etc` is declaratively generated). | - Imperative `install.sh` scripts are incompatible.<br>- Ship a **Nix Flake / NixOS Module** (`services.devinfra-vpn.enable = true`) declaring `systemd.services`, `networking.nftables.tables`, pinned `sing-box` package, and secret paths via `agenix` or `sops-nix`. |
-
-### C. Minimal and Non-systemd Distributions
-
-| OS | Init / Libc / Firewall | Caveats and Required Adaptations |
-|---|---|---|
-| **Alpine Linux** | `OpenRC` / **`musl libc`** / `nftables` / `BusyBox` | - **`glibc` binaries will not run:** ship statically linked binaries (`CGO_ENABLED=0`).<br>- **BusyBox utilities:** `ip`, `awk`, `stat`, `ps`, `grep`, and `readlink` differ from GNU coreutils, and `bash` is not installed by default. A Bash+Python control plane is poorly suited for Alpine.<br>- **OpenRC:** lacks systemd's `RuntimeDirectory` and `CapabilityBoundingSet`; use `supervise-daemon` with explicit capability flags in `/etc/init.d/`. |
-| **Void Linux / Devuan / Artix / Chimera** | `runit` / `s6` / `dinit` / `sysvinit` | - `runit` and `s6` start services in parallel without systemd's `Before=network-pre.target` ordering; the VPN `run` script must explicitly wait for the kill-switch (`sv check`) and `exec` the engine in the foreground. |
-
-### D. Embedded Systems and Routers
-
-| OS | Core Constraints | Architectural Adaptation |
-|---|---|---|
-| **OpenWrt** | `procd` / **`fw4` (`nftables`)** / **`dnsmasq`** / `musl` / MIPS, ARMv7, ARM64 | - **Flash wear (NOR/NAND):** never write `cache.db`, `nodes.catalog.json`, or logs to flash; store volatile state under `/tmp` (`tmpfs`) and keep only minimal UCI settings in `/etc`.<br>- **Tight RAM (64-256 MB):** enforce Go memory limits (`GOMEMLIMIT=40MiB`) and keep single-node mode (`VPN_SINGLE_NODE_MODE=1`) enabled to avoid OOM.<br>- **Transit traffic (`FORWARD`, not `OUTPUT`):** LAN clients traverse `br-lan`. Install `fw4` includes in `/etc/nftables.d/`, enforce **TCP MSS clamping** (to avoid MTU stalls), integrate with `dnsmasq`, and prefer **`TPROXY`** over `TUN` on low-power CPUs to reduce user/kernel packet-copy overhead. |
-
-### E. Mobile Linux Platforms (Android and Pure Linux Phones)
-
-| Platform | Fundamental Difference | Architectural Adaptation |
-|---|---|---|
-| **Android (Non-Root)** | Linux kernel with strict userspace isolation: no `root`, no `iptables`/`nft`, no `ip rule`, no `systemd`, Bionic libc, strict SELinux, and aggressive **Doze Mode**. | - Cannot run a standalone root CLI daemon. Compile `sing-box` as **`libbox.aar` (`gomobile`)** inside an Android app (Kotlin/Java).<br>- **TUN + Anti-Loop:** obtain `tunFd` via `android.net.VpnService.Builder.establish()` and bypass loops via `VpnService.protect(socketFd)`.<br>- **Kill-Switch:** delegated to Android OS (**Always-on VPN** + **Block connections without VPN** + `allowBypass = false`).<br>- **DNS:** configure via `VpnService.Builder.addDnsServer()` while accounting for Android **Private DNS (DoT)**.<br>- **Battery & Mobility:** run as a **Foreground Service**, react to `ConnectivityManager.NetworkCallback` for Wi-Fi/5G handovers, and support **Per-App Split Tunneling** (`addDisallowedApplication`).<br>- *Bridge from `ubuntu-vpn`:* `vpn-ctl export-sfa` strips Linux-only `fwmark`/`dns-in`/`clash_api` fields to emit a config ready for `sing-box for Android (SFA)`. |
-| **Android (Rooted — Magisk / KernelSU)** | Root access exists, but networking is orchestrated by **`netd`** using per-network and per-UID `ip rule` priorities (`10000-32000`). | - Package as a Magisk/KernelSU module (`service.sh` + network event watcher).<br>- **Critical `netd` conflict:** naive `auto_route` breaks hotspot tethering and VoLTE/IMS.<br>- Prefer **`TPROXY` (`mangle` marking + system UID exclusions such as `radio`/IMS)** or carefully prioritized `ip rule` entries coordinated with `netd`. |
-| **Pure Mobile Linux (postmarketOS, Mobian, Ubuntu Touch, Sailfish OS)** | Standard Linux userland (Alpine/Debian), but devices enter **Suspend-to-RAM** every 30-60s and switch cellular bearers via `ModemManager`. | - Replace periodic 15s polling watchdogs (which drain battery) with an **event-driven model**: subscribe to D-Bus `PrepareForSleep(false)` and `ModemManager`/`NetworkManager` state transitions to immediately flush stale sockets and reconnect cleanly. |
-
-### F. Virtualization, Containers, and Hybrid Environments
-
-| Environment | Caveats | Architectural Adaptation |
-|---|---|---|
-| **WSL2** | Custom Microsoft kernel (often missing `nft`/`xt_mark` modules), no standard `NetworkManager`, and Windows auto-regenerates `/etc/resolv.conf`. | - Default to `VPN_FAIL_MODE=proxy` (`mixed-in :2080`) when kernel modules are absent, or build a custom WSL2 kernel.<br>- Disable auto-generated DNS via `/etc/wsl.conf` (`[network] generateResolvConf = false`). |
-| **LXC / Proxmox / Docker** | Unprivileged containers lack `/dev/net/tun` and `CAP_NET_ADMIN`; Docker containers usually lack `systemd`. | - **LXC:** pass through `c 10:200 rwm` and `/dev/net/tun` in container config.<br>- **Docker:** run with `--cap-add=NET_ADMIN --device=/dev/net/tun` under `s6-overlay`/`supervisord`, or expose as a sidecar (`network_mode: service:vpn`). |
+- **Status:** Turnkey (`V3` verified on Ubuntu; `V2` compatible across the family).
+- **Key Adaptation Notes:**
+  - **Dual DNS Path (`127.0.0.53` stub vs static binaries):** keep both `resolvectl dns sing-tun` (for glibc NSS socket callers) and `DEVINFRA_DNS_NAT :53 -> 127.0.0.1:1053` (for static Go binaries, containers, and hardcoded DNS callers).
+  - **Ubuntu 24.04+ AppArmor:** `/usr/local/lib` runs `unconfined`; `.deb` packages installing into `/usr/lib/devinfra-vpn` should include an AppArmor profile granting `net_admin`, `net_raw`, `net_bind_service`, and `/dev/net/tun rw`.
+  - **Minimal Debian 12/13:** often omits `systemd-resolved` and `iptables` by default; declare `Depends: python3 (>= 3.10), iptables, iproute2, curl` (or use the native `nftables` adapter), while `DnsAdapter` automatically selects `nat-redirect`.
+  - **MX Linux Dual-Init:** boots `SysVinit` by default even though `systemd` binaries exist on disk. `detect_init_backend()` checks `/run/systemd/system` (live boot init) accurately; add an `/etc/init.d/devinfra-vpn` LSB script for SysVinit mode.
 
 ---
 
-## 5. Strategic Evolution Path Beyond `v2.0.0`
+### B. ALT Linux & Domestic Enterprise Linux Distributions
 
-The current `v2.0.0` implementation (Bash + Python + `iptables-nft` + `systemd`) is optimal for Ubuntu/Debian hosts because it requires zero compilation and is easy to audit. If evolving the project into a universal cross-Linux daemon, four structural transitions maximize portability:
+#### 1. ALT Linux (ALT Workstation, ALT Server, Simply Linux — `p10`, `p11`, `Sisyphus`)
 
-1. **Native `nftables` as the Primary `FirewallAdapter`:** A single `table inet devinfra_vpn` loaded atomically via `nft -f` handles IPv4 and IPv6 together, coexists cleanly with `firewalld`/UFW/Docker, and covers Ubuntu 24+, Debian 12+, Fedora, Arch, Alpine, and OpenWrt (`fw4`). Keep `iptables` strictly as a legacy adapter.
-2. **Single Static Control-Plane Binary (Go or Rust, `CGO_ENABLED=0`):** Eliminates runtime dependencies on `bash`, `python3`, `curl`, `awk`, `stat`, and `ps` — immediately unlocking Alpine (`musl`), OpenWrt, Immutable OSs, Void, and minimal containers while interacting with kernel routes and `nftables` directly over netlink.
-3. **Target-Profile Config Compiler:** Use one shared subscription/catalog/reputation compiler to emit platform-specific engine profiles:
-   - `linux-tun` (Ubuntu, Debian, Fedora, Arch, NixOS)
-   - `router-tproxy` (OpenWrt)
-   - `android-sfa` (Non-root Android `VpnService`)
-   - `proxy-only` (WSL2 and restricted containers)
-4. **Event-Driven Recovery Over Fixed-Interval Polling:** Replace 15-second L7 polling with `netlink` link/address monitors and D-Bus sleep/wake listeners on laptops, mobile Linux devices, and routers.
+ALT Linux is an independent RPM-based lineage (`apt-rpm`, `etcnet`, `control`, `alterator`). Five platform-specific traits must be handled:
+
+| ALT Linux Subsystem | Difference vs. Ubuntu | Exact `ubuntu-vpn` v3.0 Adaptation |
+| :--- | :--- | :--- |
+| **`etcnet` vs. `NetworkManager`** | ALT Workstation typically runs `NetworkManager`, whereas **ALT Server** (and custom workstation installs) uses **`etcnet`** (`/etc/net/ifaces/*`), where NM dispatcher hooks never fire. | Keep `hooks/90-devinfra-vpn` for NM and add an `etcnet` post-up hook (`/etc/net/scripts/ifup-post-local`) invoking `vpn-ctl init` under `ctl.lock` on physical interface up events. |
+| **DNS (`openresolv` / `/etc/resolv.conf`)** | `p10`/`p11` frequently use `openresolv` (`resolvconf`) or direct `/etc/resolv.conf` management rather than `systemd-resolved`. | Already handled: `DnsAdapter` auto-detects `resolvconf` and falls back to `nat-redirect` (`DEVINFRA_DNS_NAT :53 -> :1053`) with zero `/etc/resolv.conf` corruption. |
+| **`control` Facility & `su -` Workflow** | Fresh ALT installs may restrict `sudo` via `/usr/sbin/control sudo` (admins often elevate via `su -`, leaving `$SUDO_USER` unset). | `require_root` checks `id -u == 0` (works under both `sudo` and `su -`), and `vpn-diag.sh` keeps bundles safely `0600 root:root` when `$SUDO_USER` is empty. Document `control sudo wheelonly` for optional `sudo` setup. |
+| **`apt-rpm` Packaging & Unit Paths** | Uses `apt-get` over `.rpm` packages; Python 3.10+ (`p10`) / 3.12 (`p11`). | `install.sh` works directly via `/etc/systemd/system` and `/usr/local/lib/devinfra-vpn`; native ALT `.spec` packaging installs into `%_libexecdir/devinfra-vpn` and sets `HOST_VPN_LIB_DIR`. |
+| **Firewall (`iptables` / `nftables` / `efw`)** | `p10` uses `iptables`, `p11` transitions to `iptables-nft`/`nftables`, optionally managed via Alterator `efw`. | Dedicated `DEVINFRA_*` chains coexist cleanly with `efw`; trigger `vpn-ctl init` after `efw` reloads. |
+
+#### 2. Astra Linux (Special Edition 1.7 / 1.8)
+- **Parsec Mandatory Integrity & Access Control (MIC/MAC):** install daemon binaries and `/etc/devinfra-vpn` at the high integrity level (`pdp-id` / `astra-mic-control`). When `astra-interpreters-lock` / `digsig` closed software environment mode is enforced, ship signed `.deb` packages in `/usr/lib/devinfra-vpn` with GOST ELF signatures on `sing-box`.
+
+#### 3. RED OS (7.3 / 8) & ROSA Linux
+- RPM/`dnf` + `systemd` + `NetworkManager` + `firewalld` with **SELinux Enforcing** enabled by default on RED OS (apply standard RHEL/Fedora `restorecon` labels below).
+
+---
+
+### C. Fedora / RHEL / Enterprise RPM Ecosystem
+
+*Distributions:* **Fedora (40 / 41+), RHEL (8 / 9 / 10), Rocky Linux, AlmaLinux, CentOS Stream, Oracle Linux, Amazon Linux 2023.**
+
+- **SELinux (`Enforcing`):** run `restorecon -Rv /usr/local/lib/devinfra-vpn /etc/devinfra-vpn /var/lib/devinfra-vpn /var/log/devinfra-vpn` in `install.sh` / RPM `%post` so `systemd` is permitted to execute `sing-box` (`bin_t`) and write state (`var_lib_t`).
+- **`firewalld` & Native `nftables`:** Fedora 41+ may omit legacy `iptables` wrappers, and `firewall-cmd --reload` re-applies `firewalld` tables. Require `iptables-nft` package today, or use an isolated `table inet devinfra_vpn` (`priority -10`) that survives `firewall-cmd --reload`.
+
+---
+
+### D. Arch, openSUSE, Gentoo & Rolling/Source Distributions
+
+- **Arch / Manjaro / EndeavourOS / CachyOS:** runtime adapter detection handles arbitrary `NetworkManager` / `systemd-networkd` + `iwd` / `openresolv` combinations; add a preflight check for `/dev/net/tun` after `pacman -Syu` kernel upgrades (before reboot) and optional `/etc/networkd-dispatcher/routable.d/` hook for `systemd-networkd`-only hosts.
+- **openSUSE (Tumbleweed / Leap) & SLES:** rely on `VPN_DNS_BACKEND=nat-redirect` (or `systemd-resolved`) to avoid `netconfig` `/etc/resolv.conf` overwrites; storing mutable catalog/metrics/pin state in `/var/lib/devinfra-vpn` aligns naturally with `btrfs` + `snapper` root rollbacks.
+- **Gentoo / Calculate / Slackware:** `OpenRC` is supported in `InitAdapter`; verify required Netfilter/TUN kernel options (Section 5).
+
+---
+
+### E. Immutable, Atomic & Declarative Linux OSs
+
+- **SteamOS 3 (Steam Deck), Fedora Silverblue / Kinoite / Bazzite, openSUSE MicroOS:** `/usr` is read-only or wiped on A/B OTA updates while `/etc` and `/var` persist. Install binaries and `lib/ubuntu_vpn/` under `/var/lib/devinfra-vpn/app`, place units in `/etc/systemd/system/`, and set `HOST_VPN_LIB_DIR=/var/lib/devinfra-vpn/app` + `SING_BOX_BIN=/var/lib/devinfra-vpn/app/sing-box` (zero Python changes required).
+- **NixOS / Guix:** ship a declarative `flake.nix` + NixOS module (`services.ubuntu-vpn`) wiring `pkgs.sing-box`, `pkgs.python3`, `HOST_VPN_LIB_DIR` in `/nix/store`, and `0600` secrets via `sops-nix`/`agenix`.
+
+---
+
+### F. Minimal Non-systemd Systems & Routers
+
+- **Alpine Linux (`OpenRC` + `musl` + `BusyBox`):** `sing-box` is statically linked (`CGO_ENABLED=0`) and runs natively on `musl`; `v3.0` replaced GNU-specific `awk`/`stat`/`readlink` loops with Python stdlib (`apk add python3 bash iproute2 iptables curl util-linux`), supervised via `OpenRC` `supervise-daemon`.
+- **Void (`runit`), Artix (`dinit`/`s6`), Devuan (`sysvinit`), Chimera (`dinit`):** arm the kill-switch in early boot (`core-services`) before starting the foreground `sing-box run` supervisor.
+- **OpenWrt / ImmortalWrt / Entware Routers:** point `HOST_VPN_STATE_DIR` and `HOST_VPN_LOG_DIR` to `/tmp/devinfra-vpn` (`tmpfs`) to prevent NOR/NAND flash wear; set `GOMEMLIMIT=45MiB` with `VPN_SINGLE_NODE_MODE=1`; hook `fw4` (`/etc/nftables.d/`) for `br-lan` `FORWARD` transit traffic with **TCP MSS clamping** and `TPROXY`/`redirect` inbound.
+
+---
+
+### G. Android Ecosystem (Non-Root, Rooted Magisk/KernelSU, Termux & Mobile Linux)
+
+Android runs the Linux kernel with **Bionic libc**, per-app SELinux sandboxes, **`netd`** multi-network policy routing, and **Doze Mode**, yielding three distinct deployment modes:
+
+```mermaid
+flowchart LR
+    UVPN["ubuntu-vpn v3.0 Core<br/>(Multi-sub, filters, URLTest,<br/>1-node pin, x-hwid isolation)"]
+    UVPN -->|"1. Ready today"| A1["Android Non-Root (SFA / Happ / NekoBox)<br/>vpn-ctl export-sfa -> profile.json<br/>vpn-ctl export-uris -> share URIs"]
+    UVPN -->|"2. Native Android app port"| A2["Android Non-Root App (Kotlin + libbox.aar)<br/>android.net.VpnService + protect(fd)<br/>OS Always-On VPN Kill-Switch"]
+    UVPN -->|"3. Root / Userspace CLI"| A3["Rooted Android (Magisk/KernelSU TPROXY)<br/>or Termux (Unprivileged Proxy :2080)"]
+```
+
+1. **Android Non-Root (99% of Android 10–15+ devices):**
+   - **Built-in `v3.0` Export Bridges:** `sudo vpn-ctl export-sfa android.json` emits a clean `sing-box for Android (SFA)` profile (stripping Linux `fwmark`/`dns-in`/`clash_api`), and `sudo vpn-ctl export-uris` emits NekoBox/v2rayNG/Happ share URIs (preserving Reality and `allowInsecure=1` for pinned-cert nodes).
+   - **Native Companion App Blueprint (`libbox.aar` + `android.net.VpnService`):** run inside a `ForegroundService`; create `tunFd` via `VpnService.Builder().setMtu(1280)...establish()`; prevent routing loops via `VpnService.protect(fd)`; delegate fail-closed kill-switch to Android **Always-on VPN + Block connections without VPN**; handle Wi-Fi ↔ 5G handovers via `ConnectivityManager.NetworkCallback`; support per-app split tunneling (`addDisallowedApplication`); isolate `Settings.Secure.ANDROID_ID`-derived `x-hwid` strictly to `happ` sources.
+2. **Rooted Android (Magisk / KernelSU / APatch):**
+   - Run static `arm64` `sing-box` from `/data/adb/service.d/`, coordinating with `netd` (`ip rule` priorities `10000–32000`) via **`TPROXY`** (`mangle`) and excluding system UIDs (`0` `root`, `1000` `system`, `1001` `radio`/VoLTE/IMS, `1052` Wi-Fi Hotspot tethering).
+3. **Android Termux (Unrooted Userspace Mode):**
+   - Run `lib/ubuntu_vpn/` + `sing-box` directly inside Termux (`pkg install python sing-box curl`) in `proxy` mode (`127.0.0.1:2080` HTTP/SOCKS5, no TUN/root required) with full multi-subscription `update`, `urltest`, and `select --best`.
+4. **Pure Mobile Linux (postmarketOS, Mobian, Ubuntu Touch, Sailfish OS):**
+   - Disable 15s polling watchdog to save battery and rely on D-Bus `PrepareForSleep` + `ModemManager` bearer transition hooks.
+
+---
+
+### H. Virtualization, WSL2, Containers & ChromeOS
+
+- **VirtualBox / VMware / QEMU NAT:** handled natively in `v3.0` via 2-phase `urltest` adaptive concurrency (`14 -> 8 -> 4`) and `VPN_MTU=1200` for nested host+guest VPN setups.
+- **WSL2:** enable `[boot] systemd=true` and `[network] generateResolvConf=false` in `/etc/wsl.conf`; fall back to `vpn-ctl proxy` (`127.0.0.1:2080`) when custom WSL kernels lack `xt_owner`.
+- **Proxmox LXC & Docker Sidecar:** pass `/dev/net/tun` (`c 10:200 rwm`) + `CAP_NET_ADMIN`, or share container egress via `network_mode: "service:vpn"`.
+
+---
+
+## 5. Step-by-Step 1-Day Porting Playbook for Any New Linux Distro
+
+Porting `ubuntu-vpn` v3.0 to a new Linux OS requires **zero edits to `lib/ubuntu_vpn/*.py`**:
+
+1. **Kernel & Runtime Preflight:** verify `/dev/net/tun` (`CONFIG_TUN`), policy routing (`CONFIG_IP_MULTIPLE_TABLES`), Netfilter (`CONFIG_NF_TABLES` or `CONFIG_NETFILTER_XT_MARK` + `XT_MATCH_OWNER` + `IP_NF_TARGET_REDIRECT`), static `sing-box 1.12.8`, `python3 >= 3.10`, `iproute2`, `flock`, and `curl`.
+   ```bash
+   test -e /dev/net/tun && ip rule list >/dev/null && python3 -c 'import sys; assert sys.version_info >= (3, 10)' && echo "KERNEL & PYTHON READY"
+   ```
+2. **Map Storage Paths (`HOST_VPN_*_DIR` & `SING_BOX_BIN`):** keep standard FHS defaults, or point to `/var/lib/devinfra-vpn/app` (Immutable OSs), `/tmp/devinfra-vpn` (OpenWrt `tmpfs`), or `/nix/store` (NixOS).
+3. **Verify Adapter Auto-Detection (`./install.sh --dry-run`):** add a `case` arm in `lib/adapters.sh` or a network-up hook (e.g. `etcnet` on ALT Server, `procd` on OpenWrt) only if `--dry-run` reports `none`.
+4. **Apply Distro MAC / Privilege Policy:** SELinux `restorecon`, AppArmor profile, ALT `control`/`su -`, or Astra Parsec MIC level.
+5. **Run Two-Tier Acceptance (`V2` + `V3`):** run `REQUIRE_SINGBOX_CHECK=1 ./scripts/verify-all.sh --strict-lint` (`V2`), then execute the 5 live smoke commands in [`V3_ACCEPTANCE.md`](../V3_ACCEPTANCE.md) (`V3`).
+
+---
+
+## 6. Cross-Platform Evolution Roadmap (`v3.1+`)
+
+1. **Native Atomic `nftables` Backend (`table inet devinfra_vpn`):** single atomic `nft -f` table covering IPv4+IPv6 without legacy `iptables` wrappers (Fedora 41+, Debian 13, Arch, Alpine, OpenWrt `fw4`, ALT `p11`).
+2. **Adaptive Soft `preflight` & `vpn-ctl select <num> --force`:** prevent false-negative rejections on high-RTT/CDN/UDP-only servers while allowing explicit user override with automatic rollback only on actual `sing-box` startup failure.
+3. **Event-Driven Netlink / D-Bus Monitor:** instant route/bridge/wake recovery with zero periodic CPU wakeups on laptops and mobile devices.
+4. **Native Distro Packages (`.deb`, `.rpm` for ALT/Fedora/RED OS, `flake.nix`) & Optional Static Agent for Python-Free Routers.**
