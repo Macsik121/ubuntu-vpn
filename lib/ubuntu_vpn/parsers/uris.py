@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import re
 import urllib.parse
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ubuntu_vpn.config import (
     is_ssrf_host,
@@ -93,8 +94,75 @@ def _normalize_utls_fingerprint(fp: str) -> str:
     return "chrome"
 
 
+def _is_ip_literal(host: str) -> bool:
+    cand = (host or "").strip().strip("[]")
+    if not cand:
+        return False
+    try:
+        ipaddress.ip_address(cand)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_tls_sni(explicit_sni: str, fallback_host: str, *, for_reality: bool = False) -> str:
+    """
+    Resolve TLS SNI while respecting RFC 6066 (never send raw IPv4/IPv6 literals as TLS SNI
+    when serverName/sni is omitted on bare-IP TLS servers). Reality requires a domain server_name.
+    """
+    raw = (explicit_sni or "").strip()
+    if raw:
+        if not for_reality and _is_ip_literal(raw):
+            return ""
+        return raw
+    fb = (fallback_host or "").strip()
+    if not for_reality and _is_ip_literal(fb):
+        return ""
+    return fb
+
+
+def _normalize_vless_flow(flow: str) -> str:
+    val = (flow or "").strip()
+    if val.lower() == "xtls-rprx-vision-udp443":
+        return "xtls-rprx-vision"
+    return val
+
+
+def _extract_ws_early_data(raw_path: str, explicit_ed: int = 0) -> Tuple[str, int]:
+    """
+    Convert Xray/NekoBox WebSocket path suffix `/ws?ed=2048` into native sing-box 1.12
+    `(clean_path, max_early_data)` fields (`early_data_header_name = "Sec-WebSocket-Protocol"`).
+    """
+    ed = max(0, int(explicit_ed or 0))
+    path = (raw_path or "").strip()
+    if "?" in path:
+        base_p, q_str = path.split("?", 1)
+        q_pairs = urllib.parse.parse_qsl(q_str, keep_blank_values=True)
+        kept_pairs: List[Tuple[str, str]] = []
+        for k, v in q_pairs:
+            if k.lower() == "ed" and v.strip().isdigit():
+                ed = max(ed, int(v.strip()))
+            else:
+                kept_pairs.append((k, v))
+        clean_base = base_p or "/"
+        path = f"{clean_base}?{urllib.parse.urlencode(kept_pairs)}" if kept_pairs else clean_base
+    return path, ed
+
+
+def _apply_ws_early_data(transport: Dict[str, Any], raw_path: str, explicit_ed: int = 0) -> None:
+    clean_path, ed = _extract_ws_early_data(raw_path, explicit_ed=explicit_ed)
+    if clean_path:
+        transport["path"] = clean_path
+    if ed > 0:
+        transport["max_early_data"] = ed
+        transport["early_data_header_name"] = "Sec-WebSocket-Protocol"
+
+
 def parse_vless_uri(
-    uri: str, allow_insecure: bool, stats: Dict[str, int]
+    uri: str,
+    allow_insecure: bool,
+    stats: Dict[str, int],
+    allow_pinned_tls_compat: bool = True,
 ) -> Optional[Dict[str, Any]]:
     try:
         parsed = urllib.parse.urlsplit(uri)
@@ -120,23 +188,31 @@ def parse_vless_uri(
     q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
     security = (q.get("security") or "").strip().lower()
     net_type = (q.get("type") or "tcp").strip().lower()
-    sni = (q.get("sni") or host).strip()
-    fp = (q.get("fp") or "").strip()
-    flow = (q.get("flow") or "").strip()
+    raw_sni = (q.get("sni") or "").strip()
+    fp = _normalize_utls_fingerprint(q.get("fp") or "")
+    flow = _normalize_vless_flow(q.get("flow") or "")
     pbk = (q.get("pbk") or "").strip().replace(" ", "+")
     sid = (q.get("sid") or "").strip()
     alpn_raw = (q.get("alpn") or "").strip()
-    pcs = (q.get("pcs") or "").strip()
+    pcs = (q.get("pcs") or q.get("pinnedPeerCertSha256") or "").strip()
+    vcn = (q.get("vcn") or q.get("verifyPeerCertByName") or "").strip()
     service_name = (q.get("serviceName") or q.get("path") or "").strip()
 
-    insecure_flag = (
-        is_truthy(q.get("allowInsecure"))
-        or is_truthy(q.get("insecure"))
-        or (security == "tls" and bool(pcs))
-    )
-    if insecure_flag and not allow_insecure:
-        stats["skipped_insecure"] += 1
-        return None
+    raw_insecure = is_truthy(q.get("allowInsecure")) or is_truthy(q.get("insecure"))
+    has_pin_override = security == "tls" and bool(pcs or vcn)
+    need_insecure_compat = False
+    if has_pin_override:
+        if allow_pinned_tls_compat or allow_insecure:
+            need_insecure_compat = True
+            stats["pinned_tls_compat"] = stats.get("pinned_tls_compat", 0) + 1
+        else:
+            stats["skipped_insecure"] += 1
+            return None
+    elif raw_insecure:
+        if not allow_insecure:
+            stats["skipped_insecure"] += 1
+            return None
+        need_insecure_compat = True
 
     tag = sanitize_tag(parsed.fragment, f"vless-{host}-{port}")
     outbound: Dict[str, Any] = {
@@ -148,14 +224,14 @@ def parse_vless_uri(
         "domain_resolver": "dns-direct",
     }
 
-    if flow and net_type == "tcp":
+    if flow and net_type in {"tcp", "raw", ""}:
         outbound["flow"] = flow
 
     if security in {"tls", "reality"}:
-        tls_cfg: Dict[str, Any] = {
-            "enabled": True,
-            "server_name": sni,
-        }
+        sni = _resolve_tls_sni(raw_sni, host, for_reality=(security == "reality"))
+        tls_cfg: Dict[str, Any] = {"enabled": True}
+        if sni:
+            tls_cfg["server_name"] = sni
         if security == "reality":
             if not pbk:
                 stats["skipped_invalid"] += 1
@@ -172,7 +248,7 @@ def parse_vless_uri(
                 alpn_list = [item.strip() for item in alpn_raw.split(",") if item.strip()]
                 if alpn_list:
                     tls_cfg["alpn"] = alpn_list
-            if insecure_flag and allow_insecure:
+            if need_insecure_compat:
                 tls_cfg["insecure"] = True
         outbound["tls"] = tls_cfg
 
@@ -183,8 +259,8 @@ def parse_vless_uri(
         outbound["transport"] = transport
     elif net_type == "ws":
         transport = {"type": "ws"}
-        if q.get("path"):
-            transport["path"] = q["path"]
+        ed_param = safe_port(q.get("ed"), 0)
+        _apply_ws_early_data(transport, q.get("path") or "", explicit_ed=ed_param)
         if q.get("host"):
             transport["headers"] = {"Host": q["host"]}
         outbound["transport"] = transport
@@ -242,7 +318,7 @@ def parse_hysteria2_uri(
         return None
 
     q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
-    sni = (q.get("sni") or host).strip()
+    sni = _resolve_tls_sni(q.get("sni") or "", host)
     alpn_raw = (q.get("alpn") or "").strip()
     obfs_type = (q.get("obfs") or "").strip()
     obfs_pass = (q.get("obfs-password") or "").strip()
@@ -253,7 +329,9 @@ def parse_hysteria2_uri(
         return None
 
     tag = sanitize_tag(parsed.fragment, f"hy2-{host}-{port}")
-    tls_cfg: Dict[str, Any] = {"enabled": True, "server_name": sni}
+    tls_cfg: Dict[str, Any] = {"enabled": True}
+    if sni:
+        tls_cfg["server_name"] = sni
     if alpn_raw:
         alpn_list = [item.strip() for item in alpn_raw.split(",") if item.strip()]
         if alpn_list:
@@ -276,7 +354,10 @@ def parse_hysteria2_uri(
 
 
 def parse_trojan_uri(
-    uri: str, allow_insecure: bool, stats: Dict[str, int]
+    uri: str,
+    allow_insecure: bool,
+    stats: Dict[str, int],
+    allow_pinned_tls_compat: bool = True,
 ) -> Optional[Dict[str, Any]]:
     try:
         parsed = urllib.parse.urlsplit(uri)
@@ -302,23 +383,38 @@ def parse_trojan_uri(
         return None
 
     q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
-    sni = (q.get("sni") or q.get("peer") or host).strip()
-    fp = (q.get("fp") or "").strip()
+    sni = _resolve_tls_sni(q.get("sni") or q.get("peer") or "", host)
+    fp = _normalize_utls_fingerprint(q.get("fp") or "")
     alpn_raw = (q.get("alpn") or "").strip()
     net_type = (q.get("type") or "tcp").strip().lower()
-    insecure_flag = is_truthy(q.get("allowInsecure")) or is_truthy(q.get("insecure"))
-    if insecure_flag and not allow_insecure:
-        stats["skipped_insecure"] += 1
-        return None
+    pcs = (q.get("pcs") or q.get("pinnedPeerCertSha256") or "").strip()
+    vcn = (q.get("vcn") or q.get("verifyPeerCertByName") or "").strip()
+    raw_insecure = is_truthy(q.get("allowInsecure")) or is_truthy(q.get("insecure"))
+    has_pin_override = bool(pcs or vcn)
+    need_insecure_compat = False
+    if has_pin_override:
+        if allow_pinned_tls_compat or allow_insecure:
+            need_insecure_compat = True
+            stats["pinned_tls_compat"] = stats.get("pinned_tls_compat", 0) + 1
+        else:
+            stats["skipped_insecure"] += 1
+            return None
+    elif raw_insecure:
+        if not allow_insecure:
+            stats["skipped_insecure"] += 1
+            return None
+        need_insecure_compat = True
 
-    tls_cfg: Dict[str, Any] = {"enabled": True, "server_name": sni}
+    tls_cfg: Dict[str, Any] = {"enabled": True}
+    if sni:
+        tls_cfg["server_name"] = sni
     if fp:
         tls_cfg["utls"] = {"enabled": True, "fingerprint": fp}
     if alpn_raw:
         alpn_list = [item.strip() for item in alpn_raw.split(",") if item.strip()]
         if alpn_list:
             tls_cfg["alpn"] = alpn_list
-    if insecure_flag and allow_insecure:
+    if need_insecure_compat:
         tls_cfg["insecure"] = True
 
     outbound: Dict[str, Any] = {
@@ -332,8 +428,7 @@ def parse_trojan_uri(
     }
     if net_type == "ws":
         transport: Dict[str, Any] = {"type": "ws"}
-        if q.get("path"):
-            transport["path"] = q["path"]
+        _apply_ws_early_data(transport, q.get("path") or "", explicit_ed=safe_port(q.get("ed"), 0))
         if q.get("host"):
             transport["headers"] = {"Host": q["host"]}
         outbound["transport"] = transport
@@ -461,8 +556,8 @@ def parse_vmess_uri(
 
     net_type = str(data.get("net") or "tcp").strip().lower()
     tls_val = str(data.get("tls") or "").strip().lower()
-    sni = str(data.get("sni") or data.get("host") or host).strip()
-    fp = str(data.get("fp") or "").strip()
+    sni = _resolve_tls_sni(str(data.get("sni") or data.get("host") or ""), host)
+    fp = _normalize_utls_fingerprint(str(data.get("fp") or ""))
     insecure_flag = is_truthy(str(data.get("allowInsecure") or "")) or is_truthy(str(data.get("insecure") or ""))
     if insecure_flag and not allow_insecure:
         stats["skipped_insecure"] += 1
@@ -479,7 +574,9 @@ def parse_vmess_uri(
         "domain_resolver": "dns-direct",
     }
     if tls_val in {"tls", "1", "true"}:
-        tls_cfg: Dict[str, Any] = {"enabled": True, "server_name": sni}
+        tls_cfg: Dict[str, Any] = {"enabled": True}
+        if sni:
+            tls_cfg["server_name"] = sni
         if fp:
             tls_cfg["utls"] = {"enabled": True, "fingerprint": fp}
         if insecure_flag and allow_insecure:
@@ -488,8 +585,7 @@ def parse_vmess_uri(
 
     if net_type == "ws":
         transport: Dict[str, Any] = {"type": "ws"}
-        if data.get("path"):
-            transport["path"] = str(data["path"])
+        _apply_ws_early_data(transport, str(data.get("path") or ""), explicit_ed=safe_port(str(data.get("ed") or ""), 0))
         if data.get("host"):
             transport["headers"] = {"Host": str(data["host"])}
         outbound["transport"] = transport
@@ -546,7 +642,7 @@ def parse_tuic_uri(
         return None
 
     q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
-    sni = (q.get("sni") or host).strip()
+    sni = _resolve_tls_sni(q.get("sni") or "", host)
     alpn_raw = (q.get("alpn") or "h3").strip()
     cc = (q.get("congestion_control") or "bbr").strip().lower()
     if cc not in {"cubic", "new_reno", "bbr"}:
@@ -561,7 +657,9 @@ def parse_tuic_uri(
         stats["skipped_insecure"] += 1
         return None
 
-    tls_cfg: Dict[str, Any] = {"enabled": True, "server_name": sni}
+    tls_cfg: Dict[str, Any] = {"enabled": True}
+    if sni:
+        tls_cfg["server_name"] = sni
     alpn_list = [item.strip() for item in alpn_raw.split(",") if item.strip()]
     if alpn_list:
         tls_cfg["alpn"] = alpn_list

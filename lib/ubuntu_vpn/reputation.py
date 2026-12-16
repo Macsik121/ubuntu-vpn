@@ -205,6 +205,8 @@ def format_latency_badge(metric: Optional[Dict[str, Any]]) -> str:
     if not isinstance(metric, dict) or ("reachable" not in metric and metric.get("latency_ms") is None):
         return "  n/a  "
     if metric.get("reachable") is False:
+        if metric.get("tcp_reachable") is True and metric.get("probe_stage") == "tcp_only":
+            return "TCP-OK?"
         return "TIMEOUT"
     ms = metric.get("latency_ms")
     if isinstance(ms, (int, float)) and ms > 0:

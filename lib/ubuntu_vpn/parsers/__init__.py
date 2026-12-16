@@ -6,7 +6,7 @@ import base64
 import json
 import re
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ubuntu_vpn.config import is_low_priority_tag
 from ubuntu_vpn.parsers.uris import (
@@ -20,7 +20,10 @@ from ubuntu_vpn.parsers.uris import (
     parse_vmess_uri,
     parse_wireguard_uri,
 )
-from ubuntu_vpn.parsers.xray_json import _convert_xray_outbound_to_singbox
+from ubuntu_vpn.parsers.xray_json import (
+    _convert_xray_outbound_to_singbox,
+    _extract_xray_dialer_proxy,
+)
 from ubuntu_vpn.parsers.singbox_json import _normalize_singbox_outbound
 from ubuntu_vpn.parsers.uris import (  # noqa: F401
     PROXY_URI_SCHEME_RE,
@@ -33,6 +36,75 @@ from ubuntu_vpn.parsers.xray_json import (  # noqa: F401
     XRAY_TLS_PIN_VALUE_KEYS_NORM,
     _has_xray_tls_pin_or_verify_override,
 )
+
+_XRAY_SKIP_PROTOS = {"freedom", "blackhole", "dns", "loopback", ""}
+
+
+def _extract_transport_host(tr: Mapping[str, Any]) -> str:
+    hdrs = tr.get("headers")
+    if isinstance(hdrs, dict):
+        h = hdrs.get("Host") or hdrs.get("host")
+        if h:
+            return str(h).strip().lower()
+    raw_h = tr.get("host")
+    if isinstance(raw_h, list):
+        return ",".join(str(x).strip().lower() for x in raw_h if str(x).strip())
+    if raw_h:
+        return str(raw_h).strip().lower()
+    return ""
+
+
+def _node_connection_signature(node: Mapping[str, Any]) -> Tuple[Any, ...]:
+    """
+    Complete wire-level connection signature for deduplication (prevents collapsing
+    distinct multi-exit nodes sharing an entry relay IP+port+UUID+SNI via different
+    Reality shortId/publicKey, WS/CDN Host headers, flow, uTLS, TLS pinning, or detour chain).
+    """
+    tls = node.get("tls") if isinstance(node.get("tls"), dict) else {}
+    reality = tls.get("reality") if isinstance(tls.get("reality"), dict) else {}
+    utls = tls.get("utls") if isinstance(tls.get("utls"), dict) else {}
+    tr = node.get("transport") if isinstance(node.get("transport"), dict) else {}
+    obfs = node.get("obfs") if isinstance(node.get("obfs"), dict) else {}
+    alpn_raw = tls.get("alpn")
+    alpn_tup = tuple(str(a).strip().lower() for a in alpn_raw) if isinstance(alpn_raw, list) else ()
+    detours = node.get("detour_chain")
+    detour_tup = (
+        tuple(_node_connection_signature(hop) for hop in detours if isinstance(hop, Mapping))
+        if isinstance(detours, list) and detours
+        else ()
+    )
+    return (
+        str(node.get("type") or "").lower(),
+        str(node.get("server") or "").lower(),
+        int(node.get("server_port") or 0),
+        str(
+            node.get("uuid")
+            or node.get("password")
+            or node.get("private_key")
+            or node.get("auth_str")
+            or ""
+        ),
+        str(node.get("flow") or "").lower(),
+        str(node.get("method") or "").lower(),
+        str(node.get("congestion_control") or "").lower(),
+        str(obfs.get("type") or "").lower(),
+        str(obfs.get("password") or ""),
+        bool(tls.get("enabled")),
+        str(tls.get("server_name") or "").lower(),
+        bool(tls.get("insecure")),
+        alpn_tup,
+        str(utls.get("fingerprint") or "").lower(),
+        str(reality.get("public_key") or ""),
+        str(reality.get("short_id") or ""),
+        str(tr.get("type") or "").lower(),
+        str(tr.get("service_name") or ""),
+        str(tr.get("path") or ""),
+        _extract_transport_host(tr),
+        int(tr.get("max_early_data") or 0),
+        str(node.get("peer_public_key") or ""),
+        detour_tup,
+    )
+
 
 def parse_json_subscription_payload(
     raw_bytes: bytes,
@@ -100,50 +172,122 @@ def parse_json_subscription_payload(
         return None
 
     fmt_name = "json"
-    raw_outbounds: List[Tuple[Dict[str, Any], str]] = []
+    candidate_nodes: List[Dict[str, Any]] = []
     for doc in docs:
         doc_remark = str(doc.get("remarks") or doc.get("name") or doc.get("tag") or "").strip()
+        doc_obs = doc.get("outbounds") if isinstance(doc.get("outbounds"), list) else None
+        doc_eps = doc.get("endpoints") if isinstance(doc.get("endpoints"), list) else None
+        is_xray_doc = bool(
+            doc_obs and any(isinstance(item, dict) and "protocol" in item for item in doc_obs)
+        )
+        if is_xray_doc and doc_obs is not None:
+            fmt_name = "xray-json"
+            proxy_obs: List[Dict[str, Any]] = [
+                item
+                for item in doc_obs
+                if isinstance(item, dict)
+                and "protocol" in item
+                and str(item.get("protocol") or "").strip().lower() not in _XRAY_SKIP_PROTOS
+            ]
+            by_xray_tag: Dict[str, Dict[str, Any]] = {}
+            for item in proxy_obs:
+                xtag = str(item.get("tag") or "").strip()
+                if xtag and xtag not in by_xray_tag:
+                    by_xray_tag[xtag] = item
+
+            helper_tags = set()
+            for item in proxy_obs:
+                own_tag = str(item.get("tag") or "").strip()
+                dp = _extract_xray_dialer_proxy(item)
+                if dp and dp in by_xray_tag and dp != own_tag:
+                    helper_tags.add(dp)
+
+            primary_obs = [
+                item for item in proxy_obs if str(item.get("tag") or "").strip() not in helper_tags
+            ]
+            if not primary_obs and proxy_obs:
+                primary_obs = [proxy_obs[0]]
+
+            for item in primary_obs:
+                stats["total_uris"] += 1
+                p_node = _convert_xray_outbound_to_singbox(
+                    item,
+                    doc_remark,
+                    allow_insecure,
+                    stats,
+                    allow_pinned_tls_compat=allow_pinned_tls_compat,
+                )
+                if p_node is None:
+                    continue
+                chain_hops: List[Dict[str, Any]] = []
+                visited = {str(item.get("tag") or "").strip()}
+                cur_dp = _extract_xray_dialer_proxy(item)
+                chain_broken = False
+                while cur_dp and cur_dp in by_xray_tag and len(chain_hops) < 4:
+                    if cur_dp in visited:
+                        break
+                    visited.add(cur_dp)
+                    hop_raw = by_xray_tag[cur_dp]
+                    hop_node = _convert_xray_outbound_to_singbox(
+                        hop_raw,
+                        str(hop_raw.get("tag") or cur_dp),
+                        allow_insecure,
+                        stats,
+                        allow_pinned_tls_compat=allow_pinned_tls_compat,
+                    )
+                    if hop_node is None:
+                        chain_broken = True
+                        break
+                    chain_hops.append(hop_node)
+                    cur_dp = _extract_xray_dialer_proxy(hop_raw)
+                if chain_broken:
+                    continue
+                if chain_hops:
+                    p_node["detour_chain"] = chain_hops
+                candidate_nodes.append(p_node)
+            continue
+
+        raw_outbounds: List[Tuple[Dict[str, Any], str]] = []
         has_ob_or_ep = False
-        if isinstance(doc.get("outbounds"), list):
+        if doc_obs is not None:
             has_ob_or_ep = True
-            for ob in doc["outbounds"]:
+            for ob in doc_obs:
                 if isinstance(ob, dict):
                     raw_outbounds.append((ob, doc_remark))
-        if isinstance(doc.get("endpoints"), list):
+        if doc_eps is not None:
             has_ob_or_ep = True
-            for ep in doc["endpoints"]:
+            for ep in doc_eps:
                 if isinstance(ep, dict):
                     raw_outbounds.append((ep, doc_remark))
         if not has_ob_or_ep and ("protocol" in doc or "type" in doc):
             raw_outbounds.append((doc, doc_remark))
 
+        for ob, remark in raw_outbounds:
+            node: Optional[Dict[str, Any]] = None
+            if "protocol" in ob:
+                fmt_name = "xray-json"
+                if str(ob.get("protocol") or "").lower() in _XRAY_SKIP_PROTOS:
+                    continue
+                stats["total_uris"] += 1
+                node = _convert_xray_outbound_to_singbox(
+                    ob,
+                    remark,
+                    allow_insecure,
+                    stats,
+                    allow_pinned_tls_compat=allow_pinned_tls_compat,
+                )
+            elif "type" in ob:
+                fmt_name = "singbox-json"
+                if str(ob.get("type") or "").lower() in {"selector", "urltest", "direct", "block", "dns", ""}:
+                    continue
+                stats["total_uris"] += 1
+                node = _normalize_singbox_outbound(ob, allow_insecure, stats)
+            if node is not None:
+                candidate_nodes.append(node)
+
     seen_keys = set()
     parsed_nodes: List[Dict[str, Any]] = []
-    for ob, remark in raw_outbounds:
-        node: Optional[Dict[str, Any]] = None
-        if "protocol" in ob:
-            fmt_name = "xray-json"
-            if str(ob.get("protocol") or "").lower() in {"freedom", "blackhole", "dns", "loopback", ""}:
-                continue
-            stats["total_uris"] += 1
-            node = _convert_xray_outbound_to_singbox(
-                ob,
-                remark,
-                allow_insecure,
-                stats,
-                allow_pinned_tls_compat=allow_pinned_tls_compat,
-            )
-        elif "type" in ob:
-            fmt_name = "singbox-json"
-            if str(ob.get("type") or "").lower() in {"selector", "urltest", "direct", "block", "dns", ""}:
-                continue
-            stats["total_uris"] += 1
-            node = _normalize_singbox_outbound(ob, allow_insecure, stats)
-        else:
-            continue
-
-        if node is None:
-            continue
+    for node in candidate_nodes:
         stats["parsed"] += 1
         tag = node["tag"]
         if inc_re and not inc_re.search(tag):
@@ -152,15 +296,7 @@ def parse_json_subscription_payload(
         if exc_re and exc_re.search(tag):
             stats["skipped_filtered"] += 1
             continue
-        dedup_key = (
-            node["type"],
-            node["server"].lower(),
-            node["server_port"],
-            node.get("uuid") or node.get("password") or node.get("private_key") or "",
-            (node.get("tls") or {}).get("server_name", ""),
-            (node.get("transport") or {}).get("service_name", ""),
-            (node.get("transport") or {}).get("path", ""),
-        )
+        dedup_key = _node_connection_signature(node)
         if dedup_key in seen_keys:
             stats["skipped_duplicate"] += 1
             continue
@@ -269,6 +405,7 @@ def parse_subscription_uris(
     node_exclude: str = "",
     protocol_order: Optional[List[str]] = None,
     max_nodes: int = 30,
+    allow_pinned_tls_compat: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     stats: Dict[str, int] = {
         "total_uris": len(uris),
@@ -294,11 +431,15 @@ def parse_subscription_uris(
         scheme = uri.split("://", 1)[0].strip().lower()
         node: Optional[Dict[str, Any]] = None
         if scheme == "vless":
-            node = parse_vless_uri(uri, allow_insecure, stats)
+            node = parse_vless_uri(
+                uri, allow_insecure, stats, allow_pinned_tls_compat=allow_pinned_tls_compat
+            )
         elif scheme in {"hysteria2", "hy2"}:
             node = parse_hysteria2_uri(uri, allow_insecure, stats)
         elif scheme == "trojan":
-            node = parse_trojan_uri(uri, allow_insecure, stats)
+            node = parse_trojan_uri(
+                uri, allow_insecure, stats, allow_pinned_tls_compat=allow_pinned_tls_compat
+            )
         elif scheme == "ss":
             node = parse_shadowsocks_uri(uri, allow_insecure, stats)
         elif scheme == "vmess":
@@ -323,15 +464,7 @@ def parse_subscription_uris(
             stats["skipped_filtered"] += 1
             continue
 
-        dedup_key = (
-            node["type"],
-            node["server"].lower(),
-            node["server_port"],
-            node.get("uuid") or node.get("password") or node.get("private_key") or "",
-            (node.get("tls") or {}).get("server_name", ""),
-            (node.get("transport") or {}).get("service_name", ""),
-            (node.get("transport") or {}).get("path", ""),
-        )
+        dedup_key = _node_connection_signature(node)
         if dedup_key in seen_keys:
             stats["skipped_duplicate"] += 1
             continue
@@ -370,6 +503,7 @@ def parse_subscription_payload(
             node_exclude=node_exclude,
             protocol_order=protocol_order,
             max_nodes=max_nodes,
+            allow_pinned_tls_compat=allow_pinned_tls_compat,
         )
         return nodes, stats, uris, "uris"
 

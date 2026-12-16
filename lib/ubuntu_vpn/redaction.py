@@ -36,6 +36,7 @@ _SAFE_PUBLIC_PROBE_URLS = {
     "https://ifconfig.me/ip",
     "https://www.gstatic.com/generate_204",
     "https://cp.cloudflare.com/generate_204",
+    "http://connectivitycheck.gstatic.com/generate_204",
     "https://api64.ipify.org",
     "https://api.ipapi.is/",
     "https://whoerip.com",
@@ -56,7 +57,7 @@ _AUTH_HEADER_REDACT_RE = re.compile(
     r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}"
 )
 _SENSITIVE_KV_REDACT_RE = re.compile(
-    r"(?i)\b(pbk|sid|public_key|publicKey|private_key|privateKey|peer_public_key|"
+    r"(?i)\b(pbk|sid|pcs|public_key|publicKey|private_key|privateKey|peer_public_key|"
     r"pre_shared_key|presharedkey|short_id|shortId|password|passwd|secret|clash_secret|"
     r"token|access_token|auth|x-hwid|hwid|obfs-password|obfs_password|uuid)"
     r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;&|)\]]+)"
@@ -79,6 +80,7 @@ _SENSITIVE_JSON_KEYS_NORM = {
     "shortid",
     "pbk",
     "sid",
+    "pcs",
     "hwid",
     "xhwid",
     "authorization",

@@ -10,7 +10,12 @@ from ubuntu_vpn.config import (
     safe_port,
     sanitize_tag,
 )
-from ubuntu_vpn.parsers.uris import _normalize_utls_fingerprint
+from ubuntu_vpn.parsers.uris import (
+    _apply_ws_early_data,
+    _normalize_utls_fingerprint,
+    _normalize_vless_flow,
+    _resolve_tls_sni,
+)
 
 XRAY_TLS_PIN_VALUE_KEYS_NORM = {
     "pinnedpeercertsha256",
@@ -19,6 +24,8 @@ XRAY_TLS_PIN_VALUE_KEYS_NORM = {
     "verifypeercertbyname",
     "verifypeercertinnames",
     "certificates",
+    "pcs",
+    "vcn",
 }
 
 XRAY_TLS_PIN_BOOL_KEYS_NORM = {
@@ -35,7 +42,7 @@ def _has_xray_tls_pin_or_verify_override(ts: Dict[str, Any]) -> bool:
     override fields, so dropping them causes x509 hostname verification failures on every node.
     """
     for raw_k, val in ts.items():
-        norm_k = str(raw_k).strip().lower().replace("_", "")
+        norm_k = str(raw_k).strip().lower().replace("_", "").replace("-", "")
         if norm_k in XRAY_TLS_PIN_VALUE_KEYS_NORM:
             if isinstance(val, str) and val.strip():
                 return True
@@ -48,6 +55,13 @@ def _has_xray_tls_pin_or_verify_override(ts: Dict[str, Any]) -> bool:
             if is_truthy(val):
                 return True
     return False
+
+
+def _extract_xray_dialer_proxy(ob: Dict[str, Any]) -> str:
+    """Extract Xray `streamSettings.sockopt.dialerProxy` target tag if present."""
+    stream = ob.get("streamSettings") if isinstance(ob.get("streamSettings"), dict) else {}
+    sockopt = stream.get("sockopt") if isinstance(stream.get("sockopt"), dict) else {}
+    return str(sockopt.get("dialerProxy") or sockopt.get("dialer_proxy") or "").strip()
 
 
 def _convert_xray_outbound_to_singbox(
@@ -97,7 +111,7 @@ def _convert_xray_outbound_to_singbox(
             "uuid": uuid,
             "domain_resolver": "dns-direct",
         }
-        flow = str(usr.get("flow") or "").strip()
+        flow = _normalize_vless_flow(str(usr.get("flow") or ""))
         net = str(stream.get("network") or "tcp").strip().lower()
         if flow and net in {"tcp", "raw", ""}:
             outbound["flow"] = flow
@@ -220,8 +234,10 @@ def _convert_xray_outbound_to_singbox(
                 stats["skipped_insecure"] += 1
                 return None
             need_insecure_compat = True
-        sni = str(ts.get("serverName") or host).strip()
-        tls_cfg: Dict[str, Any] = {"enabled": True, "server_name": sni}
+        sni = _resolve_tls_sni(str(ts.get("serverName") or ""), host)
+        tls_cfg: Dict[str, Any] = {"enabled": True}
+        if sni:
+            tls_cfg["server_name"] = sni
         fp = _normalize_utls_fingerprint(str(ts.get("fingerprint") or ""))
         if fp:
             tls_cfg["utls"] = {"enabled": True, "fingerprint": fp}
@@ -243,8 +259,8 @@ def _convert_xray_outbound_to_singbox(
     elif net == "ws":
         ws = stream.get("wsSettings") if isinstance(stream.get("wsSettings"), dict) else {}
         tr = {"type": "ws"}
-        if ws.get("path"):
-            tr["path"] = str(ws["path"])
+        ed_explicit = safe_port(str(ws.get("ed") or ws.get("maxEarlyData") or ""), 0)
+        _apply_ws_early_data(tr, str(ws.get("path") or ""), explicit_ed=ed_explicit)
         hdrs = ws.get("headers") if isinstance(ws.get("headers"), dict) else {}
         ws_host = hdrs.get("Host") or hdrs.get("host") or ws.get("host")
         if ws_host:

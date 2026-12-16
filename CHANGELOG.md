@@ -2,6 +2,21 @@
 
 All notable changes to `ubuntu-vpn` are documented in this file.
 
+## [3.0.1] - 2026-12-16
+
+### Fixed & Improved
+- **Happ `XRAY_JSON` Multi-Hop `sockopt.dialerProxy` Chaining & Full Deduplication Signature:**
+  - Natively translates intra-document Xray `streamSettings.sockopt.dialerProxy` transit chains into helper `sing-box 1.12` `detour` outbounds outside `proxy-select` / `auto-proxy` (fixing foreign exit servers in Happ-only subscriptions that require a domestic transit bridge, and eliminating false `skipped_dup` drops caused by shared transit outbounds).
+  - Expanded wire-level deduplication and `compute_node_id` hashing to include `reality.public_key` (`pbk`), `reality.short_id` (`sid`), `flow`, `transport.type`, `Host` headers, `max_early_data`, `tls.insecure`, `utls.fingerprint`, and `detour_chain` while preserving `node_id` stability across tag renames.
+- **TLS / RFC 6066 Bare-IP SNI & Xray v26 URI Parity:**
+  - Stopped injecting raw IPv4/IPv6 literals into `tls.server_name` (SNI) when `serverName` / `sni` is empty on bare-IP TLS servers.
+  - Added Xray v26 `pcs` / `vcn` pinned-TLS compatibility, `flow` preservation on `type=raw` (`xtls-rprx-vision-udp443` normalization), uTLS `fp=` alias normalization, and WebSocket `/path?ed=2048` Early-Data conversion across `vless://`, `trojan://`, `vmess://`, and `XRAY_JSON`.
+- **Resilient 2-Attempt `preflight` / `urltest`, Exact `sing-box` Error Diagnosis & `TCP-OK?` Badge:**
+  - Entry-hop TCP pre-probe (`2.2–2.5s`, 2 attempts across A-records in `preflight`) absorbs single dropped `TCP SYN` packets; ephemeral `sing-box` uses fast marked UDP DNS (`1.1.1.1` + `8.8.8.8`), retries failed `gstatic.com/generate_204` probes automatically via `cp.cloudflare.com/generate_204`, extracts exact `x509` / `reality` / `H3_NO_ERROR` failure reasons from `sing-box` `stderr`, and distinguishes TCP-alive / L7-blocked nodes as `TCP-OK?` instead of `TIMEOUT`.
+- **Manual `sudo vpn-ctl select <num|tag> --force`, 2-Step Post-Switch Verification & Watchdog Anti-Flapping:**
+  - Added `--force` (`--no-preflight`) and `VPN_SELECT_SOFT_PREFLIGHT=0|1` to switch to nodes blocking synthetic `generate_204` while still enforcing `sing-box check -c` and daemon liveness (`select direct --force` remains blocked); upgraded post-switch `probe-egress` to a 2-attempt 3-endpoint parallel check and always resets `/run/devinfra-vpn/state` to `UP` on successful switch.
+  - Hardened `vpn-watchdog.sh` to skip checks via non-blocking `flock` while `ctl.lock` is held, require `FAIL_STREAK >= 2` before flipping `UP` to `DEGRADED_NO_EGRESS`, and send `"Connection Restored"` desktop popups only after an actual sustained-outage alert (`FAIL_STREAK >= 4`) was sent.
+
 ## [3.0.0] - 2026-12-15
 
 ### Added

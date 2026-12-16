@@ -37,6 +37,7 @@ BYPASS_HELPER="${HOST_VPN_LIB_DIR}/vpn-emergency-bypass.sh"
 FAIL_STREAK=0
 LAST_ALERT_TS=0
 WAS_DEGRADED=0
+OUTAGE_ALERT_SENT=0
 
 log() {
     printf '[%s] [host-vpn-watchdog] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
@@ -130,6 +131,7 @@ send_rate_limited_alert() {
     local title="$1" body="$2" urgency="${3:-critical}"
     local now
     now="$(date +%s)"
+    OUTAGE_ALERT_SENT=1
     if (( now - LAST_ALERT_TS >= NOTIFY_COOLDOWN )); then
         LAST_ALERT_TS="$now"
         notify_desktop_user "$title" "$body" "$urgency" 15000
@@ -137,6 +139,14 @@ send_rate_limited_alert() {
 }
 
 run_once() {
+    # Skip health probe gracefully while vpn-ctl / updater holds exclusive ctl.lock
+    # (prevents false DEGRADED_NO_EGRESS writes mid-switch or mid-restart).
+    if command -v flock >/dev/null 2>&1 && [[ -e "${RUN_VPN_DIR}/ctl.lock" ]]; then
+        if ! ( exec 9<"${RUN_VPN_DIR}/ctl.lock" && flock -n -s 9 ) 2>/dev/null; then
+            return 0
+        fi
+    fi
+
     local mode
     mode="$(read_mode)"
 
@@ -145,6 +155,7 @@ run_once() {
             write_state "DIRECT"
             FAIL_STREAK=0
             WAS_DEGRADED=0
+            OUTAGE_ALERT_SENT=0
             return 0
             ;;
         proxy)
@@ -168,13 +179,16 @@ run_once() {
         write_state "UP"
         if [[ "$WAS_DEGRADED" -eq 1 ]]; then
             log "VPN tunnel recovered (L7 HTTPS verified)."
-            notify_desktop_user \
-                "host-vpn: Connection Restored" \
-                "Encrypted VPN tunnel is UP and verified." \
-                "normal" 6000
+            if [[ "$OUTAGE_ALERT_SENT" -eq 1 ]]; then
+                notify_desktop_user \
+                    "host-vpn: Connection Restored" \
+                    "Encrypted VPN tunnel is UP and verified." \
+                    "normal" 6000
+            fi
         fi
         FAIL_STREAK=0
         WAS_DEGRADED=0
+        OUTAGE_ALERT_SENT=0
         return 0
     fi
 
@@ -184,7 +198,7 @@ run_once() {
 
     if [[ "$sb_up" -eq 0 || "$tun_up" -eq 0 ]]; then
         write_state "$([[ "$mode" == "strict" ]] && echo DOWN_STRICT || echo DOWN_FALLBACK)"
-    else
+    elif [[ "$FAIL_STREAK" -ge 2 || ! -f "${RUN_VPN_DIR}/state" ]]; then
         write_state "DEGRADED_NO_EGRESS"
     fi
 

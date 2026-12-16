@@ -33,7 +33,13 @@ from ubuntu_vpn.reputation import (
     upsert_ip_reputation_cache,
 )
 
-INTERNAL_CATALOG_NODE_KEYS: Tuple[str, ...] = ("source", "node_id", "raw_tag", "source_profile")
+INTERNAL_CATALOG_NODE_KEYS: Tuple[str, ...] = (
+    "source",
+    "node_id",
+    "raw_tag",
+    "source_profile",
+    "detour_chain",
+)
 
 
 def strip_internal_node_fields(node: Mapping[str, Any]) -> Dict[str, Any]:
@@ -44,13 +50,39 @@ def strip_internal_node_fields(node: Mapping[str, Any]) -> Dict[str, Any]:
     return cleaned
 
 
-def compute_node_id(node: Mapping[str, Any], default_source: str = "default") -> str:
+def materialize_node_with_detours(
+    node: Mapping[str, Any],
+    detour_prefix: str,
+    upstream_tag: str = "",
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """
-    Deterministic 12-hex-char SHA-256 node identifier derived strictly from
-    (source, proto, server, port, credential, sni, transport_type, path_or_service).
-    Invariant to display-tag renames and disambiguation prefixes.
+    Strip internal metadata from `node` and expand any internal `detour_chain` hops
+    (from Xray `sockopt.dialerProxy`) into standalone helper sing-box outbounds with
+    deterministic tags `<detour_prefix>_0`, `<detour_prefix>_1`, ...
+    Helper outbounds must be placed in `cfg["outbounds"]` outside `proxy-select`/`auto-proxy`.
     """
-    source = str(node.get("source") or default_source).strip().lower() or "default"
+    primary_ob = strip_internal_node_fields(node)
+    raw_chain = node.get("detour_chain")
+    helper_obs: List[Dict[str, Any]] = []
+    if isinstance(raw_chain, list) and raw_chain:
+        valid_hops = [strip_internal_node_fields(h) for h in raw_chain if isinstance(h, Mapping)]
+        if valid_hops:
+            for h_idx, hop_ob in enumerate(valid_hops):
+                hop_ob["tag"] = f"{detour_prefix}_{h_idx}"
+                helper_obs.append(hop_ob)
+            primary_ob["detour"] = helper_obs[0]["tag"]
+            for h_idx in range(len(helper_obs) - 1):
+                helper_obs[h_idx]["detour"] = helper_obs[h_idx + 1]["tag"]
+            if upstream_tag:
+                helper_obs[-1]["detour"] = upstream_tag
+            return primary_ob, helper_obs
+
+    if upstream_tag:
+        primary_ob["detour"] = upstream_tag
+    return primary_ob, helper_obs
+
+
+def _node_endpoint_hash_material(node: Mapping[str, Any]) -> str:
     proto = str(node.get("type") or "").strip().lower()
     server = str(node.get("server") or "").strip().lower()
     port = int(node.get("server_port") or 0)
@@ -61,12 +93,45 @@ def compute_node_id(node: Mapping[str, Any], default_source: str = "default") ->
         or node.get("auth_str")
         or ""
     )
+    flow = str(node.get("flow") or "").strip().lower()
     tls_cfg = node.get("tls") if isinstance(node.get("tls"), dict) else {}
+    reality_cfg = tls_cfg.get("reality") if isinstance(tls_cfg.get("reality"), dict) else {}
+    utls_cfg = tls_cfg.get("utls") if isinstance(tls_cfg.get("utls"), dict) else {}
     sni = str(tls_cfg.get("server_name") or "").strip().lower()
+    pbk = str(reality_cfg.get("public_key") or "").strip()
+    sid = str(reality_cfg.get("short_id") or "").strip()
+    insec = "1" if tls_cfg.get("insecure") else ""
+    fp = str(utls_cfg.get("fingerprint") or "").strip().lower()
     tr_cfg = node.get("transport") if isinstance(node.get("transport"), dict) else {}
     tr_type = str(tr_cfg.get("type") or "").strip().lower()
     path = str(tr_cfg.get("path") or tr_cfg.get("service_name") or "").strip()
-    raw_key = "\x1f".join((source, proto, server, str(port), credential, sni, tr_type, path))
+    tr_host = ""
+    if isinstance(tr_cfg.get("headers"), dict):
+        tr_host = str(tr_cfg["headers"].get("Host") or tr_cfg["headers"].get("host") or "").strip().lower()
+    elif isinstance(tr_cfg.get("host"), list):
+        tr_host = ",".join(str(x).strip().lower() for x in tr_cfg["host"] if str(x).strip())
+    elif tr_cfg.get("host"):
+        tr_host = str(tr_cfg["host"]).strip().lower()
+    ed = str(int(tr_cfg.get("max_early_data") or 0)) if tr_cfg.get("max_early_data") else ""
+    detours = node.get("detour_chain")
+    detour_part = (
+        "|".join(_node_endpoint_hash_material(h) for h in detours if isinstance(h, Mapping))
+        if isinstance(detours, list) and detours
+        else ""
+    )
+    return "\x1e".join(
+        (proto, server, str(port), credential, flow, sni, pbk, sid, insec, fp, tr_type, path, tr_host, ed, detour_part)
+    )
+
+
+def compute_node_id(node: Mapping[str, Any], default_source: str = "default") -> str:
+    """
+    Deterministic 12-hex-char SHA-256 node identifier derived strictly from
+    connection/routing fields (source, proto, server, port, credential, flow, TLS/Reality,
+    transport, detour_chain). Invariant to display-tag renames and disambiguation prefixes.
+    """
+    source = str(node.get("source") or default_source).strip().lower() or "default"
+    raw_key = f"{source}\x1f{_node_endpoint_hash_material(node)}"
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
 
 

@@ -130,8 +130,8 @@ ubuntu-vpn/
 | `sudo vpn-ctl diag [--fast\|--full] [--no-save] [--out <path>]` | Parallel 7-step diagnostics (`≤ 5s` `--fast` default; `--full` adds parallel `ping -c 4`), `journalctl` tails & redacted snapshots saved to `/var/log/devinfra-vpn/diag/latest/diag-report.txt` |
 | `sudo vpn-ctl logs [sing-box\|updater\|watchdog\|status\|all] [-n N] [-f] [--save]` | View, follow (`-f`), or save redacted `systemd` logs across all 4 VPN units |
 | `sudo vpn-ctl urltest [filter] [--source <name>] [--no-lte] [--clean] [--deep-ip N]` | 2-phase catalog benchmark (TCP+DNS filter → VM-safe ephemeral `sing-box` L7 URLTest + cached IP reputation) |
-| `sudo vpn-ctl list [filter] [--source <name>] [--no-lte] [--clean] [--sort]` | Browse & filter all catalog servers with `[source]`, latency (`ms`/`TIMEOUT`), and VPN/Proxy/Clean IP flags |
-| `sudo vpn-ctl select <num\|tag>` | Zero-downtime TCP+L7 preflight followed by atomic 1-server pin, clean restart, and parallel live exit-IP verification |
+| `sudo vpn-ctl list [filter] [--source <name>] [--no-lte] [--clean] [--sort]` | Browse & filter all catalog servers with `[source]`, latency (`ms`/`TCP-OK?`/`TIMEOUT`), and VPN/Proxy/Clean IP flags |
+| `sudo vpn-ctl select <num\|tag> [--force]` | Zero-downtime TCP+L7 preflight (`gstatic` -> `cloudflare` fallback + `sing-box` stderr diagnosis; `--force` skips synthetic `generate_204`) followed by atomic 1-server pin, clean restart, and 2-step live verification |
 | `sudo vpn-ctl select --best [--no-lte] [--clean] [--source <name>]` | Automatically preflight and switch to the best live server ranked by `CLEAN` IP reputation and latency |
 | `sudo vpn-ctl auto` | Opt in to automatic non-LTE `auto-proxy` urltest pool (`interval: 10m`, `tolerance: 200`) |
 | `sudo vpn-ctl strict` | Enforce fail-closed IPv4 + IPv6 + DNS kill-switch (default) |

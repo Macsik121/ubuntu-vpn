@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 GENERATE_204_URLS = (
     "https://www.gstatic.com/generate_204",
     "https://cp.cloudflare.com/generate_204",
+    "http://connectivitycheck.gstatic.com/generate_204",
 )
 
 
@@ -62,7 +63,7 @@ def _curl_bin() -> str:
 
 
 # ------------------------------------------------------------------------------
-# probe-egress: parallel generate_204 check (4s worst case)
+# probe-egress: two-step parallel generate_204 check (absorbs cold-DNS jitter)
 # ------------------------------------------------------------------------------
 def cmd_probe_egress(_args: List[str]) -> int:
     import concurrent.futures
@@ -72,29 +73,52 @@ def cmd_probe_egress(_args: List[str]) -> int:
     if not curl_bin:
         return 1
 
-    def _probe(u: str) -> bool:
-        try:
-            p = subprocess.run(
-                [curl_bin, "-4", "--noproxy", "*", "-sS", "--connect-timeout", "2", "--max-time", "4",
-                 "-o", "/dev/null", "-w", "%{http_code}", u],
-                capture_output=True,
-                text=True,
-            )
-            return p.stdout.strip() in {"204", "200"}
-        except Exception:
-            return False
+    def _probe_wave(urls: Tuple[str, ...], conn_to: int, max_to: int) -> bool:
+        def _probe(u: str) -> bool:
+            try:
+                p = subprocess.run(
+                    [
+                        curl_bin,
+                        "-4",
+                        "--noproxy",
+                        "*",
+                        "-sS",
+                        "--connect-timeout",
+                        str(conn_to),
+                        "--max-time",
+                        str(max_to),
+                        "-o",
+                        "/dev/null",
+                        "-w",
+                        "%{http_code}",
+                        u,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                return p.stdout.strip() in {"204", "200"}
+            except Exception:
+                return False
 
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-    futs = [pool.submit(_probe, u) for u in GENERATE_204_URLS]
-    ok = False
-    try:
-        for fut in concurrent.futures.as_completed(futs):
-            if fut.result():
-                ok = True
-                break
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-    return 0 if ok else 1
+        if len(urls) <= 2:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        else:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+        futs = [pool.submit(_probe, u) for u in urls]
+        try:
+            for fut in concurrent.futures.as_completed(futs):
+                if fut.result():
+                    return True
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return False
+
+    # Attempt 1: fast parallel HTTPS probe across primary 2 endpoints (~0.2-0.8s on warm/fast nodes)
+    if _probe_wave(GENERATE_204_URLS[:2], 2, 4):
+        return 0
+    # Attempt 2: cold tunnel DNS / high-RTT multi-hop grace retry across all 3 endpoints
+    time.sleep(0.35)
+    return 0 if _probe_wave(GENERATE_204_URLS, 4, 6) else 1
 
 
 # ------------------------------------------------------------------------------

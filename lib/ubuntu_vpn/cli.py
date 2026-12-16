@@ -595,11 +595,13 @@ def preflight_and_activate_node(
     prev_node: str = "",
     skip_validate: bool = False,
     source_filter: str = "",
+    force: bool = False,
 ) -> Tuple[bool, str, str]:
     """
     Single-process zero-downtime preflight + atomic activation:
-      1) Runs TCP+L7 preflight (`preflight_catalog_node`). If the candidate is dead, marks it
-         TIMEOUT in `nodes.metrics.json` and aborts in <= 3.5s with 0ms interruption to active VPN.
+      1) Runs TCP+L7 preflight (`preflight_catalog_node`) unless `force=True` or `skip_validate=True`.
+         If `VPN_SELECT_SOFT_PREFLIGHT=1` is enabled and TCP succeeded (`probe_stage == "tcp_only"`),
+         permits activation even when synthetic `generate_204` is blocked on the exit node.
       2) Immediately activates the verified node in the same Python process (`config.active.json`,
          `selected_node`, `active_node.json`).
     """
@@ -609,10 +611,19 @@ def preflight_and_activate_node(
     if sel.lower() == "direct":
         return False, "", "'direct' is blocked inside proxy-select; use 'sudo vpn-ctl direct'"
 
-    if not skip_validate and sel.lower() != "auto-proxy":
+    if not skip_validate and not force and sel.lower() != "auto-proxy":
         ok_pf, tag_pf, ms_pf, err_pf = preflight_catalog_node(sel, source_filter=source_filter)
         if not ok_pf:
             _ = prev_node
+            if tag_pf and is_truthy(os.environ.get("VPN_SELECT_SOFT_PREFLIGHT", "0")):
+                m_entry = load_node_metrics(STATE_DIR).get(tag_pf) or {}
+                if m_entry.get("tcp_reachable") is True and m_entry.get("probe_stage") == "tcp_only":
+                    sys.stderr.write(
+                        f"[vpn-ctl] Soft-preflight: '{tag_pf}' is TCP-reachable (TCP-OK?); "
+                        "proceeding because VPN_SELECT_SOFT_PREFLIGHT=1...\n"
+                    )
+                    sys.stderr.flush()
+                    return activate_catalog_node(sel, skip_validate=skip_validate, source_filter=source_filter)
             return False, tag_pf or sel, err_pf or "unreachable"
         ms_s = f" ({int(ms_pf)} ms)" if isinstance(ms_pf, (int, float)) and ms_pf > 0 else ""
         if tag_pf:
@@ -676,10 +687,16 @@ def select_best_catalog_node(
             )
         return False, "", "No catalog servers matched --best filter criteria"
 
-    non_timeout = [
-        item for item in candidates if not (isinstance(item[2], dict) and item[2].get("reachable") is False)
+    non_dead = [
+        item
+        for item in candidates
+        if not (
+            isinstance(item[2], dict)
+            and item[2].get("reachable") is False
+            and not (item[2].get("tcp_reachable") is True and item[2].get("probe_stage") == "tcp_only")
+        )
     ]
-    pool = non_timeout if non_timeout else candidates
+    pool = non_dead if non_dead else candidates
 
     def _rank_key(item: Tuple[int, Dict[str, Any], Optional[Dict[str, Any]]]) -> Tuple[int, int, int, int]:
         idx, node, m = item
@@ -693,7 +710,9 @@ def select_best_catalog_node(
                 return (1, ms, low_p, idx)
             return (2, ms, low_p, idx)
         if isinstance(m, dict) and m.get("reachable") is False:
-            return (4, 999999, low_p, idx)
+            if m.get("tcp_reachable") is True and m.get("probe_stage") == "tcp_only":
+                return (4, 999999, low_p, idx)
+            return (5, 999999, low_p, idx)
         return (3, 999999, low_p, idx)
 
     pool.sort(key=_rank_key)
@@ -748,6 +767,13 @@ def main() -> int:
     parser.add_argument("--deep-ip", type=int, default=0, help="Verify true exit IP via tunnel for top N fastest servers")
     parser.add_argument("--preflight", default="", help="Zero-downtime TCP+L7 preflight check for a catalog server")
     parser.add_argument("--activate", default="", help="Activate any server from the full catalog by #index or tag")
+    parser.add_argument(
+        "--force",
+        "--no-preflight",
+        dest="force",
+        action="store_true",
+        help="Skip synthetic generate_204 preflight while still validating sing-box config",
+    )
     parser.add_argument("--select-best", action="store_true", help="Automatically preflight and activate the best live server")
     parser.add_argument("--sync-meta", action="store_true", help="Rebuild non-secret active_node.json from disk")
     parser.add_argument("--record-metric", default="", help="Record live verified metric JSON for a node tag")
@@ -865,12 +891,25 @@ def main() -> int:
             prev_node=prev_n,
             skip_validate=skip_val,
             source_filter=args.source,
+            force=args.force,
         )
         if not ok:
+            m_entry = load_node_metrics(STATE_DIR).get(tag) if tag else None
+            is_tcp_only = bool(
+                isinstance(m_entry, dict)
+                and m_entry.get("tcp_reachable") is True
+                and m_entry.get("probe_stage") == "tcp_only"
+            )
+            badge_note = "TCP-OK?" if is_tcp_only else "TIMEOUT"
             sys.stderr.write(f"[vpn-ctl] REJECTED: '{tag or args.activate}' failed preflight ({err}).\n")
             sys.stderr.write(
-                f"[vpn-ctl] Active server '{prev_n}' kept running untouched (0ms downtime; marked TIMEOUT in catalog).\n"
+                f"[vpn-ctl] Active server '{prev_n}' kept running untouched (0ms downtime; marked {badge_note} in catalog).\n"
             )
+            if is_tcp_only:
+                sys.stderr.write(
+                    f"[vpn-ctl] Hint: TCP port is alive; to switch without synthetic generate_204 check, run: "
+                    f"sudo vpn-ctl select {args.activate} --force\n"
+                )
             return 1
         print(tag)
         return 0

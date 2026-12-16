@@ -834,6 +834,7 @@ cmd_select() {
     local no_lte=0
     local clean_only=0
     local best_mode=0
+    local force_select=0
     local list_flag_seen=0
     local tok
     while [[ $# -gt 0 ]]; do
@@ -842,6 +843,9 @@ cmd_select() {
         case "$tok" in
             --best)
                 best_mode=1
+                ;;
+            --force|--no-preflight)
+                force_select=1
                 ;;
             --no-lte)
                 no_lte=1
@@ -927,10 +931,13 @@ cmd_select() {
         # W3.3: Single-process zero-downtime preflight + atomic activation (eliminates redundant Python cold starts
         # and duplicate nodes.catalog.json loads while rejecting dead servers in <= 3.5s with 0ms VPN downtime).
         used_catalog=1
-        if [[ "${VPN_CTL_SKIP_VERIFY:-0}" != "1" && "${arg,,}" != "auto-proxy" ]]; then
+        if [[ "$force_select" -eq 0 && "${VPN_CTL_SKIP_VERIFY:-0}" != "1" && "${arg,,}" != "auto-proxy" ]]; then
             target="$(VPN_CTL_SKIP_VALIDATE="0" VPN_PREV_NODE="$prev_node" python3 "$UPDATER_BIN" --preflight "$arg" --activate "$arg" "${src_args[@]}")" || exit 1
         else
             target="$(VPN_CTL_SKIP_VALIDATE="${VPN_CTL_SKIP_VERIFY:-0}" python3 "$UPDATER_BIN" --activate "$arg" "${src_args[@]}")" || exit 1
+            if [[ "$force_select" -eq 1 ]]; then
+                echo "[vpn-ctl] Force mode (--force): skipping synthetic generate_204 preflight; validated config for '${target}'." >&2
+            fi
         fi
     else
         # Legacy fallback when nodes.catalog.json does not exist yet
@@ -971,29 +978,48 @@ cmd_select() {
     init_restart_singbox
 
     if [[ "${VPN_CTL_SKIP_VERIFY:-0}" != "1" ]]; then
-        wait_for_clash_api 30 || true
-        if ! probe_live_egress; then
-            echo "[vpn-ctl] WARNING: Node '${target}' failed live L7 HTTPS check; rolling back to '${prev_node}'..." >&2
-            if [[ "$used_catalog" -eq 1 ]]; then
-                VPN_CTL_SKIP_VALIDATE="0" python3 "$UPDATER_BIN" --activate "$prev_node" >/dev/null 2>&1 || true
-            else
-                set_config_default_node "$prev_node" || set_config_default_node "auto-proxy" || true
-                write_file_atomic "${RUN_VPN_DIR}/selected_node" "$prev_node"
+        if [[ "$force_select" -eq 1 ]]; then
+            wait_for_clash_api 15 || true
+            if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" && "${VPN_INIT_BACKEND:-}" != "none" ]] && ! init_is_singbox_running; then
+                echo "[vpn-ctl] ERROR: sing-box failed to stay running on '${target}' (--force); rolling back to '${prev_node}'..." >&2
+                if [[ "$used_catalog" -eq 1 ]]; then
+                    VPN_CTL_SKIP_VALIDATE="0" python3 "$UPDATER_BIN" --activate "$prev_node" >/dev/null 2>&1 || true
+                else
+                    set_config_default_node "$prev_node" || set_config_default_node "auto-proxy" || true
+                    write_file_atomic "${RUN_VPN_DIR}/selected_node" "$prev_node"
+                fi
+                if [[ "$prev_mode" == "direct" ]]; then
+                    cmd_direct >/dev/null 2>&1 || true
+                else
+                    init_restart_singbox || true
+                fi
+                exit 1
             fi
-            if [[ "$prev_mode" == "direct" ]]; then
-                echo "[vpn-ctl] Restoring previous DIRECT mode cleanly..." >&2
-                cmd_direct >/dev/null 2>&1 || true
-            else
-                close_clash_connections
-                clear_singbox_cache
-                flush_host_dns_cache
-                init_restart_singbox || true
+        else
+            wait_for_clash_api 30 || true
+            if ! probe_live_egress; then
+                echo "[vpn-ctl] WARNING: Node '${target}' failed live L7 HTTPS check; rolling back to '${prev_node}'..." >&2
+                if [[ "$used_catalog" -eq 1 ]]; then
+                    VPN_CTL_SKIP_VALIDATE="0" python3 "$UPDATER_BIN" --activate "$prev_node" >/dev/null 2>&1 || true
+                else
+                    set_config_default_node "$prev_node" || set_config_default_node "auto-proxy" || true
+                    write_file_atomic "${RUN_VPN_DIR}/selected_node" "$prev_node"
+                fi
+                if [[ "$prev_mode" == "direct" ]]; then
+                    echo "[vpn-ctl] Restoring previous DIRECT mode cleanly..." >&2
+                    cmd_direct >/dev/null 2>&1 || true
+                else
+                    close_clash_connections
+                    clear_singbox_cache
+                    flush_host_dns_cache
+                    init_restart_singbox || true
+                fi
+                notify_desktop_user \
+                    "host-vpn: Node Rolled Back" \
+                    "Selected node '${target}' failed live check; restored '${prev_node}'." \
+                    "normal" 8000
+                exit 1
             fi
-            notify_desktop_user \
-                "host-vpn: Node Rolled Back" \
-                "Selected node '${target}' failed live check; restored '${prev_node}'." \
-                "normal" 8000
-            exit 1
         fi
         # Measure live L7 latency & explicit exit-IP VPN/Proxy flags IN PARALLEL (~1-1.5s total),
         # persist into nodes.metrics.json, and print BOTH metrics right next to the active server name.
@@ -1004,12 +1030,18 @@ cmd_select() {
             printf '%s' "$live_metric_json" | uvpn_ctl print-live-metric 2>/dev/null || true
         fi
         # Bust status dashboard GeoIP cache asynchronously so CLI returns immediately
-        (curl -fsS --connect-timeout 1 --max-time 4 "${VPN_STATUS_URL}/api/status?refresh=1&bust=1" >/dev/null 2>&1 &) || true
+        if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]]; then
+            (curl -fsS --connect-timeout 1 --max-time 4 "${VPN_STATUS_URL}/api/status?refresh=1&bust=1" </dev/null >/dev/null 2>&1 &) || true
+        fi
     fi
 
-    if [[ "$prev_mode" == "direct" ]]; then
-        write_file_atomic "${RUN_VPN_DIR}/state" "UP"
-    fi
+    local cur_mode_after
+    cur_mode_after="$(read_state_file "${RUN_VPN_DIR}/mode" "strict")"
+    case "$cur_mode_after" in
+        fallback) write_file_atomic "${RUN_VPN_DIR}/state" "FALLBACK" ;;
+        proxy)    write_file_atomic "${RUN_VPN_DIR}/state" "PROXY_ONLY" ;;
+        *)        write_file_atomic "${RUN_VPN_DIR}/state" "UP" ;;
+    esac
     echo "[vpn-ctl] Pinned active node cleanly to '${target}' (auto-failover is $([[ "${VPN_AUTO_FAILOVER:-0}" == "1" ]] && echo ON || echo OFF))."
 }
 

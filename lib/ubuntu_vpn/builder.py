@@ -38,7 +38,7 @@ from ubuntu_vpn.config import (
     tun_cidr_overlaps,
     write_secure_json,
 )
-from ubuntu_vpn.catalog import strip_internal_node_fields
+from ubuntu_vpn.catalog import materialize_node_with_detours
 from ubuntu_vpn.parsers.uris import _node_to_singbox_wireguard_endpoint
 from ubuntu_vpn.sources import load_configured_sources
 
@@ -71,21 +71,32 @@ def build_singbox_config(
     if safe_stack not in VALID_TUN_STACKS:
         safe_stack = DEFAULT_TUN_STACK
 
-    # Copy node dicts & strip internal catalog keys (source, node_id, raw_tag) before sing-box serialization
-    node_outbounds: List[Dict[str, Any]] = [strip_internal_node_fields(n) for n in nodes]
+    # Copy node dicts, strip internal catalog keys, and materialize any Xray dialerProxy
+    # detour chains outside proxy-select / auto-proxy before sing-box serialization.
     upstream_ob = parse_upstream_proxy(upstream_proxy_url) if upstream_proxy_url.strip() else None
-    if upstream_ob is not None:
-        for n in node_outbounds:
-            n["detour"] = "upstream-proxy"
+    upstream_tag = "upstream-proxy" if upstream_ob is not None else ""
+    node_outbounds: List[Dict[str, Any]] = []
+    helper_detour_outbounds: List[Dict[str, Any]] = []
+    for idx, n in enumerate(nodes):
+        prim_ob, det_obs = materialize_node_with_detours(
+            n,
+            detour_prefix=f"__detour_{idx}",
+            upstream_tag=upstream_tag,
+        )
+        node_outbounds.append(prim_ob)
+        helper_detour_outbounds.extend(det_obs)
 
     node_tags = [n["tag"] for n in node_outbounds]
     wg_endpoints = [
         _node_to_singbox_wireguard_endpoint(n)
-        for n in node_outbounds
+        for n in [*node_outbounds, *helper_detour_outbounds]
         if str(n.get("type") or "").lower() == "wireguard"
     ]
     regular_outbounds = [
         n for n in node_outbounds if str(n.get("type") or "").lower() != "wireguard"
+    ]
+    regular_helper_detours = [
+        n for n in helper_detour_outbounds if str(n.get("type") or "").lower() != "wireguard"
     ]
     # ST-2: preserve previously selected server across periodic subscription refreshes
     chosen_default = (
@@ -112,6 +123,7 @@ def build_singbox_config(
             "interrupt_exist_connections": True,
         },
         *regular_outbounds,
+        *regular_helper_detours,
     ]
     if upstream_ob is not None:
         outbounds.append(upstream_ob)
