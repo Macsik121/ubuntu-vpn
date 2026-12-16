@@ -469,11 +469,88 @@ class TestServerReliabilityV301(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_saturated_wave_timeouts_are_retested_and_step_down_persists_across_batches(self):
+        from ubuntu_vpn import prober
+
+        calls: dict = {}
+        calls_lock = threading.Lock()
+
+        class _SatHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _send(self, code: int, body: bytes) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/proxies":
+                    self._send(200, b'{"proxies":{}}')
+                    return
+                if parsed.path.endswith("/delay"):
+                    alias = parsed.path.split("/")[2]
+                    with calls_lock:
+                        calls[alias] = calls.get(alias, 0) + 1
+                        n = calls[alias]
+                    # First wave is saturated: both primary + Cloudflare fallback time out
+                    if n <= 2:
+                        self._send(504, b'{"message":"timeout"}')
+                        return
+                    self._send(200, b'{"delay": 210}')
+                    return
+                self._send(404, b"{}")
+
+        class _Srv(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+        srv = _Srv(("127.0.0.1", 0), _SatHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_sb = Path(tmp) / "fake-sing-box"
+                fake_sb.write_text("#!/usr/bin/env bash\nexec sleep 30\n", encoding="utf-8")
+                os.chmod(fake_sb, 0o755)
+                nodes = [
+                    {
+                        "type": "vless",
+                        "tag": f"Sat-{i}",
+                        "server": f"188.255.236.{10 + i}",
+                        "server_port": 443,
+                        "uuid": "11111111-1111-4111-8111-111111111111",
+                    }
+                    for i in range(14)
+                ]
+                reported = []
+                state = {"workers": 14}
+                with mock.patch.object(prober, "_pick_free_loopback_port", return_value=port):
+                    res = prober._urltest_batch_via_singbox(
+                        nodes,
+                        sing_box_bin=str(fake_sb),
+                        timeout_ms=1500,
+                        concurrency=14,
+                        progress_cb=lambda t, ms: reported.append((t, ms)),
+                        concurrency_state=state,
+                    )
+            self.assertIsNotNone(res)
+            self.assertTrue(all(v == 210 for v in res.values()), res)
+            self.assertEqual(len(reported), 14, "each node must be reported exactly once")
+            self.assertEqual(state["workers"], 8, "step-down must persist for subsequent batches")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_probe_egress_two_step_retry_and_select_force_mode(self):
         from ubuntu_vpn import catalog, ctl
 
         # 1. Two-attempt probe-egress recovers when cold-DNS wave 1 fails and wave 2 returns 204
-        with tempfile.TemporaryDirectory() as tmp:
+        #    (ignore_cleanup_errors: straggler fake-curl probes may still touch files during rmtree)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             counter_file = Path(tmp) / "calls"
             lock_dir = Path(tmp) / "lk"
             fake_curl = Path(tmp) / "curl"

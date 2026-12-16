@@ -5,6 +5,7 @@ All notable changes to `ubuntu-vpn` are documented in this file.
 ## [3.0.1] - 2026-12-16
 
 ### Fixed & Improved
+- **URLTest VM NAT saturation guard no longer drops healthy servers:** timeouts from a wave that triggered the concurrency step-down (e.g. `14 -> 8`) are re-tested once at the reduced concurrency instead of being persisted as `TIMEOUT` / `TCP-OK?`; the step-down now persists across 40-node batches and the progress line shows the effective concurrency.
 - **Happ `XRAY_JSON` Multi-Hop `sockopt.dialerProxy` Chaining & Full Deduplication Signature:**
   - Natively translates intra-document Xray `streamSettings.sockopt.dialerProxy` transit chains into helper `sing-box 1.12` `detour` outbounds outside `proxy-select` / `auto-proxy` (fixing foreign exit servers in Happ-only subscriptions that require a domestic transit bridge, and eliminating false `skipped_dup` drops caused by shared transit outbounds).
   - Expanded wire-level deduplication and `compute_node_id` hashing to include `reality.public_key` (`pbk`), `reality.short_id` (`sid`), `flow`, `transport.type`, `Host` headers, `max_early_data`, `tls.insecure`, `utls.fingerprint`, and `detour_chain` while preserving `node_id` stability across tag renames.

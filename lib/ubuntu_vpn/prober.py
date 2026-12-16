@@ -232,6 +232,7 @@ def _urltest_batch_via_singbox(
     progress_cb: Optional[Callable[[str, Optional[int]], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     errors_out: Optional[Dict[str, str]] = None,
+    concurrency_state: Optional[Dict[str, int]] = None,
 ) -> Optional[Dict[str, Optional[int]]]:
     """
     Run real end-to-end L7 HTTPS URLTest (`generate_204`) on a batch of nodes using an
@@ -427,37 +428,61 @@ def _urltest_batch_via_singbox(
             return alias, ms_fb
 
         delays: Dict[str, Optional[int]] = {real_tag: None for real_tag in alias_to_real.values()}
-        cur_workers = min(concurrency or get_urltest_concurrency(), max(1, len(aliases)))
+        # Shared concurrency state lets a step-down persist across 40-node batches instead of
+        # re-saturating VM NAT at full concurrency on every new ephemeral sing-box batch.
+        base_workers = concurrency or get_urltest_concurrency()
+        if concurrency_state is not None and concurrency_state.get("workers"):
+            base_workers = min(base_workers, int(concurrency_state["workers"]))
+        cur_workers = min(base_workers, max(1, len(aliases)))
+
+        def _report(rtag: str, ms: Optional[int]) -> None:
+            if callable(progress_cb):
+                try:
+                    progress_cb(rtag, ms)
+                except Exception:
+                    pass
+
+        def _run_wave(wave_aliases: List[str], workers: int) -> List[str]:
+            """Probe a wave; report successes immediately and return failed aliases (unreported)."""
+            failed: List[str] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                futs = {pool.submit(_probe_alias, a): a for a in wave_aliases}
+                for fut in concurrent.futures.as_completed(futs):
+                    try:
+                        alias, ms = fut.result()
+                    except Exception:
+                        alias, ms = futs[fut], None
+                    rtag = alias_to_real[alias]
+                    delays[rtag] = ms
+                    if ms is None:
+                        failed.append(alias)
+                    else:
+                        _report(rtag, ms)
+            return failed
+
         offset = 0
         while offset < len(aliases):
             if cancel_event is not None and cancel_event.is_set():
                 break
             wave = aliases[offset : offset + cur_workers]
             offset += len(wave)
-            wave_timeouts = 0
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(wave)) as pool:
-                futs = [pool.submit(_probe_alias, a) for a in wave]
-                for fut in concurrent.futures.as_completed(futs):
-                    try:
-                        alias, ms = fut.result()
-                    except Exception:
-                        continue
-                    rtag = alias_to_real[alias]
-                    delays[rtag] = ms
-                    if ms is None:
-                        wave_timeouts += 1
-                    if callable(progress_cb):
-                        try:
-                            progress_cb(rtag, ms)
-                        except Exception:
-                            pass
-            next_workers = step_down_concurrency(cur_workers, len(wave), wave_timeouts)
+            failed = _run_wave(wave, len(wave))
+            next_workers = step_down_concurrency(cur_workers, len(wave), len(failed))
             if next_workers < cur_workers:
                 sys.stderr.write(
-                    f"\n[urltest] VM NAT saturation guard: stepping down concurrency {cur_workers} -> {next_workers}\n"
+                    f"\n[urltest] VM NAT saturation guard: stepping down concurrency {cur_workers} -> {next_workers}"
+                    f" (re-testing {len(failed)} servers from the saturated wave)\n"
                 )
                 sys.stderr.flush()
                 cur_workers = next_workers
+                if concurrency_state is not None:
+                    concurrency_state["workers"] = cur_workers
+                # Timeouts from a saturated wave are not trustworthy: re-test them once at the
+                # reduced concurrency so healthy servers are not falsely marked TIMEOUT / TCP-OK?.
+                if failed and not (cancel_event is not None and cancel_event.is_set()):
+                    failed = _run_wave(failed, cur_workers)
+            for alias in failed:
+                _report(alias_to_real[alias], None)
 
         if errors_out is not None:
             time.sleep(0.02)
@@ -903,6 +928,7 @@ def urltest_catalog_nodes(
             # Phase 2/2: Ephemeral no-TUN sing-box L7 URLTest on survivors with VM-safe concurrency (12-16)
             if l7_survivors:
                 vm_concurrency = get_urltest_concurrency()
+                conc_state: Dict[str, int] = {"workers": vm_concurrency}
                 p2_done = 0
                 p2_ok = 0
                 surv_total = len(l7_survivors)
@@ -918,7 +944,7 @@ def urltest_catalog_nodes(
                         tested_tags.add(rtag)
                         done_snap, ok_snap = p2_done, p2_ok
                     _emit_progress(
-                        f"[urltest] Phase 2/2 L7 sing-box (c={vm_concurrency}): {done_snap}/{surv_total} ({ok_snap} reachable)"
+                        f"[urltest] Phase 2/2 L7 sing-box (c={conc_state['workers']}): {done_snap}/{surv_total} ({ok_snap} reachable)"
                     )
 
                 batch_size = 40
@@ -935,6 +961,7 @@ def urltest_catalog_nodes(
                         concurrency=vm_concurrency,
                         progress_cb=_on_l7_progress,
                         cancel_event=cancel_event,
+                        concurrency_state=conc_state,
                     )
                     if res is None:
                         use_singbox = False
@@ -946,7 +973,7 @@ def urltest_catalog_nodes(
                             tested_tags.add(btag)
                 if use_singbox:
                     _emit_progress(
-                        f"[urltest] Phase 2/2 L7 sing-box (c={vm_concurrency}): {p2_done}/{surv_total} ({p2_ok} reachable)",
+                        f"[urltest] Phase 2/2 L7 sing-box (c={conc_state['workers']}): {p2_done}/{surv_total} ({p2_ok} reachable)",
                         newline=True,
                     )
             else:
