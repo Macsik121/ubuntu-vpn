@@ -16,4 +16,9 @@ if [[ "$PHASE" == "post" ]]; then
     if [[ -x "$VPN_CTL_BIN" ]]; then
         VPN_CTL_LOCK_TIMEOUT="${VPN_CTL_LOCK_TIMEOUT:-15}" "$VPN_CTL_BIN" restart >/dev/null 2>&1 || true
     fi
+    # Kick systemd-timesyncd non-blockingly after resume so VirtualBox/VM clock drift
+    # does not linger in long NTP backoff and break REALITY / TLS handshakes.
+    if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl --no-block try-restart systemd-timesyncd.service >/dev/null 2>&1 || true
+    fi
 fi

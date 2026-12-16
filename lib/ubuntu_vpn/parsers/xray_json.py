@@ -94,6 +94,11 @@ def _convert_xray_outbound_to_singbox(
             stats["skipped_invalid"] += 1
             return None
         usr = users[0]
+        encryption = str(usr.get("encryption") or "").strip().lower()
+        if encryption and encryption != "none":
+            stats["skipped_vless_enc"] = stats.get("skipped_vless_enc", 0) + 1
+            stats["skipped_unsupported"] = stats.get("skipped_unsupported", 0) + 1
+            return None
         host = str(srv.get("address") or "").strip()
         port = safe_port(str(srv.get("port") or ""), 0)
         uuid = str(usr.get("id") or "").strip()
@@ -174,6 +179,11 @@ def _convert_xray_outbound_to_singbox(
             stats["skipped_invalid"] += 1
             return None
         usr = users[0]
+        encryption = str(usr.get("encryption") or "").strip().lower()
+        if encryption and encryption != "none":
+            stats["skipped_vless_enc"] = stats.get("skipped_vless_enc", 0) + 1
+            stats["skipped_unsupported"] = stats.get("skipped_unsupported", 0) + 1
+            return None
         host = str(srv.get("address") or "").strip()
         port = safe_port(str(srv.get("port") or ""), 0)
         uuid = str(usr.get("id") or "").strip()
@@ -206,7 +216,7 @@ def _convert_xray_outbound_to_singbox(
             stats["skipped_invalid"] += 1
             return None
         sni = str(rs.get("serverName") or host).strip()
-        fp = _normalize_utls_fingerprint(str(rs.get("fingerprint") or "chrome")) or "chrome"
+        fp = _normalize_utls_fingerprint(str(rs.get("fingerprint") or "chrome"), for_reality=True) or "chrome"
         sid = str(rs.get("shortId") or "").strip()
         reality_cfg: Dict[str, Any] = {"enabled": True, "public_key": pbk}
         if sid:

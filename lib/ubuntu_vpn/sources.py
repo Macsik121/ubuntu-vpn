@@ -667,6 +667,7 @@ def _empty_agg_stats() -> Dict[str, int]:
     return {
         "total_uris": 0,
         "skipped_xhttp": 0,
+        "skipped_vless_enc": 0,
         "skipped_insecure": 0,
         "skipped_ssrf": 0,
         "skipped_invalid": 0,

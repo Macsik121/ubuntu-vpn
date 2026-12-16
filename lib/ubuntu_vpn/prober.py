@@ -115,7 +115,7 @@ def _classify_singbox_stderr_error(stderr_text: str, alias: str = "", require_sc
     if "x509: certificate is valid for" in low or "x509:" in low:
         return "TLS x509: certificate hostname/SAN verification failed"
     if "reality verification failed" in low or "bad reality" in low:
-        return "Reality handshake/verification failed (check pbk/sid/SNI)"
+        return "Reality verification failed (Xray v26.9.8+ X25519MLKEM768 / clock skew / key mismatch)"
     if "h3_no_error" in low:
         return "QUIC H3_NO_ERROR: connection closed by remote server"
     if "connection refused" in low:
@@ -124,8 +124,16 @@ def _classify_singbox_stderr_error(stderr_text: str, alias: str = "", require_sc
         return "Connection reset by peer (DPI or upstream reject)"
     if "network is unreachable" in low or "no route to host" in low:
         return "Network/route unreachable"
-    if "handshake failure" in low or "tls: alert" in low or "remote error: tls" in low:
+    if (
+        "handshake failure" in low
+        or "tls: alert" in low
+        or "remote error: tls" in low
+        or "tls: first record" in low
+        or "oversized record" in low
+    ):
         return "TLS handshake rejected by remote server"
+    if "unexpected eof" in low or ": eof" in low:
+        return "TLS/proxy handshake EOF (server closed connection)"
     if "i/o timeout" in low or "context deadline exceeded" in low:
         return "Upstream proxy dial/handshake i/o timeout"
     return ""
@@ -314,6 +322,34 @@ def _urltest_batch_via_singbox(
         outbounds.append(upstream_ob)
     outbounds.append({"type": "direct", "tag": "direct", "routing_mark": DEFAULT_FWMARK})
 
+    diag_mixed_port = 0
+    if len(aliases) == 1 and errors_out is not None:
+        cand_port = _pick_free_loopback_port()
+        if cand_port and cand_port != clash_port:
+            diag_mixed_port = cand_port
+
+    inbounds: List[Dict[str, Any]] = []
+    route_rules: List[Dict[str, Any]] = []
+    if diag_mixed_port > 0:
+        inbounds.append(
+            {
+                "type": "mixed",
+                "tag": "diag-mixed-in",
+                "listen": "127.0.0.1",
+                "listen_port": diag_mixed_port,
+            }
+        )
+        route_rules.append({"inbound": "diag-mixed-in", "outbound": aliases[0]})
+
+    route_cfg: Dict[str, Any] = {
+        "auto_detect_interface": True,
+        "default_mark": DEFAULT_FWMARK,
+        "default_domain_resolver": "dns-direct",
+        "final": "direct",
+    }
+    if route_rules:
+        route_cfg["rules"] = route_rules
+
     cfg: Dict[str, Any] = {
         "log": {"level": "warn" if errors_out is not None else "error"},
         "dns": {
@@ -334,14 +370,9 @@ def _urltest_batch_via_singbox(
             "final": "dns-direct",
             "strategy": "ipv4_only",
         },
-        "inbounds": [],
+        "inbounds": inbounds,
         "outbounds": outbounds,
-        "route": {
-            "auto_detect_interface": True,
-            "default_mark": DEFAULT_FWMARK,
-            "default_domain_resolver": "dns-direct",
-            "final": "direct",
-        },
+        "route": route_cfg,
         "experimental": {
             "clash_api": {
                 "external_controller": f"127.0.0.1:{clash_port}",
@@ -352,7 +383,8 @@ def _urltest_batch_via_singbox(
     if wg_ep_obs:
         cfg["endpoints"] = wg_ep_obs
 
-    tmp_cfg = os.path.join(RUN_VPN_DIR if os.path.isdir(RUN_VPN_DIR) else "/tmp", f"urltest.{os.getpid()}.{clash_port}.json")
+    tmp_dir = RUN_VPN_DIR if (os.path.isdir(RUN_VPN_DIR) and os.access(RUN_VPN_DIR, os.W_OK)) else "/tmp"
+    tmp_cfg = os.path.join(tmp_dir, f"urltest.{os.getpid()}.{clash_port}.json")
     proc: Optional[subprocess.Popen[bytes]] = None
     stderr_thread: Optional[threading.Thread] = None
     stderr_lines: List[str] = []
@@ -494,6 +526,30 @@ def _urltest_batch_via_singbox(
             time.sleep(0.02)
             with stderr_lock:
                 captured_err = "".join(stderr_lines)
+            # In sing-box 1.12.8, Clash API `/proxies/{alias}/delay` suppresses outbound dial errors
+            # from stderr and returns a generic HTTP 503. For single-node preflight failures, run one
+            # quick diagnostic dial via `diag-mixed-in` so sing-box logs the real TLS/Reality error.
+            if (
+                diag_mixed_port > 0
+                and len(aliases) == 1
+                and delays.get(alias_to_real[aliases[0]]) is None
+                and not (cancel_event is not None and cancel_event.is_set())
+                and not _classify_singbox_stderr_error(captured_err, alias=aliases[0], require_scope=False)
+            ):
+                diag_opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"https": f"http://127.0.0.1:{diag_mixed_port}"})
+                )
+                try:
+                    with diag_opener.open(
+                        "https://www.gstatic.com/generate_204",
+                        timeout=min(2.5, max(1.2, timeout_ms / 1000.0)),
+                    ):
+                        pass
+                except Exception:
+                    pass
+                time.sleep(0.05)
+                with stderr_lock:
+                    captured_err = "".join(stderr_lines)
             if captured_err:
                 for alias, rtag in alias_to_real.items():
                     if delays.get(rtag) is None:
@@ -586,7 +642,8 @@ def _probe_exit_ip_via_temp_singbox(
             "final": node_copy["tag"],
         },
     }
-    tmp_cfg = os.path.join(RUN_VPN_DIR if os.path.isdir(RUN_VPN_DIR) else "/tmp", f"deepip.{os.getpid()}.{mixed_port}.json")
+    tmp_dir = RUN_VPN_DIR if (os.path.isdir(RUN_VPN_DIR) and os.access(RUN_VPN_DIR, os.W_OK)) else "/tmp"
+    tmp_cfg = os.path.join(tmp_dir, f"deepip.{os.getpid()}.{mixed_port}.json")
     proc: Optional[subprocess.Popen[bytes]] = None
     curl_bin = shutil.which("curl")
     if not curl_bin:

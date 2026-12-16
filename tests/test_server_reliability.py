@@ -728,6 +728,313 @@ echo "STATE_FINAL=$(cat "{run_dir}/state")"
             self.assertEqual(len(notifies), 2, f"Expected [Down alert, Restored alert], got {notifies}")
             self.assertIn("Connection Restored", notifies[1])
 
+    def test_vless_non_none_encryption_rejected_across_parsers_and_reality_utls_sanitized(self):
+        from ubuntu_vpn import builder, parsers, sources
+
+        # 1. XRAY_JSON: mlkem768x25519plus VLESS encryption skipped; encryption=none kept;
+        #    REALITY with fp=android/360 sanitized to chrome for TLS 1.3 compatibility.
+        xray_docs = [
+            {
+                "remarks": "PQ-VLESS-TLS",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [
+                                {
+                                    "address": "pq-tls.example.net",
+                                    "port": 443,
+                                    "users": [
+                                        {
+                                            "id": "11111111-1111-4111-8111-111111111111",
+                                            "encryption": "mlkem768x25519plus.native.0rtt.testtoken",
+                                            "flow": "xtls-rprx-vision",
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                        "streamSettings": {
+                            "network": "tcp",
+                            "security": "tls",
+                            "tlsSettings": {"serverName": "pq-tls.example.net"},
+                        },
+                    }
+                ],
+            },
+            {
+                "remarks": "Reality-Android-FP",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [
+                                {
+                                    "address": "real-ok.example.net",
+                                    "port": 443,
+                                    "users": [
+                                        {
+                                            "id": "22222222-2222-4222-8222-222222222222",
+                                            "encryption": "none",
+                                            "flow": "xtls-rprx-vision",
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                        "streamSettings": {
+                            "network": "tcp",
+                            "security": "reality",
+                            "realitySettings": {
+                                "serverName": "www.microsoft.com",
+                                "fingerprint": "android",
+                                "publicKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+                                "shortId": "01020304",
+                            },
+                        },
+                    }
+                ],
+            },
+        ]
+        x_nodes, x_stats, _, x_fmt = parsers.parse_subscription_payload(
+            json.dumps(xray_docs).encode("utf-8"),
+            allow_insecure=False,
+            max_nodes=0,
+        )
+        self.assertEqual(x_fmt, "xray-json")
+        self.assertEqual(len(x_nodes), 1, f"Expected PQ VLESS skipped, got {x_nodes} stats={x_stats}")
+        self.assertEqual(x_stats.get("skipped_vless_enc"), 1)
+        self.assertEqual(x_stats.get("skipped_unsupported"), 1)
+        self.assertEqual(x_nodes[0]["tls"]["utls"]["fingerprint"], "chrome")
+
+        # 2. vless:// URI: non-none encryption skipped, fp=360 on REALITY sanitized to chrome
+        uris = [
+            "vless://33333333-3333-4333-8333-333333333333@pq-uri.example.net:443"
+            "?encryption=mlkem768x25519plus.native.0rtt.abc&security=tls&sni=pq-uri.example.net#PQ-URI",
+            "vless://44444444-4444-4444-8444-444444444444@real-uri.example.net:443"
+            "?encryption=none&security=reality&sni=www.microsoft.com&fp=360"
+            "&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&sid=aabbccdd#Real-360",
+        ]
+        u_nodes, u_stats, _, _ = parsers.parse_subscription_payload(
+            ("\n".join(uris) + "\n").encode("utf-8"),
+            allow_insecure=False,
+            max_nodes=0,
+        )
+        self.assertEqual(len(u_nodes), 1, f"Expected PQ URI skipped, got {u_nodes} stats={u_stats}")
+        self.assertEqual(u_stats.get("skipped_vless_enc"), 1)
+        self.assertEqual(u_stats.get("skipped_unsupported"), 1)
+        self.assertEqual(u_nodes[0]["tls"]["utls"]["fingerprint"], "chrome")
+
+        # 3. Native sing-box JSON: non-none encryption skipped, explicit encryption="none" stripped
+        sb_sub = {
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "SB-PQ",
+                    "server": "sb-pq.example.net",
+                    "server_port": 443,
+                    "uuid": "55555555-5555-4555-8555-555555555555",
+                    "encryption": "mlkem768x25519plus.native.0rtt.xyz",
+                },
+                {
+                    "type": "vless",
+                    "tag": "SB-None",
+                    "server": "sb-none.example.net",
+                    "server_port": 443,
+                    "uuid": "66666666-6666-4666-8666-666666666666",
+                    "encryption": "none",
+                },
+            ]
+        }
+        sb_nodes, sb_stats, _, sb_fmt = parsers.parse_subscription_payload(
+            json.dumps(sb_sub).encode("utf-8"),
+            allow_insecure=False,
+            max_nodes=0,
+        )
+        self.assertEqual(sb_fmt, "singbox-json")
+        self.assertEqual(len(sb_nodes), 1)
+        self.assertEqual(sb_stats.get("skipped_vless_enc"), 1)
+        self.assertNotIn("encryption", sb_nodes[0])
+        self.assertIn("skipped_vless_enc", sources._empty_agg_stats())
+
+        sb_bin = find_singbox_binary()
+        if sb_bin:
+            cfg = builder.build_singbox_config([*x_nodes, *u_nodes, *sb_nodes], clash_secret="pq-filter-sec")
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+                json.dump(cfg, tf)
+                tf_path = tf.name
+            try:
+                chk = subprocess.run([sb_bin, "check", "-c", tf_path], capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, f"sing-box check failed: {chk.stderr or chk.stdout}")
+            finally:
+                os.unlink(tf_path)
+
+    def test_preflight_mixed_inbound_extracts_real_singbox_error_after_clash_503(self):
+        import socket as _socket
+
+        from ubuntu_vpn import catalog, prober
+
+        # 1. Updated classifier strings for Reality Xray v26.9.8+ and handshake EOF
+        real_msg = prober._classify_singbox_stderr_error(
+            "ERROR[0002] outbound/vless[n0]: reality verification failed"
+        )
+        self.assertIn("X25519MLKEM768", real_msg)
+        self.assertIn("clock skew", real_msg)
+        eof_msg = prober._classify_singbox_stderr_error(
+            "ERROR[0003] connection: open connection to www.gstatic.com:443 using outbound/vless[n0]: unexpected EOF"
+        )
+        self.assertIn("EOF", eof_msg)
+
+        # 2. Real sing-box 1.12.8 test: Clash API /proxies/n0/delay returns generic 503 with empty stderr;
+        #    diag-mixed-in fallback triggers a real outbound dial so stderr reveals the exact error.
+        sb_bin = find_singbox_binary()
+        if not sb_bin:
+            return
+
+        srv_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        srv_sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_port = srv_sock.getsockname()[1]
+        srv_sock.listen(16)
+        stop_ev = threading.Event()
+
+        def _reject_loop():
+            srv_sock.settimeout(0.2)
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except _socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    # Send plain HTTP instead of TLS ServerHello to trigger an immediate TLS error
+                    conn.settimeout(0.5)
+                    try:
+                        conn.recv(512)
+                    except OSError:
+                        pass
+                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        th = threading.Thread(target=_reject_loop, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                node = {
+                    "type": "vless",
+                    "tag": "Bad-TLS-Node",
+                    "server": "127.0.0.1",
+                    "server_port": srv_port,
+                    "uuid": "11111111-1111-4111-8111-111111111111",
+                    "tls": {
+                        "enabled": True,
+                        "server_name": "example.com",
+                        "utls": {"enabled": True, "fingerprint": "chrome"},
+                    },
+                }
+                catalog.save_node_catalog([node], state_dir=tmp)
+                with (
+                    mock.patch.object(prober, "SING_BOX_BIN", sb_bin),
+                    mock.patch.object(prober, "DEFAULT_FWMARK", 0),
+                    mock.patch.object(prober, "STATE_DIR", tmp),
+                    mock.patch.object(prober, "RUN_VPN_DIR", tmp),
+                    mock.patch.object(catalog, "STATE_DIR", tmp),
+                    mock.patch.object(catalog, "RUN_VPN_DIR", tmp),
+                    mock.patch.object(prober, "_probe_single_node", return_value=(True, 1.0)),
+                    mock.patch.object(prober, "_resolve_node_host_ip", return_value=("Bad-TLS-Node", "127.0.0.1")),
+                ):
+                    ok, tag, ms, err = prober.preflight_catalog_node("1", timeout_ms=2000)
+                self.assertFalse(ok)
+                self.assertEqual(tag, "Bad-TLS-Node")
+                self.assertIsNone(ms)
+                self.assertIn(
+                    "TLS handshake rejected",
+                    err,
+                    f"Expected real TLS handshake error via diag-mixed-in, got: {err!r}",
+                )
+        finally:
+            stop_ev.set()
+            srv_sock.close()
+            th.join(timeout=2)
+
+    def test_vpn_ctl_list_nonroot_inaccessible_state_dir_and_sleep_hook_ntp(self):
+        ctl_sh = str(ROOT / "lib" / "vpn-ctl.sh")
+        sleep_hook = str(ROOT / "hooks" / "devinfra-vpn-sleep")
+
+        # 1. Inaccessible STATE_DIR (simulating 0700 root:root) must report clear root requirement
+        #    instead of misleading "Clash API secret not readable" for both `list` and `list --clean`.
+        if os.geteuid() != 0:
+            with tempfile.TemporaryDirectory() as tmp:
+                etc_dir = Path(tmp) / "etc"
+                state_dir = Path(tmp) / "state"
+                run_dir = Path(tmp) / "run"
+                for d in (etc_dir, state_dir, run_dir):
+                    d.mkdir()
+                os.chmod(state_dir, 0o000)
+                try:
+                    env = os.environ.copy()
+                    env.update(
+                        {
+                            "HOST_VPN_ETC_DIR": str(etc_dir),
+                            "HOST_VPN_STATE_DIR": str(state_dir),
+                            "HOST_VPN_RUN_DIR": str(run_dir),
+                            "HOST_VPN_ENV_FILE": str(etc_dir / "missing.env"),
+                        }
+                    )
+                    for args in (["list"], ["list", "--clean"]):
+                        res = subprocess.run(["bash", ctl_sh, *args], env=env, capture_output=True, text=True)
+                        self.assertNotEqual(res.returncode, 0)
+                        combined = res.stderr + res.stdout
+                        self.assertIn("requires root", combined)
+                        self.assertIn("sudo vpn-ctl list", combined)
+                        self.assertNotIn("Clash API secret not readable", combined)
+                        if "--clean" in args:
+                            self.assertIn("--clean", combined)
+                finally:
+                    os.chmod(state_dir, 0o700)
+
+        # 2. Sleep hook (post) triggers non-blocking systemd-timesyncd restart after vpn-ctl restart
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            mock_bin = Path(tmp) / "bin"
+            run_dir.mkdir()
+            mock_bin.mkdir()
+            (run_dir / "mode").write_text("strict\n", encoding="utf-8")
+            calls_log = Path(tmp) / "calls.log"
+            fake_ctl = mock_bin / "vpn-ctl"
+            fake_ctl.write_text(f'#!/usr/bin/env bash\necho "vpn-ctl $*" >> "{calls_log}"\n', encoding="utf-8")
+            os.chmod(fake_ctl, 0o755)
+            fake_sc = mock_bin / "systemctl"
+            fake_sc.write_text(f'#!/usr/bin/env bash\necho "systemctl $*" >> "{calls_log}"\n', encoding="utf-8")
+            os.chmod(fake_sc, 0o755)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOST_VPN_RUN_DIR": str(run_dir),
+                    "VPN_CTL_BIN": str(fake_ctl),
+                    "VPN_ADAPTER_DRY_RUN": "0",
+                    "PATH": f"{mock_bin}:{env.get('PATH', '')}",
+                }
+            )
+            res = subprocess.run(["bash", sleep_hook, "post", "suspend"], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            lines = calls_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[0], "vpn-ctl restart")
+            self.assertTrue(
+                any("try-restart" in ln and "systemd-timesyncd.service" in ln and "--no-block" in ln for ln in lines[1:]),
+                f"Expected non-blocking systemd-timesyncd try-restart after vpn-ctl restart, got {lines}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

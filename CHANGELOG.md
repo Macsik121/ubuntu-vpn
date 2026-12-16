@@ -2,6 +2,21 @@
 
 All notable changes to `ubuntu-vpn` are documented in this file.
 
+## [3.0.2] - 2026-12-16
+
+### Fixed & Improved
+- **Filter Unsupported Xray VLESS Native Encryption (`mlkem768x255...`) & Sanitize REALITY uTLS:**
+  - Rejects `vless` outbounds with non-empty `encryption != "none"` (e.g. Xray v25.8+ `mlkem768x25519plus...`, unsupported by pinned `sing-box 1.12.8`) across `XRAY_JSON`, `vless://` URIs, and `singbox-json` with a dedicated `skipped_vless_enc` counter (`vpn-ctl update` summary) so permanently broken nodes do not pollute the catalog as `TCP-OK?`.
+  - Strips redundant `encryption: "none"` in native `singbox-json` VLESS outbounds and maps TLS 1.2-only uTLS fingerprints (`android`, `360`) to `chrome` when `security=reality`.
+- **Real `sing-box` Error Diagnosis in `preflight_catalog_node` (`diag-mixed-in` Fallback):**
+  - Because `sing-box 1.12.8` Clash API `/proxies/{alias}/delay` suppresses outbound dial errors from `stderr` and returns a generic HTTP 503, single-node `preflight` now runs one short diagnostic dial through an ephemeral loopback `mixed` inbound (`diag-mixed-in`) only after both `gstatic` and `cloudflare` delay checks fail, surfacing real `stderr` causes (`Reality verification failed (Xray v26.9.8+ X25519MLKEM768 / clock skew / key mismatch)`, `x509`, `EOF`, `TLS handshake rejected`).
+  - Checks `os.access(RUN_VPN_DIR, os.W_OK)` before placing ephemeral `prober` temp configs in `RUN_VPN_DIR` so non-root runs fall back cleanly to `/tmp` when `/run/devinfra-vpn` is `0755 root:root`.
+- **VirtualBox / VM Clock Drift Hardening for REALITY & TLS:**
+  - `hooks/devinfra-vpn-sleep` (`post`) triggers `systemctl --no-block try-restart systemd-timesyncd.service` after `vpn-ctl restart` so resumed VMs do not linger in multi-minute NTP backoff.
+  - `lib/vpn-diag.sh` adds a parallel non-blocking `timedatectl show -p NTPSynchronized` check in `[7/7]` without affecting the `--fast` `<= 5s` SLO.
+- **Clear Non-Root UX for `vpn-ctl list`:**
+  - `lib/vpn-ctl.sh` (`cmd_list`) checks `$STATE_DIR` traversal/read permissions before falling through to the legacy Clash API path, reporting `Full server catalog (/var/lib/devinfra-vpn/nodes.catalog.json) requires root. Run: sudo vpn-ctl list ...` (preserving original arguments and `0700`/`0600` permissions) instead of the misleading `Clash API secret not readable` error.
+
 ## [3.0.1] - 2026-12-16
 
 ### Fixed & Improved

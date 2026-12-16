@@ -81,17 +81,29 @@ SINGBOX_UTLS_FINGERPRINTS = {
 }
 
 
-def _normalize_utls_fingerprint(fp: str) -> str:
-    """Map Xray-only uTLS fingerprint aliases onto sing-box 1.12 supported values."""
+_REALITY_UNSAFE_UTLS_FINGERPRINTS = {"android", "360"}
+
+
+def _normalize_utls_fingerprint(fp: str, *, for_reality: bool = False) -> str:
+    """Map Xray-only uTLS fingerprint aliases onto sing-box 1.12 supported values.
+
+    When ``for_reality=True``, avoids ``android``/``360`` fingerprints whose Go uTLS
+    profiles lack TLS 1.3 key shares required by REALITY in sing-box 1.12.8.
+    """
     low = (fp or "").strip().lower()
     if not low or low == "none":
         return ""
-    if low in SINGBOX_UTLS_FINGERPRINTS:
-        return low
-    for prefix in ("chrome", "firefox", "safari", "edge", "ios", "android", "qq", "360", "randomized", "random"):
-        if low.startswith(prefix):
-            return prefix
-    return "chrome"
+    resolved = low if low in SINGBOX_UTLS_FINGERPRINTS else ""
+    if not resolved:
+        for prefix in ("chrome", "firefox", "safari", "edge", "ios", "android", "qq", "360", "randomized", "random"):
+            if low.startswith(prefix):
+                resolved = prefix
+                break
+        else:
+            resolved = "chrome"
+    if for_reality and resolved in _REALITY_UNSAFE_UTLS_FINGERPRINTS:
+        return "chrome"
+    return resolved
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -186,10 +198,15 @@ def parse_vless_uri(
         return None
 
     q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+    encryption = (q.get("encryption") or "").strip().lower()
+    if encryption and encryption != "none":
+        stats["skipped_vless_enc"] = stats.get("skipped_vless_enc", 0) + 1
+        stats["skipped_unsupported"] = stats.get("skipped_unsupported", 0) + 1
+        return None
     security = (q.get("security") or "").strip().lower()
     net_type = (q.get("type") or "tcp").strip().lower()
     raw_sni = (q.get("sni") or "").strip()
-    fp = _normalize_utls_fingerprint(q.get("fp") or "")
+    fp = _normalize_utls_fingerprint(q.get("fp") or "", for_reality=(security == "reality"))
     flow = _normalize_vless_flow(q.get("flow") or "")
     pbk = (q.get("pbk") or "").strip().replace(" ", "+")
     sid = (q.get("sid") or "").strip()

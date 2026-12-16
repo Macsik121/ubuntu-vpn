@@ -708,6 +708,7 @@ cmd_update() {
 }
 
 cmd_list() {
+    local orig_args=("$@")
     local filter_text=""
     local source_filter=""
     local no_lte=0
@@ -741,9 +742,15 @@ cmd_list() {
     done
 
     local catalog_file="${STATE_DIR}/nodes.catalog.json"
+    local list_hint="sudo vpn-ctl list"
+    [[ "${#orig_args[@]}" -gt 0 ]] && list_hint="sudo vpn-ctl list ${orig_args[*]}"
+    if [[ -d "$STATE_DIR" && ( ! -r "$STATE_DIR" || ! -x "$STATE_DIR" ) ]]; then
+        echo "[vpn-ctl] ERROR: Full server catalog (${catalog_file}) requires root. Run: ${list_hint}" >&2
+        exit 1
+    fi
     if [[ -f "$catalog_file" ]] || [[ -n "$filter_text" || -n "$source_filter" || "$no_lte" -eq 1 || "$clean_only" -eq 1 || "$sort_results" -eq 1 ]]; then
         if [[ -f "$catalog_file" && ! -r "$catalog_file" ]]; then
-            echo "[vpn-ctl] ERROR: Full server catalog (${catalog_file}) requires root. Run: sudo vpn-ctl list $*" >&2
+            echo "[vpn-ctl] ERROR: Full server catalog (${catalog_file}) requires root. Run: ${list_hint}" >&2
             exit 1
         fi
         local py_args=(--list)

@@ -303,10 +303,15 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
                 if stats.get("skipped_xhttp", 0) > 0
                 else ""
             )
+            vless_enc_note = (
+                f" skipped_vless_enc={stats['skipped_vless_enc']}"
+                if stats.get("skipped_vless_enc", 0) > 0
+                else ""
+            )
             log(
                 f"Parsed subscription ({payload_fmt}): total={stats['total_uris']} catalog={len(all_nodes)} "
                 f"(lte={lte_count}) active_outbounds={len(nodes)} default={chosen_default} "
-                f"pin_mode={pin_mode}{pinned_compat_note}{xhttp_note} skipped_insecure={stats['skipped_insecure']} "
+                f"pin_mode={pin_mode}{pinned_compat_note}{xhttp_note}{vless_enc_note} skipped_insecure={stats['skipped_insecure']} "
                 f"skipped_ssrf={stats['skipped_ssrf']} skipped_invalid={stats['skipped_invalid']} "
                 f"skipped_unsupported={stats['skipped_unsupported']} "
                 f"skipped_filtered={stats['skipped_filtered']} skipped_dup={stats['skipped_duplicate']}"

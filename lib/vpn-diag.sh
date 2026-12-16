@@ -338,6 +338,12 @@ run_diag_collection() {
         ) &
     fi
 
+    if command -v timedatectl >/dev/null 2>&1; then
+        (
+            timedatectl show -p NTPSynchronized --value > "${TMP_WORK}/ntp_sync.out" 2>/dev/null || true
+        ) &
+    fi
+
     if command -v journalctl >/dev/null 2>&1; then
         local u_idx=0 u_name
         for u_name in \
@@ -495,6 +501,16 @@ run_diag_collection() {
         else
             warn "TUN MTU=${TUN_MTU} is outside recommended range (1200..1420)"
         fi
+    fi
+
+    local ntp_sync=""
+    [[ -r "${TMP_WORK}/ntp_sync.out" ]] && ntp_sync="$(tr -d '[:space:]' < "${TMP_WORK}/ntp_sync.out" 2>/dev/null || true)"
+    if [[ "$ntp_sync" == "yes" ]]; then
+        pass "System clock NTP synchronized (required for REALITY / TLS)"
+    elif [[ "$ntp_sync" == "no" ]]; then
+        warn "System clock is NOT NTP-synchronized (may break REALITY / TLS; run 'sudo systemctl restart systemd-timesyncd')"
+    else
+        info "System clock NTP status unavailable (timedatectl/systemd not active)"
     fi
 
     if [[ -r "${LOG_DIR}/sing-box.log" ]]; then

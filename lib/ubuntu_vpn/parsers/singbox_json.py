@@ -66,8 +66,16 @@ def _normalize_singbox_outbound(
     if bool(tls.get("insecure", False)) and not allow_insecure:
         stats["skipped_insecure"] += 1
         return None
+    if ptype == "vless":
+        encryption = str(ob.get("encryption") or "").strip().lower()
+        if encryption and encryption != "none":
+            stats["skipped_vless_enc"] = stats.get("skipped_vless_enc", 0) + 1
+            stats["skipped_unsupported"] = stats.get("skipped_unsupported", 0) + 1
+            return None
 
     cleaned = json.loads(json.dumps(ob))
+    if ptype == "vless":
+        cleaned.pop("encryption", None)
     cleaned["tag"] = sanitize_tag(str(ob.get("tag") or ""), f"{ptype}-{host}-{port}")
     cleaned["server"] = host
     cleaned["server_port"] = port
