@@ -70,6 +70,7 @@ BASELINE: v2.1.4
 | 2026-12-15 | F1 | PASS (PASS=7, WARN=0, FAIL=0; 78 tests, CHANGELOG.md & README.md updated for v3.0.0) | docs(v3.0.0) |
 | 2026-12-15 | F2 | PASS (PASS=7, WARN=0, FAIL=0; 78 tests, FINAL_REPORT.md & V3_ACCEPTANCE.md added) | docs(v3.0.0) |
 | 2026-12-15 | F3 | PASS (PASS=7, WARN=0, FAIL=0; 78 tests, real sing-box 1.12.8 check, STATUS: V2_COMPLETE) | release(v3.0.0) |
+| 2026-12-16 | CI | PASS (PASS=7, WARN=0, FAIL=0; 79 tests, ruff.toml + Ruff E4/E7/E9/F AST audit + load-safe SLO gates) | ci(v3.0.0) |
 
 ## Blockers
 *(Пока нет. Заполняется только при срабатывании Circuit Breaker после 3 попыток.)*

@@ -8,12 +8,10 @@ import os
 import signal
 import sys
 import time
-import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 from ubuntu_vpn.locking import acquire_ctl_lock
 from ubuntu_vpn.config import (
-    DEFAULT_SUB_USER_AGENT,
     ETC_DIR,
     RUN_VPN_DIR,
     SING_BOX_BIN,
@@ -31,16 +29,12 @@ from ubuntu_vpn.redaction import (
     redact_env_content,
     redact_json_content,
     redact_text,
-    redact_url,
     save_diag_report_secure,
 )
-from ubuntu_vpn.parsers import parse_subscription_payload, summarize_unusable_payload
+from ubuntu_vpn.parsers import summarize_unusable_payload
 from ubuntu_vpn.fetcher import (
-    FALLBACK_SUB_USER_AGENTS,
     detect_hwid_panel_notice,
     ensure_device_hwid,
-    fetch_subscription_bytes,
-    normalize_subscription_url,
 )
 from ubuntu_vpn.catalog import (
     _find_catalog_node,

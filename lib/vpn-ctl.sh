@@ -44,7 +44,7 @@ if [[ "${1:-status}" == "status" && ! -r "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn
     _uvpn_dir="${HOST_VPN_LIB_DIR}"
     [[ -f "${_uvpn_dir}/ubuntu_vpn/ctl.py" ]] || _uvpn_dir="$SCRIPT_DIR"
     _status_port="${VPN_STATUS_PORT:-9099}"
-    exec python3 -E -s "${_uvpn_dir}/ubuntu_vpn/ctl.py" status \
+    exec python3 -E -s -S "${_uvpn_dir}/ubuntu_vpn/ctl.py" status \
         "${VPN_STATUS_URL:-http://127.0.0.1:${_status_port}}" \
         "${_status_port}" \
         "${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}" \
@@ -71,7 +71,7 @@ DIAG_BIN="${VPN_DIAG_BIN:-${HOST_VPN_LIB_DIR}/vpn-diag.sh}"
 UVPN_PKG_DIR="${HOST_VPN_LIB_DIR}"
 [[ -f "${UVPN_PKG_DIR}/ubuntu_vpn/ctl.py" ]] || UVPN_PKG_DIR="$SCRIPT_DIR"
 uvpn_ctl() {
-    python3 -E -s "${UVPN_PKG_DIR}/ubuntu_vpn/ctl.py" "$@"
+    python3 -E -s -S "${UVPN_PKG_DIR}/ubuntu_vpn/ctl.py" "$@"
 }
 
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
@@ -1058,7 +1058,7 @@ cmd_status() {
         esac
     done
     if command -v python3 >/dev/null 2>&1; then
-        exec python3 -E -s "${UVPN_PKG_DIR}/ubuntu_vpn/ctl.py" status "$VPN_STATUS_URL" "$STATUS_PORT" "$RUN_VPN_DIR" "$STATE_DIR" "$TUN_IFACE" "$refresh"
+        exec python3 -E -s -S "${UVPN_PKG_DIR}/ubuntu_vpn/ctl.py" status "$VPN_STATUS_URL" "$STATUS_PORT" "$RUN_VPN_DIR" "$STATE_DIR" "$TUN_IFACE" "$refresh"
     fi
     curl -fsS --max-time 8 "${VPN_STATUS_URL}/api/status?fast=1" 2>/dev/null || true
 }

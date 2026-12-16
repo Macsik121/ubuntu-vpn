@@ -159,7 +159,7 @@ else
 fi
 
 if command -v ruff >/dev/null 2>&1; then
-    if ruff check lib tests; then
+    if ruff check --config "${ROOT_DIR}/ruff.toml" lib tests; then
         pass "ruff check passed"
     elif [[ "$STRICT_LINT" -eq 1 ]]; then
         fail "ruff check reported issues"

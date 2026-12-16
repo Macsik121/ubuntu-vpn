@@ -21,7 +21,7 @@ import time
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import Any, Callable, Dict, List, Optional, Tuple
+    from typing import Any, Callable, Dict, List, Optional, Tuple  # noqa: F401
 
 GENERATE_204_URLS = (
     "https://www.gstatic.com/generate_204",

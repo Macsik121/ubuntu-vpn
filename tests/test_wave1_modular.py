@@ -84,7 +84,9 @@ class TestWave1StranglerFigModularization(unittest.TestCase):
         orig_state = cfg_mod.STATE_DIR
         orig_fetch = fet_mod.fetch_subscription_bytes
 
-        sentinel_fn = lambda *a, **kw: b"sentinel"  # noqa: E731
+        def sentinel_fn(*_a, **_kw):
+            return b"sentinel"
+
         with (
             mock.patch.object(shim, "STATE_DIR", "/tmp/custom-shim-state"),
             mock.patch.object(shim, "fetch_subscription_bytes", sentinel_fn),

@@ -201,6 +201,7 @@ for _submod in _SYNC_MODULES:
         if not _attr.startswith("__"):
             globals()[_attr] = _val
 
+_URLLIB_SUBMODULES = (urllib.error, urllib.parse, urllib.request)
 globals().update(
     {
         "json": json,

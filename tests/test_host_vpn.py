@@ -1272,12 +1272,7 @@ class TestHostVpnFullStack(unittest.TestCase):
             )
             env.pop("VPN_AUTO_FAILOVER", None)
 
-            # Simulate 5 consecutive watchdog cycles in one bash process
-            script = f"""
-set -euo pipefail
-source "{HOST_VPN / 'lib' / 'vpn-watchdog.sh'}" --once >/dev/null 2>&1 || true
-"""
-            # Source definitions and call run_once 5 times directly
+            # Simulate 5 consecutive watchdog cycles in one bash process (source definitions and call run_once 5 times)
             wd_body = (HOST_VPN / "lib" / "vpn-watchdog.sh").read_text(encoding="utf-8")
             wd_test = wd_body.replace('main "$@"', 'for _i in 1 2 3 4 5; do run_once; done')
             wd_tmp = Path(tmp) / "wd_test.sh"
@@ -1681,7 +1676,7 @@ source "{HOST_VPN / 'lib' / 'vpn-watchdog.sh'}" --once >/dev/null 2>&1 || true
                 ],
             }
         ]).encode("utf-8")
-        nodes, stats, synth_uris, fmt = mod.parse_subscription_payload(xray_payload, max_nodes=0)
+        nodes, _stats, synth_uris, fmt = mod.parse_subscription_payload(xray_payload, max_nodes=0)
         self.assertEqual(fmt, "xray-json")
         self.assertEqual(len(nodes), 1)
         self.assertEqual(nodes[0]["tag"], "DE-Happ-Reality-01")

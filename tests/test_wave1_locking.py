@@ -17,12 +17,20 @@ if str(ROOT / "lib") not in sys.path:
 def _worker_hold_ctl_lock(run_dir: str, hold_sec: float, log_file: str, wid: str) -> None:
     from ubuntu_vpn.locking import acquire_ctl_lock
 
-    with acquire_ctl_lock(run_dir=run_dir, timeout=5.0):
+    with acquire_ctl_lock(run_dir=run_dir, timeout=15.0):
         with open(log_file, "a", encoding="utf-8") as f:
             f.write(f"enter:{wid}:{time.monotonic():.4f}\n")
         time.sleep(hold_sec)
         with open(log_file, "a", encoding="utf-8") as f:
             f.write(f"exit:{wid}:{time.monotonic():.4f}\n")
+
+
+def _worker_hold_ctl_lock_until_event(run_dir: str, ready_ev, release_ev) -> None:
+    from ubuntu_vpn.locking import acquire_ctl_lock
+
+    with acquire_ctl_lock(run_dir=run_dir, timeout=15.0):
+        ready_ev.set()
+        release_ev.wait(timeout=15.0)
 
 
 def _worker_update_metrics(run_dir: str, state_dir: str, worker_idx: int, count: int) -> None:
@@ -56,8 +64,8 @@ class TestWave1LockingAndBatchBootstrap(unittest.TestCase):
             p1.start()
             time.sleep(0.05)
             p2.start()
-            p1.join(timeout=5)
-            p2.join(timeout=5)
+            p1.join(timeout=15)
+            p2.join(timeout=15)
             self.assertEqual(p1.exitcode, 0)
             self.assertEqual(p2.exitcode, 0)
 
@@ -70,18 +78,21 @@ class TestWave1LockingAndBatchBootstrap(unittest.TestCase):
             second_id = events[2].split(":")[1]
             self.assertEqual(events[3], f"exit:{second_id}")
 
-            # Timeout check while another process holds ctl.lock
+            # Timeout check while another process deterministically holds ctl.lock
+            ready_ev = multiprocessing.Event()
+            release_ev = multiprocessing.Event()
             holder = multiprocessing.Process(
-                target=_worker_hold_ctl_lock, args=(tmp, 0.6, str(log_file), "holder")
+                target=_worker_hold_ctl_lock_until_event, args=(tmp, ready_ev, release_ev)
             )
             holder.start()
-            time.sleep(0.08)
             try:
+                self.assertTrue(ready_ev.wait(timeout=15.0), "Holder child failed to acquire ctl.lock in time")
                 with self.assertRaises(LockTimeoutError):
                     with acquire_ctl_lock(run_dir=tmp, timeout=0.1):
                         pass
             finally:
-                holder.join(timeout=5)
+                release_ev.set()
+                holder.join(timeout=15)
 
             # Ancestor re-entrancy: direct child subprocess inherits VPN_CTL_LOCK_OWNER and does not deadlock
             with acquire_ctl_lock(run_dir=tmp, timeout=2.0):
