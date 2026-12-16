@@ -91,8 +91,12 @@ def _get_entry_hop_node(node: Mapping[str, Any]) -> Mapping[str, Any]:
     return node
 
 
-def _classify_singbox_stderr_error(stderr_text: str, alias: str = "") -> str:
-    """Extract a concise, actionable 1-line diagnosis from ephemeral sing-box stderr logs."""
+def _classify_singbox_stderr_error(stderr_text: str, alias: str = "", require_scope: bool = False) -> str:
+    """Extract a concise, actionable 1-line diagnosis from ephemeral sing-box stderr logs.
+
+    With ``require_scope`` (multi-node batches), only log lines tagged with ``alias`` are used so
+    one node's error is never misattributed to every other failed node in the same batch.
+    """
     if not stderr_text:
         return ""
     lines = [ln.strip() for ln in stderr_text.splitlines() if ln.strip()]
@@ -100,6 +104,8 @@ def _classify_singbox_stderr_error(stderr_text: str, alias: str = "") -> str:
         scoped = [ln for ln in lines if f"[{alias}]" in ln or f" {alias}:" in ln]
         if scoped:
             lines = scoped
+        elif require_scope:
+            return ""
     joined = "\n".join(lines)
     low = joined.lower()
     if "x509: certificate signed by unknown authority" in low:
@@ -491,7 +497,9 @@ def _urltest_batch_via_singbox(
             if captured_err:
                 for alias, rtag in alias_to_real.items():
                     if delays.get(rtag) is None:
-                        diag = _classify_singbox_stderr_error(captured_err, alias=alias)
+                        diag = _classify_singbox_stderr_error(
+                            captured_err, alias=alias, require_scope=len(alias_to_real) > 1
+                        )
                         if diag:
                             errors_out[rtag] = diag
         return delays
@@ -823,6 +831,8 @@ def urltest_catalog_nodes(
         except Exception:
             pass
 
+    l7_errors: Dict[str, str] = {}
+
     def _merge_and_persist(only_tested: bool = False) -> int:
         persisted_cnt = 0
         for node in target_nodes:
@@ -842,6 +852,8 @@ def urltest_catalog_nodes(
             elif use_singbox and tag in tcp_alive_tags:
                 prev["tcp_reachable"] = True
                 prev["probe_stage"] = "tcp_only"
+                if l7_errors.get(tag):
+                    prev["last_error"] = l7_errors[tag]
             else:
                 prev["tcp_reachable"] = False
                 prev["probe_stage"] = "dead"
@@ -962,6 +974,7 @@ def urltest_catalog_nodes(
                         progress_cb=_on_l7_progress,
                         cancel_event=cancel_event,
                         concurrency_state=conc_state,
+                        errors_out=l7_errors,
                     )
                     if res is None:
                         use_singbox = False
