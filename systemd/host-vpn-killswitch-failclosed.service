@@ -1,0 +1,11 @@
+[Unit]
+Description=host-vpn — Emergency Fail-Closed Kill-Switch Fallback
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service
+Before=network-pre.target ufw.service systemd-resolved.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'set -eu; ok=0; for b in iptables-nft-restore iptables-legacy-restore iptables-restore; do if command -v "$b" >/dev/null 2>&1; then printf "*filter\n:HOSTVPN_OUT - [0:0]\n:HOSTVPN_FWD - [0:0]\n-A HOSTVPN_OUT -o lo -j ACCEPT\n-A HOSTVPN_OUT -p udp --sport 68 --dport 67 -d 255.255.255.255 -j ACCEPT\n-A HOSTVPN_OUT -j REJECT --reject-with icmp-admin-prohibited\n-A HOSTVPN_FWD -j REJECT --reject-with icmp-admin-prohibited\nCOMMIT\n" | "$b" --noflush && { c="${b%-restore}"; "$c" -t filter -S OUTPUT 1 2>/dev/null | grep -qx -- "-A OUTPUT -j HOSTVPN_OUT" || "$c" -t filter -I OUTPUT 1 -j HOSTVPN_OUT; "$c" -t filter -S FORWARD 1 2>/dev/null | grep -qx -- "-A FORWARD -j HOSTVPN_FWD" || "$c" -t filter -I FORWARD 1 -j HOSTVPN_FWD; ok=1; break; }; fi; done; for b in ip6tables-nft-restore ip6tables-legacy-restore ip6tables-restore; do if command -v "$b" >/dev/null 2>&1; then printf "*filter\n:HOSTVPN_OUT6 - [0:0]\n:HOSTVPN_FWD6 - [0:0]\n-A HOSTVPN_OUT6 -o lo -j ACCEPT\n-A HOSTVPN_OUT6 -p ipv6-icmp -d ff02::/16 -j ACCEPT\n-A HOSTVPN_OUT6 -p ipv6-icmp -d fe80::/10 -j ACCEPT\n-A HOSTVPN_OUT6 -p udp --sport 546 --dport 547 -d ff02::/16 -j ACCEPT\n-A HOSTVPN_OUT6 -j REJECT --reject-with icmp6-adm-prohibited\n-A HOSTVPN_FWD6 -j REJECT --reject-with icmp6-adm-prohibited\nCOMMIT\n" | "$b" --noflush && { c="${b%-restore}"; "$c" -t filter -S OUTPUT 1 2>/dev/null | grep -qx -- "-A OUTPUT -j HOSTVPN_OUT6" || "$c" -t filter -I OUTPUT 1 -j HOSTVPN_OUT6; "$c" -t filter -S FORWARD 1 2>/dev/null | grep -qx -- "-A FORWARD -j HOSTVPN_FWD6" || "$c" -t filter -I FORWARD 1 -j HOSTVPN_FWD6; break; }; fi; done; mkdir -p /run/host-vpn 2>/dev/null || true; printf "KILLSWITCH_ERROR\n" > /run/host-vpn/state 2>/dev/null || true; test "$ok" -eq 1'

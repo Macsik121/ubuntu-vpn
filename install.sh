@@ -4,8 +4,8 @@
 #
 # Installs pinned sing-box 1.12.8 (SHA256 verified), distro-agnostic adapters,
 # host-safe kill-switch CLI, L7 watchdog, loopback status dashboard (:9099),
-# Polkit emergency bypass policy, systemd units (Before=network-pre.target),
-# and NetworkManager/systemd-sleep hooks.
+# Polkit emergency bypass policy, templated systemd units, and roaming/sleep
+# hooks. Refuses nftables-only and non-systemd hosts in Phase 1 (D3).
 #
 # Usage:
 #   sudo ./install.sh                  # full install & enable systemd autostart
@@ -36,6 +36,15 @@ DRY_RUN=0
 NO_ENABLE=0
 SKIP_SINGBOX_DOWNLOAD=0
 
+_CLEANUP_PATHS=()
+_cleanup_on_exit() {
+    local p
+    for p in "${_CLEANUP_PATHS[@]}"; do
+        [[ -n "$p" ]] && rm -rf "$p" 2>/dev/null || true
+    done
+}
+trap _cleanup_on_exit EXIT
+
 usage() {
     cat <<EOF
 Usage: sudo ./install.sh [OPTIONS]
@@ -43,7 +52,7 @@ Usage: sudo ./install.sh [OPTIONS]
 Options:
   --dry-run                Run preflight & print installation plan without modifying system
   --no-enable              Install binaries/units without enabling or starting systemd services
-  --skip-singbox-download  Reuse existing sing-box binary at ${LIB_DIR}/sing-box (offline; skips SHA256/version check)
+  --skip-singbox-download  Reuse existing executable at ${LIB_DIR}/sing-box (never downloads; fails if absent; skips SHA256/version check)
   -h, --help               Show this help
 EOF
 }
@@ -65,7 +74,7 @@ echo "=================================================================="
 echo "  host-vpn — Native Linux Host VPN Installer (sing-box ${SING_BOX_VERSION})"
 echo "=================================================================="
 
-# 1. Preflight checks
+# 1. Preflight checks (D3: honest fail-closed refusal for unsupported backends)
 if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
     echo "[install] ERROR: Root privileges required. Run: sudo ./install.sh" >&2
     exit 1
@@ -92,20 +101,51 @@ echo "[preflight] DnsAdapter       : ${DNS_BACKEND}"
 echo "[preflight] FirewallAdapter  : ${FW_BACKEND}"
 echo "[preflight] NotifyAdapter    : ${NOTIFY_BACKEND}"
 
+PREFLIGHT_FAIL=0
 if [[ ! -c /dev/net/tun ]]; then
     echo "[preflight] WARNING: /dev/net/tun device not found; kernel TUN module (modprobe tun) is required." >&2
 fi
-if [[ "$FW_BACKEND" == "none" ]]; then
-    echo "[preflight] ERROR: Neither iptables-nft, iptables-legacy, nor nftables found." >&2
-    [[ "$DRY_RUN" -eq 0 ]] && exit 1
+
+if [[ "$INIT_BACKEND" != "systemd" ]]; then
+    echo "[preflight] ERROR: Non-systemd init backend '${INIT_BACKEND}' is not yet supported. Native openrc/runit/supervisor support lands in Phase 2 (D3); refusing fail-open installation." >&2
+    PREFLIGHT_FAIL=1
+fi
+
+MATCH_IP6T=""
+case "$FW_BACKEND" in
+    iptables-nft)    MATCH_IP6T="ip6tables-nft" ;;
+    iptables-legacy) MATCH_IP6T="ip6tables-legacy" ;;
+    iptables)        MATCH_IP6T="ip6tables" ;;
+    nftables|nftables-only)
+        echo "[preflight] ERROR: nftables-only host detected (no iptables/ip6tables backend selected). Native nftables support lands in Phase 2 (D3); refusing fail-open installation." >&2
+        PREFLIGHT_FAIL=1
+        ;;
+    none|*)
+        echo "[preflight] ERROR: No supported iptables/ip6tables backend found (native nftables support lands in Phase 2, D3)." >&2
+        PREFLIGHT_FAIL=1
+        ;;
+esac
+
+if [[ -n "$MATCH_IP6T" ]]; then
+    if ! command -v "$FW_BACKEND" >/dev/null 2>&1; then
+        echo "[preflight] ERROR: Selected firewall binary '${FW_BACKEND}' not found (native nftables support lands in Phase 2, D3)." >&2
+        PREFLIGHT_FAIL=1
+    elif ! command -v "$MATCH_IP6T" >/dev/null 2>&1; then
+        echo "[preflight] ERROR: Matching IPv6 firewall binary '${MATCH_IP6T}' not found; required for fail-closed IPv6 kill-switch (D2)." >&2
+        PREFLIGHT_FAIL=1
+    fi
 fi
 
 for cmd in python3 curl ip sha256sum tar; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "[preflight] ERROR: Required dependency '${cmd}' not found." >&2
-        [[ "$DRY_RUN" -eq 0 ]] && exit 1
+        PREFLIGHT_FAIL=1
     fi
 done
+
+if [[ "$PREFLIGHT_FAIL" -ne 0 && "$DRY_RUN" -eq 0 ]]; then
+    exit 1
+fi
 
 [[ -r "${ETC_DIR}/vpn.env" ]] && load_host_vpn_env "${ETC_DIR}/vpn.env" || true
 CLASH_PORT="${VPN_CLASH_PORT:-9090}"
@@ -129,56 +169,114 @@ fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo ""
-    echo "[dry-run] Preflight complete. Planned targets:"
-    echo "  - user/group         -> vpnstatus:vpnstatus (nologin)"
-    echo "  - directories        -> ${ETC_DIR} (0750), ${LIB_DIR}, ${BIN_DIR}, ${RUN_DIR} (0755), ${LOG_DIR} (0750), ${STATE_DIR} (0700)"
+    echo "[dry-run] Preflight complete (would_fail=${PREFLIGHT_FAIL}). Planned targets:"
+    echo "  - user/group         -> vpnstatus:vpnstatus (nologin; strictly isolated from host journal)"
+    echo "  - directories        -> ${ETC_DIR} (0750), ${LIB_DIR}, ${BIN_DIR}, ${RUN_DIR} (0755), ${LOG_DIR} (0750 root:vpnstatus), ${STATE_DIR} (0700)"
+    echo "  - log file           -> ${LOG_DIR}/sing-box.log (0640 root:vpnstatus)"
     echo "  - sing-box ${SING_BOX_VERSION} (${ARCH}, sha256=${EXPECTED_SHA:0:12}...) -> ${LIB_DIR}/sing-box"
     echo "  - scripts & adapters -> ${LIB_DIR}/ + symlinks ${BIN_DIR}/{vpn-ctl,vpn-diag}"
     echo "  - config templates   -> ${ETC_DIR}/{vpn.env.example,config.json.example} + ${ETC_DIR}/vpn.env (0600 root:root)"
     echo "  - Polkit policy      -> ${POLKIT_DIR}/io.hostvpn.vpn.policy (exec.path=${LIB_DIR}/vpn-emergency-bypass.sh)"
-    echo "  - systemd units      -> ${SYSTEMD_DIR}/host-vpn* (init=${INIT_BACKEND})"
+    echo "  - systemd units      -> ${SYSTEMD_DIR}/host-vpn* (templated paths, init=${INIT_BACKEND})"
     echo "  - roaming/sleep hooks-> ${NM_HOOK_DIR} & ${SLEEP_HOOK_DIR}"
     echo "  - loopback ports     -> clash=${CLASH_PORT} status=${STATUS_PORT} mixed=${MIXED_PORT} dns=${DNS_LISTEN_PORT}"
     exit 0
 fi
 
-# 2. Create unprivileged vpnstatus service user & group (read-only status dashboard)
+_sed_escape() { printf '%s' "$1" | sed 's/[&|\\]/\\&/g'; }
+
+_install_templated_file() {
+    local src="$1" dst="$2" mode="$3" dst_dir tmp
+    dst_dir="$(dirname "$dst")"
+    tmp="$(mktemp "${dst_dir}/.$(basename "$dst").XXXXXX")"
+    _CLEANUP_PATHS+=("$tmp")
+    local esc_lib esc_bin esc_etc esc_state esc_run esc_log
+    esc_lib="$(_sed_escape "$LIB_DIR")"
+    esc_bin="$(_sed_escape "$BIN_DIR")"
+    esc_etc="$(_sed_escape "$ETC_DIR")"
+    esc_state="$(_sed_escape "$STATE_DIR")"
+    esc_run="$(_sed_escape "$RUN_DIR")"
+    esc_log="$(_sed_escape "$LOG_DIR")"
+    sed \
+        -e "s|/usr/local/lib/host-vpn|${esc_lib}|g" \
+        -e "s|/usr/local/bin|${esc_bin}|g" \
+        -e "s|/etc/host-vpn|${esc_etc}|g" \
+        -e "s|/var/lib/host-vpn|${esc_state}|g" \
+        -e "s|/run/host-vpn|${esc_run}|g" \
+        -e "s|/var/log/host-vpn|${esc_log}|g" \
+        "$src" > "$tmp"
+    chown root:root "$tmp"
+    chmod "$mode" "$tmp"
+    mv -f "$tmp" "$dst"
+}
+
+# 2. Create unprivileged vpnstatus service user & group (D4: strictly NO host journal group membership)
 if ! getent group vpnstatus >/dev/null 2>&1; then
-    groupadd -r vpnstatus 2>/dev/null || addgroup -S vpnstatus 2>/dev/null || true
+    if command -v groupadd >/dev/null 2>&1; then
+        groupadd -r vpnstatus
+    elif command -v addgroup >/dev/null 2>&1; then
+        addgroup -S vpnstatus
+    else
+        echo "[install] ERROR: Neither groupadd nor addgroup available to create vpnstatus group." >&2
+        exit 1
+    fi
 fi
 if ! id -u vpnstatus >/dev/null 2>&1; then
-    useradd -r -g vpnstatus -s /usr/sbin/nologin -d /nonexistent vpnstatus 2>/dev/null \
-        || adduser -S -D -H -G vpnstatus -s /sbin/nologin vpnstatus 2>/dev/null || true
-fi
-# ST-G4: vpn-status-server.py reads `journalctl -u host-vpn-sing-box.service` when sing-box.log is absent.
-# NOTE: systemd-journal membership grants read-only access to the full host journal until scoped file logging is used.
-if getent group systemd-journal >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
-    usermod -aG systemd-journal vpnstatus 2>/dev/null || true
+    if command -v useradd >/dev/null 2>&1; then
+        useradd -r -g vpnstatus -s /usr/sbin/nologin -d /nonexistent vpnstatus
+    elif command -v adduser >/dev/null 2>&1; then
+        adduser -S -D -H -G vpnstatus -s /sbin/nologin vpnstatus
+    else
+        echo "[install] ERROR: Neither useradd nor adduser available to create vpnstatus user." >&2
+        exit 1
+    fi
 fi
 
-# 3. Create FHS directories with least-privilege permissions
-LOG_GROUP="root"
-getent group vpnstatus >/dev/null 2>&1 && LOG_GROUP="vpnstatus"
+# 3. Create FHS directories & scoped sing-box log file (D4: 0640 root:vpnstatus)
 install -d -m 0750 -o root -g root "$ETC_DIR"
 install -d -m 0755 -o root -g root "$LIB_DIR" "$BIN_DIR" "$RUN_DIR"
-install -d -m 0750 -o root -g "$LOG_GROUP" "$LOG_DIR"
+install -d -m 0750 -o root -g vpnstatus "$LOG_DIR"
 install -d -m 0700 -o root -g root "$STATE_DIR"
 
-# 4. Install pinned sing-box 1.12.8 with mandatory SHA256 verification
+if [[ ! -e "${LOG_DIR}/sing-box.log" ]]; then
+    install -m 0640 -o root -g vpnstatus /dev/null "${LOG_DIR}/sing-box.log"
+else
+    chown root:vpnstatus "${LOG_DIR}/sing-box.log"
+    chmod 0640 "${LOG_DIR}/sing-box.log"
+fi
+
+# 4. Install pinned sing-box 1.12.8 with mandatory SHA256 verification (incl. reinstall verification)
 install_singbox() {
     local target="${LIB_DIR}/sing-box"
-    if [[ "$SKIP_SINGBOX_DOWNLOAD" -eq 1 && -x "$target" ]]; then
-        echo "[install] WARNING: Reusing existing ${target} (--skip-singbox-download skips SHA256/version check)."
-        return 0
-    fi
-    if [[ -x "$target" ]] && "$target" version 2>/dev/null | grep -Fqx "sing-box version ${SING_BOX_VERSION}"; then
-        echo "[install] Pinned sing-box ${SING_BOX_VERSION} already present at ${target}"
+    local bin_sha_file="${STATE_DIR}/sing-box.sha256"
+    local tarball_sha_file="${STATE_DIR}/sing-box.tarball.sha256"
+
+    if [[ "$SKIP_SINGBOX_DOWNLOAD" -eq 1 ]]; then
+        if [[ ! -x "$target" ]]; then
+            echo "[install] ERROR: --skip-singbox-download specified, but ${target} is missing or not executable (refusing to download)." >&2
+            exit 1
+        fi
+        echo "[install] WARNING: Reusing existing ${target} (--skip-singbox-download skips download and SHA256/version check)."
         return 0
     fi
 
-    local tmpdir
+    if [[ -x "$target" && -r "$bin_sha_file" && -r "$tarball_sha_file" ]]; then
+        local recorded_tar_sha
+        recorded_tar_sha="$(tr -d '[:space:]' < "$tarball_sha_file" 2>/dev/null || true)"
+        if [[ "$recorded_tar_sha" == "$EXPECTED_SHA" ]] && sha256sum -c "$bin_sha_file" >/dev/null 2>&1; then
+            if "$target" version 2>/dev/null | grep -Fqx "sing-box version ${SING_BOX_VERSION}"; then
+                echo "[install] Verified pinned sing-box ${SING_BOX_VERSION} already present at ${target} (SHA256 OK)"
+                return 0
+            fi
+        fi
+        echo "[install] WARNING: Existing ${target} failed SHA256/version verification; re-downloading pinned release..." >&2
+    elif [[ -x "$target" ]]; then
+        echo "[install] WARNING: No recorded SHA256 manifest for existing ${target}; re-downloading pinned release to verify integrity..." >&2
+    fi
+
+    local tmpdir bin_tmp actual_bin_sha sha_tmp tar_tmp
     tmpdir="$(mktemp -d)"
-    trap 'rm -rf "${tmpdir:-}"' RETURN
+    _CLEANUP_PATHS+=("$tmpdir")
 
     local tarball="sing-box-${SING_BOX_VERSION}-linux-${ARCH}.tar.gz"
     local inner="sing-box-${SING_BOX_VERSION}-linux-${ARCH}/sing-box"
@@ -186,20 +284,41 @@ install_singbox() {
     echo "[install] Downloading sing-box ${SING_BOX_VERSION} (${ARCH})..."
     curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 60 "$url" -o "${tmpdir}/${tarball}"
 
-    echo "[install] Verifying SHA256 checksum..."
+    echo "[install] Verifying tarball SHA256 checksum..."
     echo "${EXPECTED_SHA}  ${tmpdir}/${tarball}" | sha256sum -c -
 
     tar -xzf "${tmpdir}/${tarball}" -C "$tmpdir" "$inner"
-    install -m 0755 -o root -g root "${tmpdir}/${inner}" "$target"
-    echo "[install] Installed sing-box ${SING_BOX_VERSION} (${ARCH}) -> ${target}"
+    bin_tmp="$(mktemp "${LIB_DIR}/.sing-box.XXXXXX")"
+    _CLEANUP_PATHS+=("$bin_tmp")
+    install -m 0755 -o root -g root "${tmpdir}/${inner}" "$bin_tmp"
+    mv -f "$bin_tmp" "$target"
+
+    actual_bin_sha="$(sha256sum "$target" | awk '{print $1}')"
+    sha_tmp="$(mktemp "${STATE_DIR}/.sing-box.sha256.XXXXXX")"
+    _CLEANUP_PATHS+=("$sha_tmp")
+    printf '%s  %s\n' "$actual_bin_sha" "$target" > "$sha_tmp"
+    chown root:root "$sha_tmp"
+    chmod 0600 "$sha_tmp"
+    mv -f "$sha_tmp" "$bin_sha_file"
+
+    tar_tmp="$(mktemp "${STATE_DIR}/.sing-box.tarball.sha256.XXXXXX")"
+    _CLEANUP_PATHS+=("$tar_tmp")
+    printf '%s\n' "$EXPECTED_SHA" > "$tar_tmp"
+    chown root:root "$tar_tmp"
+    chmod 0600 "$tar_tmp"
+    mv -f "$tar_tmp" "$tarball_sha_file"
+
+    rm -rf "$tmpdir"
+    echo "[install] Installed sing-box ${SING_BOX_VERSION} (${ARCH}) -> ${target} (sha256=${actual_bin_sha:0:12}...)"
 }
 
 install_singbox
 
-# 5. Install library scripts & CLI symlinks
+# 5. Install library scripts & CLI symlinks (template ETC_DIR into emergency bypass helper)
 install -m 0755 -o root -g root \
-    "${SCRIPT_DIR}/lib/"{adapters.sh,vpn-ctl.sh,vpn-watchdog.sh,vpn-emergency-bypass.sh,vpn-diag.sh,vpn-sub-updater.py,vpn-status-server.py} \
+    "${SCRIPT_DIR}/lib/"{adapters.sh,vpn-ctl.sh,vpn-watchdog.sh,vpn-diag.sh,vpn-sub-updater.py,vpn-status-server.py} \
     "${LIB_DIR}/"
+_install_templated_file "${SCRIPT_DIR}/lib/vpn-emergency-bypass.sh" "${LIB_DIR}/vpn-emergency-bypass.sh" 0755
 
 ln -sfn "${LIB_DIR}/vpn-ctl.sh" "${BIN_DIR}/vpn-ctl"
 ln -sfn "${LIB_DIR}/vpn-diag.sh" "${BIN_DIR}/vpn-diag"
@@ -222,14 +341,10 @@ else
     echo "[install] Preserved existing ${ETC_DIR}/vpn.env (enforced 0600 root:root)."
 fi
 
-# 7. Install Polkit policy (render exec.path from $LIB_DIR for custom HOST_VPN_LIB_DIR installs)
+# 7. Install Polkit policy atomically (render exec.path from $LIB_DIR)
 if [[ -d "$(dirname "$POLKIT_DIR")" ]]; then
     install -d -m 0755 -o root -g root "$POLKIT_DIR"
-    escaped_exec="$(printf '%s' "${LIB_DIR}/vpn-emergency-bypass.sh" | sed 's/[&|\\]/\\&/g')"
-    sed "s|/usr/local/lib/host-vpn/vpn-emergency-bypass.sh|${escaped_exec}|g" \
-        "${SCRIPT_DIR}/polkit/io.hostvpn.vpn.policy" > "${POLKIT_DIR}/io.hostvpn.vpn.policy"
-    chown root:root "${POLKIT_DIR}/io.hostvpn.vpn.policy"
-    chmod 0644 "${POLKIT_DIR}/io.hostvpn.vpn.policy"
+    _install_templated_file "${SCRIPT_DIR}/polkit/io.hostvpn.vpn.policy" "${POLKIT_DIR}/io.hostvpn.vpn.policy" 0644
 fi
 
 # 8. Install roaming & sleep hooks
@@ -241,11 +356,21 @@ if [[ -d "$(dirname "$SLEEP_HOOK_DIR")" ]]; then
     install -m 0755 -o root -g root "${SCRIPT_DIR}/hooks/host-vpn-sleep" "${SLEEP_HOOK_DIR}/host-vpn-sleep"
 fi
 
-# 9. Install & optionally enable systemd units
+# 9. Install templated systemd units & optionally enable autostart
+SYSTEMD_UNITS=(
+    host-vpn.target
+    host-vpn-killswitch.service
+    host-vpn-killswitch-failclosed.service
+    host-vpn-sing-box.service
+    host-vpn-updater.service
+    host-vpn-updater.timer
+    host-vpn-watchdog.service
+    host-vpn-status.service
+)
 if [[ "$INIT_BACKEND" == "systemd" && -d "$SYSTEMD_DIR" ]]; then
-    install -m 0644 -o root -g root \
-        "${SCRIPT_DIR}/systemd/"{host-vpn.target,host-vpn-killswitch.service,host-vpn-sing-box.service,host-vpn-updater.service,host-vpn-updater.timer,host-vpn-watchdog.service,host-vpn-status.service} \
-        "${SYSTEMD_DIR}/"
+    for unit in "${SYSTEMD_UNITS[@]}"; do
+        _install_templated_file "${SCRIPT_DIR}/systemd/${unit}" "${SYSTEMD_DIR}/${unit}" 0644
+    done
     systemctl daemon-reload
     if [[ "$NO_ENABLE" -eq 0 ]]; then
         systemctl enable host-vpn.target host-vpn-killswitch.service host-vpn-updater.timer
@@ -254,14 +379,17 @@ if [[ "$INIT_BACKEND" == "systemd" && -d "$SYSTEMD_DIR" ]]; then
     if systemctl is-active --quiet host-vpn-sing-box.service \
         || { [[ "$MIGRATED_DNS_PORT" -eq 1 ]] && systemctl is-active --quiet host-vpn-killswitch.service; }; then
         echo "[install] Restarting active host-vpn services to apply updated units/scripts..."
-        "${BIN_DIR}/vpn-ctl" restart || true
+        "${BIN_DIR}/vpn-ctl" restart
     else
         for u in host-vpn-status.service host-vpn-watchdog.service; do
-            systemctl is-active --quiet "$u" && systemctl restart "$u" || true
+            if systemctl is-active --quiet "$u"; then
+                systemctl restart "$u"
+            fi
         done
     fi
 else
-    echo "[install] Non-systemd init (${INIT_BACKEND}) detected; systemd unit templates left in ${SCRIPT_DIR}/systemd/."
+    echo "[install] ERROR: systemd directory '${SYSTEMD_DIR}' unavailable." >&2
+    exit 1
 fi
 
 echo ""
@@ -269,5 +397,5 @@ echo "Installation complete!"
 echo "Next steps:"
 echo "  1. Edit subscription URL: sudo nano ${ETC_DIR}/vpn.env"
 echo "  2. Start host VPN stack : sudo vpn-ctl start"
-echo "  3. Verify full network  : vpn-ctl diag"
+echo "  3. Verify full network  : sudo vpn-ctl diag"
 echo "  4. Open local dashboard : http://127.0.0.1:${STATUS_PORT}"

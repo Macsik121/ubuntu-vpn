@@ -4,16 +4,19 @@ Native Linux Host sing-box 1.12 Subscription Updater (host-vpn, D1-D5).
 
 Builds a distro-agnostic, leak-free sing-box 1.12 configuration for Linux hosts:
 - Parses plain or base64 URI lists (vless:// TCP/raw Reality & gRPC/WS TLS, hysteria2://).
-- Enforces 5 MB download cap, 15s timeout, strict SSRF filtering (incl. RFC 6598 &
-  non-canonical IPv4), HTTPS-only subscriptions by default, deduplication,
-  VPN_ALLOW_INSECURE=0 default, RU/bridge deprioritization, balanced multi-protocol
-  selection, and parallel SO_MARK=255 DoH-over-TLS + TCP reachability pre-probing.
+- Enforces 5 MB download cap, 15s timeout, strict SSRF filtering (incl. IDNA normalization,
+  RFC 6598, cloud metadata & non-canonical IPv4), HTTPS-only subscriptions by default,
+  deduplication, VPN_ALLOW_INSECURE=0 default (never downgrading pcs/pinSHA256 pins or
+  allowing plaintext VLESS), RU/bridge deprioritization, balanced multi-protocol selection,
+  and opt-in SO_MARK=255 pre-probing (VPN_PROBE_NODES=0 default; disabled when VPN_NO_BOOTSTRAP=1).
 - Strips inherited HTTP_PROXY/HTTPS_PROXY for internal fetches, with optional explicit
   VPN_UPSTREAM_PROXY chaining support (D5).
 - Uses stack="mixed", route_exclude_address (loopback + LAN/custom + auto-detected
-  Docker/Podman/Tailscale, never excluding 169.254.169.254/32), route action "sniff",
-  transparent local dns-in on 127.0.0.1:1053 (D4), interrupt_exist_connections=True on
-  proxy-select (no "direct" bypass), atomic sing-box check validation, and flock locking.
+  Docker/Podman/VM/Tailscale, subtracting all 6 cloud metadata CIDRs), route action "sniff",
+  transparent local dns-in on 127.0.0.1:1053 (D4), VPN_IPV6_MODE=block default (D2),
+  interrupt_exist_connections=True on proxy-select and auto-proxy (no "direct" bypass),
+  atomic sing-box check validation with fsync, and fail-closed flock locking released
+  before service restart.
 - Restarts sing-box cleanly through InitAdapter (systemd | openrc | runit | supervisor).
 """
 
@@ -25,7 +28,6 @@ import concurrent.futures
 import contextlib
 import copy
 import fcntl
-import grp
 import hashlib
 import http.client
 import ipaddress
@@ -38,12 +40,14 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
@@ -51,24 +55,28 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 MAX_SUB_BYTES = 5 * 1024 * 1024  # 5 MB cap
 MAX_DOH_BODY_BYTES = 64 * 1024
 MAX_HTTP_HDR_BYTES = 16 * 1024
+MAX_REDIRECT_BODY_BYTES = 4096
+MAX_PROBE_POOL = 250
 FETCH_TIMEOUT = 15  # seconds
 SO_MARK = getattr(socket, "SO_MARK", 36)  # Linux SO_MARK socket option (fwmark 0xff = 255)
 DEFAULT_FWMARK = 255
 DEFAULT_TUN_IFACE = "sing-tun"
 DEFAULT_TUN_STACK = "mixed"
+DEFAULT_URLTEST_INTERVAL = "15m"
+DEFAULT_IPV6_MODE = "block"
 VALID_TUN_STACKS = ("mixed", "system", "gvisor")
+VALID_IPV6_MODES = ("block", "tunnel")
 
-# RFC 2544 / non-Docker benchmark TUN ranges
+# RFC 2544 / non-Docker, non-CGNAT benchmark TUN ranges
 DEFAULT_TUN_ADDRESS = "198.18.0.1/30"
 FALLBACK_TUN_ADDRESSES = (
     "198.18.0.1/30",
     "198.19.0.1/30",
     "198.18.10.1/30",
-    "100.64.254.1/30",
+    "198.19.10.1/30",
 )
 
-# 169.254.0.0/16 is intentionally omitted so cloud metadata 169.254.169.254/32
-# always enters tun-in and hits the explicit reject rule.
+# 169.254.0.0/16 is intentionally omitted so cloud metadata CIDRs always hit explicit reject.
 LAN_EXCLUDE_CIDRS: Tuple[str, ...] = (
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -76,14 +84,49 @@ LAN_EXCLUDE_CIDRS: Tuple[str, ...] = (
     "fc00::/7",
     "fe80::/10",
 )
+LAN_EXCLUDE_CIDRS_V4_BLOCK: Tuple[str, ...] = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "fe80::/10",
+)
 LOOPBACK_EXCLUDE_CIDRS: Tuple[str, ...] = ("127.0.0.0/8", "::1/128")
 TAILSCALE_CGNAT_CIDR = "100.64.0.0/10"
+TAILSCALE_IPV6_CIDR = "fd7a:115c:a1e0::/48"
+METADATA_CIDRS: Tuple[str, ...] = (
+    "169.254.169.254/32",
+    "169.254.170.2/32",
+    "169.254.169.250/32",
+    "169.254.169.253/32",
+    "fd00:ec2::254/128",
+    "100.100.100.200/32",
+)
+_METADATA_NETS = tuple(ipaddress.ip_network(c, strict=False) for c in METADATA_CIDRS)
 _METADATA_CIDR = ipaddress.IPv4Network("169.254.169.254/32")
 _CGNAT_NET = ipaddress.IPv4Network(TAILSCALE_CGNAT_CIDR)
+_TAILSCALE_V6_NET = ipaddress.IPv6Network(TAILSCALE_IPV6_CIDR)
 _NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _LOOPBACK_NETS = tuple(ipaddress.ip_network(c, strict=False) for c in LOOPBACK_EXCLUDE_CIDRS)
 _LAN_NETS = tuple(ipaddress.ip_network(c, strict=False) for c in LAN_EXCLUDE_CIDRS)
-_MANAGED_EXCLUDE_NETS = (*_LAN_NETS, _CGNAT_NET, ipaddress.IPv4Network("169.254.0.0/16"))
+_ALLOWED_LAN_V4_PARENTS = (
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    _CGNAT_NET,
+)
+_ALLOWED_LAN_V6_PARENTS = (
+    ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("fc00::/7"),
+    ipaddress.IPv6Network("fe80::/10"),
+)
+_MANAGED_EXCLUDE_NETS = (
+    *_LAN_NETS,
+    _CGNAT_NET,
+    _TAILSCALE_V6_NET,
+    ipaddress.IPv4Network("169.254.0.0/16"),
+)
 _DOH_SERVERS: Tuple[str, ...] = ("1.1.1.1", "9.9.9.9", "8.8.8.8")
 _RESERVED_TAGS = frozenset({"proxy-select", "auto-proxy", "direct", "upstream-proxy"})
 _VALID_UTLS_FPS = frozenset(
@@ -101,15 +144,39 @@ _TAG_CTRL_RE = re.compile(r"[\r\n\t]+")
 _TAG_BAD_RE = re.compile(r"[^\w\-\.\s\(\)\[\]/:+@]+")
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 _VALID_DOMAIN_RE = re.compile(
-    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$"
 )
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.IGNORECASE)
 _NON_CANONICAL_IPV4_RE = re.compile(
     r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+)){0,3}$"
 )
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+_B64_STRICT_RE = re.compile(r"^[A-Za-z0-9\-_+/]+=*$")
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_HTTP_HDR_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$")
+_HTTP_CONNECT_OK_RE = re.compile(r"^HTTP/1\.[01] 200(?:\s.*)?$")
 _PORT_RANGE_RE = re.compile(r"^(\d{1,5})(?:[-:](\d{1,5}))?$")
+_VALID_DURATION_RE = re.compile(r"^[1-9]\d{0,4}[smh]$")
+_VALID_UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$")
 _CRLF_RE = re.compile(r"[\r\n]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ENCODED_CTRL_RE = re.compile(r"%(?:0[0-9a-f]|1[0-9a-f]|7f)", re.IGNORECASE)
+_ENV_KEY_RE = re.compile(r"^VPN_[A-Z0-9_]+$")
+_DISALLOWED_ENV_KEY_RE = re.compile(
+    r"^(?:VPN_MOCK_.*|VPN_ADAPTER_DRY_RUN|.*(?:_BIN|_DIR|_PATH|_CMD|_EXEC|_HOOK|_SCRIPT|_TEST|_SKIP_VERIFY))$"
+)
+_BLOCKED_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "metadata.google.internal",
+        "metadata.goog",
+    }
+)
 
 # Host FHS default paths (overridable via environment)
 RUN_VPN_DIR = os.environ.get("HOST_VPN_RUN_DIR", "/run/host-vpn")
@@ -172,7 +239,19 @@ AGENT_POLICY_PRESETS: Dict[str, Tuple[str, ...]] = {
         "kubernetes.io",
     ),
 }
-_DOCKER_BRIDGE_PREFIXES: Tuple[str, ...] = ("docker0", "br-", "podman", "cni", "virbr")
+_DOCKER_BRIDGE_PREFIXES: Tuple[str, ...] = (
+    "docker0",
+    "br-",
+    "podman",
+    "cni",
+    "virbr",
+    "lxdbr",
+    "incusbr",
+    "lxcbr",
+    "vboxnet",
+    "vmnet",
+    "mpqemubr",
+)
 _FOREIGN_VPN_PREFIXES: Tuple[str, ...] = (
     "tailscale",
     "wg",
@@ -190,6 +269,68 @@ _IPNet = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 def log(msg: str) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{ts}] [host-vpn-updater] {msg}", flush=True)
+
+
+def load_host_vpn_env(env_file: Optional[str] = None) -> bool:
+    """Safely load allowlisted VPN_* keys from vpn.env without shell execution (caller env wins)."""
+    path = env_file or os.environ.get("HOST_VPN_ENV_FILE") or os.path.join(ETC_DIR, "vpn.env")
+    if not path or not os.path.lexists(path):
+        return True
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        log(f"Refusing to load {path}: {exc}")
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            log(f"Refusing to load {path}: not a regular file")
+            return False
+        if os.geteuid() == 0:
+            if st.st_uid != 0:
+                log(f"Refusing to load {path}: owner UID={st.st_uid} (must be root/0)")
+                return False
+            if (st.st_mode & 0o077) != 0:
+                log(f"Refusing to load {path}: insecure mode {oct(stat.S_IMODE(st.st_mode))} (must be 0600)")
+                return False
+        elif (st.st_mode & 0o022) != 0:
+            log(f"Refusing to load {path}: group/world writable mode {oct(stat.S_IMODE(st.st_mode))}")
+            return False
+
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+            fd = -1
+            for raw_line in f:
+                line = raw_line.rstrip("\r\n").lstrip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                if not _ENV_KEY_RE.match(key) or _DISALLOWED_ENV_KEY_RE.match(key):
+                    log(f"Ignoring disallowed env key '{key}' in {path}")
+                    continue
+                if val.startswith('"'):
+                    m = re.match(r'^((?:[^"\\]|\\.)*)"(?:\s*(?:#.*)?)?$', val[1:])
+                    if m:
+                        val = re.sub(r'\\(["\\])', r"\1", m.group(1))
+                elif val.startswith("'"):
+                    m = re.match(r"^([^']*)'(?:\s*(?:#.*)?)?$", val[1:])
+                    if m:
+                        val = m.group(1)
+                else:
+                    if val.startswith("#"):
+                        val = ""
+                    else:
+                        val = re.split(r"\s+#", val, maxsplit=1)[0].rstrip()
+                if key not in os.environ:
+                    os.environ[key] = val
+        return True
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def sanitize_proxy_env() -> None:
@@ -236,6 +377,8 @@ def _is_blocked_ip(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> b
             return _is_blocked_ip(ipaddress.IPv4Address(ip.packed[-4:]))
         if ip.sixtofour is not None and _is_blocked_ip(ip.sixtofour):
             return True
+    if any(isinstance(ip, type(m.network_address)) and ip in m for m in _METADATA_NETS):
+        return True
     return (
         ip.is_loopback
         or ip.is_unspecified
@@ -247,18 +390,35 @@ def _is_blocked_ip(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> b
     )
 
 
-def is_ssrf_host(host: str) -> bool:
-    """Reject loopback, unspecified, link-local, private, CGNAT, reserved, multicast, and non-canonical IPv4 targets."""
+def _normalize_host_token(host: str) -> Optional[str]:
+    """NFKC + IDNA normalize a hostname or IP literal; return None for invalid/unsafe tokens."""
     if not host:
-        return True
-    cleaned = host.strip().lower().strip("[]").rstrip(".")
+        return None
+    cleaned = host.strip().strip("[]")
+    if not cleaned or "%" in cleaned or _CTRL_RE.search(cleaned) or any(ch.isspace() for ch in cleaned):
+        return None
+    nfkc = unicodedata.normalize("NFKC", cleaned).lower().rstrip(".")
+    if not nfkc or nfkc.startswith("-") or _CTRL_RE.search(nfkc) or any(ch.isspace() for ch in nfkc):
+        return None
+    try:
+        return str(ipaddress.ip_address(nfkc))
+    except ValueError:
+        pass
+    try:
+        ascii_host = nfkc.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError:
+        return None
+    if not ascii_host or ascii_host.startswith("-") or _CTRL_RE.search(ascii_host):
+        return None
+    return ascii_host
+
+
+def is_ssrf_host(host: str) -> bool:
+    """Reject loopback, unspecified, link-local, metadata, private, CGNAT, reserved, multicast, and non-canonical IPv4 targets."""
+    cleaned = _normalize_host_token(host)
     if not cleaned:
         return True
-    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
-        return True
-    if cleaned in {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}:
-        return True
-    if cleaned.endswith(".localhost"):
+    if cleaned in _BLOCKED_HOSTNAMES or cleaned.endswith(".localhost"):
         return True
     try:
         return _is_blocked_ip(ipaddress.ip_address(cleaned))
@@ -269,13 +429,14 @@ def is_ssrf_host(host: str) -> bool:
 def _normalize_query_host(host: str) -> Optional[str]:
     """Validate and IDNA-encode a DNS hostname (labels 1..63 chars, total <= 253)."""
     cleaned = (host or "").strip().strip("[]").rstrip(".")
-    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+    if not cleaned or "%" in cleaned or _CTRL_RE.search(cleaned) or any(ch.isspace() for ch in cleaned):
         return None
+    nfkc = unicodedata.normalize("NFKC", cleaned)
     try:
-        ascii_host = cleaned.encode("idna").decode("ascii").lower()
+        ascii_host = nfkc.encode("idna").decode("ascii").lower().rstrip(".")
     except UnicodeError:
         return None
-    if len(ascii_host) > 253:
+    if not ascii_host or len(ascii_host) > 253 or ascii_host.startswith("-"):
         return None
     labels = ascii_host.split(".")
     if not labels or not all(_DNS_LABEL_RE.match(lbl) for lbl in labels):
@@ -283,13 +444,28 @@ def _normalize_query_host(host: str) -> Optional[str]:
     return ascii_host
 
 
-def _subtract_metadata_cidr(net: _IPNet) -> List[_IPNet]:
-    if isinstance(net, ipaddress.IPv4Network) and net.overlaps(_METADATA_CIDR):
-        if net == _METADATA_CIDR:
-            return []
-        if _METADATA_CIDR.subnet_of(net):
-            return list(net.address_exclude(_METADATA_CIDR))
-    return [net]
+def _subtract_metadata_cidrs(net: _IPNet) -> List[_IPNet]:
+    parts: List[_IPNet] = [net]
+    for meta in _METADATA_NETS:
+        next_parts: List[_IPNet] = []
+        for part in parts:
+            if isinstance(part, type(meta)) and part.overlaps(meta):
+                if part == meta:
+                    continue
+                if meta.subnet_of(part):
+                    next_parts.extend(part.address_exclude(meta))
+                    continue
+            next_parts.append(part)
+        parts = next_parts
+    return parts
+
+
+def _is_allowed_lan_cidr(net: _IPNet) -> bool:
+    """Allow only private/loopback/link-local/ULA/CGNAT subnets; forbid 0.0.0.0/0, ::/0, and public prefixes."""
+    if net.prefixlen == 0:
+        return False
+    parents = _ALLOWED_LAN_V4_PARENTS if isinstance(net, ipaddress.IPv4Network) else _ALLOWED_LAN_V6_PARENTS
+    return any(net.subnet_of(parent) for parent in parents)
 
 
 def _parse_cidr_list(raw: Union[str, Iterable[str], None]) -> Tuple[List[_IPNet], List[str]]:
@@ -302,9 +478,13 @@ def _parse_cidr_list(raw: Union[str, Iterable[str], None]) -> Tuple[List[_IPNet]
             continue
         try:
             net = ipaddress.ip_network(t, strict=False)
-            nets.extend(_subtract_metadata_cidr(net))
         except ValueError:
             invalid.append(t)
+            continue
+        if not _is_allowed_lan_cidr(net):
+            invalid.append(t)
+            continue
+        nets.extend(_subtract_metadata_cidrs(net))
     return nets, invalid
 
 
@@ -385,7 +565,7 @@ def _parse_uri_common(
     server_ports: List[str] = []
     port: Optional[int] = 443
     try:
-        port = parsed.port or 443
+        port = 443 if parsed.port is None else parsed.port
     except ValueError:
         port = None
         if allow_port_range and "@" in parsed.netloc:
@@ -406,6 +586,12 @@ def _parse_uri_common(
     if is_ssrf_host(host):
         stats["skipped_ssrf"] += 1
         return None
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        if _normalize_query_host(host) is None:
+            stats["skipped_invalid"] += 1
+            return None
 
     q = {
         k.lower(): v[0]
@@ -419,16 +605,21 @@ def _apply_alpn_and_insecure(
     alpn_raw: str,
     insecure_flag: bool,
     allow_insecure: bool,
-) -> None:
+) -> bool:
     if alpn_raw:
-        alpn_list = [item.strip() for item in alpn_raw.split(",") if item.strip() and not _CRLF_RE.search(item)]
+        if _CTRL_RE.search(alpn_raw):
+            return False
+        alpn_list = [item.strip() for item in alpn_raw.split(",") if item.strip()]
         if alpn_list:
             tls_cfg["alpn"] = alpn_list
     if insecure_flag and allow_insecure:
         tls_cfg["insecure"] = True
+    return True
 
 
 def _validate_reality_pbk(pbk: str) -> bool:
+    if not pbk or not _B64_STRICT_RE.match(pbk):
+        return False
     norm = pbk.replace("+", "-").replace("/", "_")
     padded = norm + ("=" * ((-len(norm)) % 4))
     try:
@@ -446,7 +637,7 @@ def parse_vless_uri(
     parsed, host, port, _server_ports, q = common
 
     uuid = urllib.parse.unquote(parsed.username or "").strip()
-    if not uuid or _CRLF_RE.search(uuid):
+    if not uuid or _CTRL_RE.search(uuid) or not _UUID_RE.match(uuid):
         stats["skipped_invalid"] += 1
         return None
 
@@ -463,17 +654,25 @@ def parse_vless_uri(
     pcs = q.get("pcs", "").strip()
     service_name = (q.get("servicename") or q.get("path") or "").strip()
 
-    if _CRLF_RE.search(sni) or _CRLF_RE.search(flow) or _CRLF_RE.search(service_name):
+    if (
+        _CTRL_RE.search(sni)
+        or _CTRL_RE.search(flow)
+        or _CTRL_RE.search(service_name)
+        or _CTRL_RE.search(pbk)
+        or _CTRL_RE.search(sid)
+    ):
         stats["skipped_invalid"] += 1
         return None
 
-    is_encrypted = security in {"tls", "reality"}
-    insecure_flag = (
-        is_truthy(q.get("allowinsecure"))
-        or is_truthy(q.get("insecure"))
-        or (security == "tls" and bool(pcs))
-        or (not is_encrypted)
-    )
+    # Never allow plaintext VLESS or downgrade pinned certs (pcs) to insecure:true.
+    if security not in {"tls", "reality"}:
+        stats["skipped_insecure"] += 1
+        return None
+    if security == "tls" and pcs:
+        stats["skipped_insecure"] += 1
+        return None
+
+    insecure_flag = is_truthy(q.get("allowinsecure")) or is_truthy(q.get("insecure"))
     if insecure_flag and not allow_insecure:
         stats["skipped_insecure"] += 1
         return None
@@ -481,7 +680,7 @@ def parse_vless_uri(
     if fp and fp not in _VALID_UTLS_FPS:
         stats["skipped_invalid"] += 1
         return None
-    if flow not in _VALID_VLESS_FLOWS or (flow and not is_encrypted):
+    if flow not in _VALID_VLESS_FLOWS:
         stats["skipped_invalid"] += 1
         return None
 
@@ -494,29 +693,30 @@ def parse_vless_uri(
         "domain_resolver": "dns-direct",
     }
 
-    if flow and net_type == "tcp" and is_encrypted:
+    if flow and net_type == "tcp":
         outbound["flow"] = flow
 
-    if is_encrypted:
-        tls_cfg: Dict[str, Any] = {
-            "enabled": True,
-            "server_name": sni,
-            "utls": {"enabled": True, "fingerprint": fp or "chrome"},
-        }
-        if security == "reality":
-            if not pbk or not _validate_reality_pbk(pbk):
-                stats["skipped_invalid"] += 1
-                return None
-            if sid and (len(sid) > 16 or len(sid) % 2 != 0 or not _HEX_RE.match(sid)):
-                stats["skipped_invalid"] += 1
-                return None
-            reality_cfg: Dict[str, Any] = {"enabled": True, "public_key": pbk}
-            if sid:
-                reality_cfg["short_id"] = sid
-            tls_cfg["reality"] = reality_cfg
-        else:
-            _apply_alpn_and_insecure(tls_cfg, alpn_raw, insecure_flag, allow_insecure)
-        outbound["tls"] = tls_cfg
+    tls_cfg: Dict[str, Any] = {
+        "enabled": True,
+        "server_name": sni,
+        "utls": {"enabled": True, "fingerprint": fp or "chrome"},
+    }
+    if security == "reality":
+        if not pbk or not _validate_reality_pbk(pbk):
+            stats["skipped_invalid"] += 1
+            return None
+        if sid and (len(sid) > 16 or len(sid) % 2 != 0 or not _HEX_RE.match(sid)):
+            stats["skipped_invalid"] += 1
+            return None
+        reality_cfg: Dict[str, Any] = {"enabled": True, "public_key": pbk}
+        if sid:
+            reality_cfg["short_id"] = sid
+        tls_cfg["reality"] = reality_cfg
+    else:
+        if not _apply_alpn_and_insecure(tls_cfg, alpn_raw, insecure_flag, allow_insecure):
+            stats["skipped_invalid"] += 1
+            return None
+    outbound["tls"] = tls_cfg
 
     if net_type == "grpc":
         transport: Dict[str, Any] = {"type": "grpc"}
@@ -526,18 +726,43 @@ def parse_vless_uri(
     elif net_type == "ws":
         transport = {"type": "ws"}
         raw_path = q.get("path", "")
-        if _CRLF_RE.search(raw_path):
+        if _CTRL_RE.search(raw_path) or _ENCODED_CTRL_RE.search(raw_path):
             stats["skipped_invalid"] += 1
             return None
         if raw_path:
             ws_parts = urllib.parse.urlsplit(raw_path)
-            ws_q = urllib.parse.parse_qs(ws_parts.query, keep_blank_values=True)
-            ed_raw = (ws_q.pop("ed", [""])[0] or q.get("ed", "")).strip()
-            eh_raw = (ws_q.pop("eh", [""])[0] or "").strip()
-            clean_query = urllib.parse.urlencode(ws_q, doseq=True)
+            ws_pairs: List[Tuple[str, str]] = []
+            ed_raw = q.get("ed", "").strip()
+            eh_raw = ""
+            if ws_parts.query:
+                for item in ws_parts.query.split("&"):
+                    if not item:
+                        continue
+                    if "=" in item:
+                        k_raw, v_raw = item.split("=", 1)
+                    else:
+                        k_raw, v_raw = item, ""
+                    if _CTRL_RE.search(k_raw) or _CTRL_RE.search(v_raw) or _ENCODED_CTRL_RE.search(v_raw):
+                        stats["skipped_invalid"] += 1
+                        return None
+                    k_low = k_raw.lower()
+                    if k_low == "ed":
+                        ed_raw = v_raw.strip()
+                    elif k_low == "eh":
+                        eh_raw = v_raw.strip()
+                    else:
+                        ws_pairs.append((k_raw, v_raw))
+            clean_query = "&".join(f"{k}={v}" if v != "" else k for k, v in ws_pairs)
             clean_path = ws_parts.path + (f"?{clean_query}" if clean_query else "")
             if clean_path:
                 transport["path"] = clean_path
+            if eh_raw and (
+                _CTRL_RE.search(eh_raw)
+                or "%" in eh_raw
+                or not _HTTP_HDR_NAME_RE.match(eh_raw)
+            ):
+                stats["skipped_invalid"] += 1
+                return None
             if ed_raw:
                 ed_val = safe_int(ed_raw, 0, 1, 65536)
                 if ed_val:
@@ -545,7 +770,7 @@ def parse_vless_uri(
                     transport["early_data_header_name"] = eh_raw or "Sec-WebSocket-Protocol"
         ws_host = q.get("host", "").strip()
         if ws_host:
-            if _CRLF_RE.search(ws_host):
+            if _CTRL_RE.search(ws_host):
                 stats["skipped_invalid"] += 1
                 return None
             transport["headers"] = {"Host": ws_host}
@@ -568,22 +793,27 @@ def parse_hysteria2_uri(
     password = urllib.parse.unquote(parsed.username or "").strip()
     if parsed.password:
         password = f"{password}:{urllib.parse.unquote(parsed.password)}"
-    if not password:
+    if not password or _CTRL_RE.search(password):
         stats["skipped_invalid"] += 1
         return None
 
     sni = (q.get("sni") or host).strip()
     obfs_type = q.get("obfs", "").strip().lower()
     obfs_pass = q.get("obfs-password", "").strip()
-    if _CRLF_RE.search(sni) or _CRLF_RE.search(obfs_pass):
+    if _CTRL_RE.search(sni) or _CTRL_RE.search(obfs_pass):
         stats["skipped_invalid"] += 1
         return None
     if obfs_type and (obfs_type != "salamander" or not obfs_pass):
         stats["skipped_invalid"] += 1
         return None
 
+    # Never downgrade pinned pinSHA256 to insecure:true even when allow_insecure=True.
     pin_sha256 = q.get("pinsha256", "").strip()
-    insecure_flag = is_truthy(q.get("insecure")) or is_truthy(q.get("allowinsecure")) or bool(pin_sha256)
+    if pin_sha256:
+        stats["skipped_insecure"] += 1
+        return None
+
+    insecure_flag = is_truthy(q.get("insecure")) or is_truthy(q.get("allowinsecure"))
     if insecure_flag and not allow_insecure:
         stats["skipped_insecure"] += 1
         return None
@@ -596,7 +826,9 @@ def parse_hysteria2_uri(
         port, server_ports = mp_first, mp_ranges
 
     tls_cfg: Dict[str, Any] = {"enabled": True, "server_name": sni}
-    _apply_alpn_and_insecure(tls_cfg, q.get("alpn", "").strip(), insecure_flag, allow_insecure)
+    if not _apply_alpn_and_insecure(tls_cfg, q.get("alpn", "").strip(), insecure_flag, allow_insecure):
+        stats["skipped_invalid"] += 1
+        return None
 
     outbound: Dict[str, Any] = {
         "type": "hysteria2",
@@ -711,8 +943,14 @@ def parse_subscription_uris(
         "skipped_duplicate": 0,
         "selected": 0,
     }
-    inc_re = re.compile(node_filter, re.IGNORECASE) if node_filter.strip() else None
-    exc_re = re.compile(node_exclude, re.IGNORECASE) if node_exclude.strip() else None
+    try:
+        inc_re = re.compile(node_filter, re.IGNORECASE) if node_filter.strip() else None
+    except re.error as exc:
+        raise ValueError(f"Invalid VPN_NODE_FILTER regex: {exc}") from exc
+    try:
+        exc_re = re.compile(node_exclude, re.IGNORECASE) if node_exclude.strip() else None
+    except re.error as exc:
+        raise ValueError(f"Invalid VPN_NODE_EXCLUDE regex: {exc}") from exc
 
     seen_keys = set()
     parsed_nodes: List[Dict[str, Any]] = []
@@ -785,10 +1023,7 @@ def _dial_tcp(
         try:
             sock.settimeout(rem)
             if fwmark is not None:
-                try:
-                    sock.setsockopt(socket.SOL_SOCKET, SO_MARK, fwmark)
-                except OSError:
-                    pass
+                sock.setsockopt(socket.SOL_SOCKET, SO_MARK, fwmark)
             if source_address:
                 sock.bind(source_address)
             sock.connect(sockaddr)
@@ -804,10 +1039,19 @@ def _dial_tcp(
     raise OSError("No reachable targets")
 
 
-def _read_http_headers(sock: socket.socket, max_bytes: int = MAX_HTTP_HDR_BYTES) -> bytes:
-    """Read HTTP response headers one byte at a time so pipelined payload bytes are never over-read."""
+def _read_http_headers(
+    sock: socket.socket,
+    max_bytes: int = MAX_HTTP_HDR_BYTES,
+    deadline: Optional[float] = None,
+) -> bytes:
+    """Read HTTP response headers one byte at a time within a shared monotonic deadline."""
     buf = bytearray()
     while not buf.endswith(b"\r\n\r\n"):
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("Timed out while reading HTTP headers")
+            sock.settimeout(rem)
         ch = sock.recv(1)
         if not ch:
             raise OSError("Connection closed while reading HTTP headers")
@@ -854,7 +1098,8 @@ def _parse_dns_a_response(packet: bytes, expected_txid: int = 0) -> List[str]:
     if len(packet) < 12:
         return []
     txid, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", packet[:12])
-    if txid != expected_txid or not (flags & 0x8000) or (flags & 0x0F) != 0:
+    # Reject non-matching txid, non-response, TC=1 truncated, or non-NOERROR responses.
+    if txid != expected_txid or not (flags & 0x8000) or (flags & 0x0200) or (flags & 0x0F) != 0:
         return []
     offset = 12
     for _ in range(qdcount):
@@ -874,8 +1119,9 @@ def _parse_dns_a_response(packet: bytes, expected_txid: int = 0) -> List[str]:
             break
         if rtype == 1 and rclass == 1 and rdlength == 4:
             ip_str = str(ipaddress.IPv4Address(packet[offset : offset + 4]))
-            if not is_ssrf_host(ip_str):
-                ips.append(ip_str)
+            if is_ssrf_host(ip_str):
+                return []
+            ips.append(ip_str)
         offset += rdlength
     return sorted(set(ips))
 
@@ -884,9 +1130,10 @@ def _doh_query_ipv4(ascii_host: str, server: str, timeout: float, fwmark: Option
     query = _encode_dns_query(ascii_host, txid=0)
     b64q = base64.urlsafe_b64encode(query).rstrip(b"=").decode("ascii")
     raw_sock = _dial_tcp([(socket.AF_INET, socket.SOCK_STREAM, 0, (server, 443))], timeout=timeout, fwmark=fwmark)
-    tls_sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=server)
+    tls_sock: Optional[ssl.SSLSocket] = None
     resp: Optional[http.client.HTTPResponse] = None
     try:
+        tls_sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=server)
         tls_sock.settimeout(timeout)
         req = (
             f"GET /dns-query?dns={b64q} HTTP/1.1\r\n"
@@ -909,8 +1156,9 @@ def _doh_query_ipv4(ascii_host: str, server: str, timeout: float, fwmark: Option
                 resp.close()
             except OSError:
                 pass
+        sock_to_close = tls_sock if tls_sock is not None else raw_sock
         try:
-            tls_sock.close()
+            sock_to_close.close()
         except OSError:
             pass
 
@@ -952,17 +1200,23 @@ def _resolve_ipv4_marked(
         except (OSError, ssl.SSLError, ValueError, http.client.HTTPException):
             continue
 
-    if cache is not None:
+    if resolved and cache is not None:
         with cache_lock if cache_lock else contextlib.nullcontext():
             cache[ascii_host] = list(resolved)
     return resolved
+
+
+def _is_docker_bridge_name(iface: str) -> bool:
+    if iface == "br-lan":
+        return False
+    return iface == "docker0" or iface.startswith(_DOCKER_BRIDGE_PREFIXES)
 
 
 def inspect_host_interfaces(
     ip_addr_output: Optional[str] = None,
     tun_iface: str = DEFAULT_TUN_IFACE,
 ) -> Dict[str, Any]:
-    """Inspect active Linux host IPv4 interfaces for TUN collision avoidance, Docker bridges, and foreign VPNs."""
+    """Inspect active Linux host IPv4 interfaces for TUN collision avoidance, Docker/VM bridges, and UP foreign VPNs."""
     info: Dict[str, Any] = {"all_networks": [], "docker_bridges": [], "foreign_vpns": []}
     raw = ip_addr_output
     if raw is None:
@@ -971,6 +1225,19 @@ def inspect_host_interfaces(
             raw = res.stdout if res.returncode == 0 else ""
         except Exception:
             raw = ""
+
+    up_ifaces: Optional[set] = None
+    if ip_addr_output is None:
+        try:
+            lres = subprocess.run(["ip", "-o", "link", "show", "up"], capture_output=True, text=True, timeout=3)
+            if lres.returncode == 0:
+                up_ifaces = set()
+                for line in lres.stdout.splitlines():
+                    parts = line.split(":", 2)
+                    if len(parts) >= 2:
+                        up_ifaces.add(parts[1].strip().split("@")[0])
+        except Exception:
+            up_ifaces = None
 
     seen_foreign = set()
     for line in raw.splitlines():
@@ -984,11 +1251,12 @@ def inspect_host_interfaces(
             net = ipaddress.ip_network(parts[parts.index("inet") + 1], strict=False)
             if isinstance(net, ipaddress.IPv4Network):
                 info["all_networks"].append(net)
-                if iface == "docker0" or iface.startswith(_DOCKER_BRIDGE_PREFIXES):
+                if _is_docker_bridge_name(iface):
                     info["docker_bridges"].append((iface, str(net)))
         except (ValueError, IndexError):
             pass
-        if iface.startswith(_FOREIGN_VPN_PREFIXES) and iface not in seen_foreign:
+        is_up = (iface in up_ifaces) if up_ifaces is not None else (",UP," in line or "<UP," in line or ",UP>" in line or "state UP" in line)
+        if is_up and iface.startswith(_FOREIGN_VPN_PREFIXES) and iface not in seen_foreign:
             seen_foreign.add(iface)
             info["foreign_vpns"].append(iface)
     return info
@@ -1013,15 +1281,30 @@ def pick_safe_tun_address(
     return DEFAULT_TUN_ADDRESS
 
 
+def _normalize_ipv6_mode(raw: Optional[str]) -> str:
+    mode = (raw or DEFAULT_IPV6_MODE).strip().lower()
+    if mode not in VALID_IPV6_MODES:
+        log(f"Warning: unknown VPN_IPV6_MODE '{mode}'; defaulting to '{DEFAULT_IPV6_MODE}'")
+        return DEFAULT_IPV6_MODE
+    return mode
+
+
+def _normalize_urltest_interval(raw: Optional[str]) -> str:
+    val = (raw or DEFAULT_URLTEST_INTERVAL).strip().lower()
+    return val if _VALID_DURATION_RE.match(val) else DEFAULT_URLTEST_INTERVAL
+
+
 def compute_route_exclude_addresses(
     allow_lan: bool = True,
     docker_mode: str = "auto",
     coexist_vpn: str = "safe",
     host_info: Optional[Dict[str, Any]] = None,
     lan_allow_cidrs: Optional[str] = None,
+    ipv6_mode: str = DEFAULT_IPV6_MODE,
 ) -> List[str]:
-    """Build tun-in.route_exclude_address (loopback + LAN/custom + Docker + Tailscale, never 169.254.169.254/32)."""
+    """Build tun-in.route_exclude_address (loopback + LAN/custom + Docker/VM + Tailscale, never metadata CIDRs)."""
     info = inspect_host_interfaces() if host_info is None else host_info
+    v6_mode = _normalize_ipv6_mode(ipv6_mode)
     excludes: List[str] = list(LOOPBACK_EXCLUDE_CIDRS)
     existing_v4: List[ipaddress.IPv4Network] = [n for n in _LOOPBACK_NETS if isinstance(n, ipaddress.IPv4Network)]
 
@@ -1030,14 +1313,18 @@ def compute_route_exclude_addresses(
         if raw_custom:
             custom_nets, bad = _parse_cidr_list(raw_custom)
             if bad:
-                log(f"Warning: ignoring invalid VPN_LAN_ALLOW_CIDRS entries: {', '.join(bad)}")
+                log(f"Warning: ignoring invalid/disallowed VPN_LAN_ALLOW_CIDRS entries: {', '.join(bad)}")
             for net in custom_nets:
                 excludes.append(str(net))
                 if isinstance(net, ipaddress.IPv4Network):
                     existing_v4.append(net)
         else:
-            excludes.extend(LAN_EXCLUDE_CIDRS)
-            existing_v4.extend(n for n in _LAN_NETS if isinstance(n, ipaddress.IPv4Network))
+            lan_cidrs = LAN_EXCLUDE_CIDRS if v6_mode == "tunnel" else LAN_EXCLUDE_CIDRS_V4_BLOCK
+            for raw_net in lan_cidrs:
+                for safe_net in _subtract_metadata_cidrs(ipaddress.ip_network(raw_net, strict=False)):
+                    excludes.append(str(safe_net))
+                    if isinstance(safe_net, ipaddress.IPv4Network):
+                        existing_v4.append(safe_net)
 
     if (docker_mode or "auto").strip().lower() != "off":
         for _iface, cidr in info.get("docker_bridges") or []:
@@ -1047,7 +1334,7 @@ def compute_route_exclude_addresses(
                 continue
             if not isinstance(bnet, ipaddress.IPv4Network):
                 continue
-            for safe_net in _subtract_metadata_cidr(bnet):
+            for safe_net in _subtract_metadata_cidrs(bnet):
                 if isinstance(safe_net, ipaddress.IPv4Network) and not any(
                     safe_net.subnet_of(parent) for parent in existing_v4
                 ):
@@ -1056,7 +1343,9 @@ def compute_route_exclude_addresses(
 
     if (coexist_vpn or "safe").strip().lower() == "safe":
         if any(str(f).startswith("tailscale") for f in (info.get("foreign_vpns") or [])):
-            excludes.append(TAILSCALE_CGNAT_CIDR)
+            for ts_cidr in (TAILSCALE_CGNAT_CIDR, TAILSCALE_IPV6_CIDR):
+                for safe_ts in _subtract_metadata_cidrs(ipaddress.ip_network(ts_cidr, strict=False)):
+                    excludes.append(str(safe_ts))
 
     return list(dict.fromkeys(excludes))
 
@@ -1066,7 +1355,7 @@ def _merge_excludes(
     previous: Iterable[str],
     host_info: Dict[str, Any],
 ) -> List[str]:
-    """Keep computed excludes plus safe custom non-RFC1918/non-metadata/non-Docker user excludes."""
+    """Keep computed excludes plus validated private/non-metadata/non-Docker user excludes."""
     merged = list(computed)
     docker_nets = []
     for _iface, cidr in host_info.get("docker_bridges") or []:
@@ -1079,11 +1368,12 @@ def _merge_excludes(
             net = ipaddress.ip_network(str(entry).strip(), strict=False)
         except ValueError:
             continue
-        if isinstance(net, ipaddress.IPv4Network) and net.overlaps(_METADATA_CIDR):
+        if not _is_allowed_lan_cidr(net):
             continue
         if any(isinstance(net, type(m)) and net.subnet_of(m) for m in (*_MANAGED_EXCLUDE_NETS, *docker_nets)):
             continue
-        merged.append(str(net))
+        for safe_net in _subtract_metadata_cidrs(net):
+            merged.append(str(safe_net))
     return list(dict.fromkeys(merged))
 
 
@@ -1092,7 +1382,11 @@ def parse_upstream_proxy(raw_url: str) -> Optional[Dict[str, Any]]:
     raw = (raw_url or "").strip()
     if not raw:
         return None
-    parsed = urllib.parse.urlsplit(raw)
+    redacted = redact_url(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        raise ValueError(f"Invalid VPN_UPSTREAM_PROXY URL: {redacted}")
     scheme = (parsed.scheme or "").lower()
     if scheme in {"socks", "socks5", "socks5h"}:
         ob_type, default_port = "socks", 1080
@@ -1102,9 +1396,12 @@ def parse_upstream_proxy(raw_url: str) -> Optional[Dict[str, Any]]:
         raise ValueError(f"Unsupported VPN_UPSTREAM_PROXY scheme: {scheme!r} (use http:// or socks5://)")
 
     host = (parsed.hostname or "").strip()
-    port = parsed.port or default_port
-    if not host or not (1 <= port <= 65535):
-        raise ValueError(f"Invalid VPN_UPSTREAM_PROXY address: {raw!r}")
+    try:
+        port = default_port if parsed.port is None else parsed.port
+    except ValueError:
+        raise ValueError(f"Invalid VPN_UPSTREAM_PROXY port: {redacted}")
+    if not host or _CTRL_RE.search(host) or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid VPN_UPSTREAM_PROXY address: {redacted}")
 
     ob: Dict[str, Any] = {
         "type": ob_type,
@@ -1118,9 +1415,15 @@ def parse_upstream_proxy(raw_url: str) -> Optional[Dict[str, Any]]:
     except ValueError:
         ob["domain_resolver"] = "dns-direct"
     if parsed.username:
-        ob["username"] = urllib.parse.unquote(parsed.username)
+        username = urllib.parse.unquote(parsed.username)
+        if _CTRL_RE.search(username):
+            raise ValueError(f"Invalid control character in VPN_UPSTREAM_PROXY credentials: {redacted}")
+        ob["username"] = username
     if parsed.password:
-        ob["password"] = urllib.parse.unquote(parsed.password)
+        password = urllib.parse.unquote(parsed.password)
+        if _CTRL_RE.search(password):
+            raise ValueError(f"Invalid control character in VPN_UPSTREAM_PROXY credentials: {redacted}")
+        ob["password"] = password
     return ob
 
 
@@ -1142,14 +1445,14 @@ def _probe_single_node(
     target_ips = _resolve_ipv4_marked(
         host, timeout=min(timeout, 2.0), fwmark=fwmark, cache=dns_cache, cache_lock=dns_lock
     )
-    if not target_ips:
+    if not target_ips or any(is_ssrf_host(ip_s) for ip_s in target_ips):
         return False, 9999.0
 
     # Hysteria2 uses QUIC/UDP: check DNS only and return neutral 0.0ms so DNS time never biases TCP RTT.
     if node["type"] == "hysteria2":
         return True, 0.0
 
-    targets = [(socket.AF_INET, socket.SOCK_STREAM, 0, (ip_s, port)) for ip_s in target_ips[:2] if not is_ssrf_host(ip_s)]
+    targets = [(socket.AF_INET, socket.SOCK_STREAM, 0, (ip_s, port)) for ip_s in target_ips[:2]]
     t0 = time.monotonic()
     try:
         sock = _dial_tcp(targets, timeout=timeout, fwmark=fwmark)
@@ -1169,7 +1472,7 @@ def probe_reachable_nodes(
     if not candidates:
         return [], 0, 0
 
-    probe_pool = candidates[: min(len(candidates), max(max_nodes * 4, 120))]
+    probe_pool = candidates[: min(len(candidates), max(max_nodes * 4, 120), MAX_PROBE_POOL)]
     dns_cache: Dict[str, List[str]] = {}
     dns_lock = threading.Lock()
     results: List[Tuple[int, Dict[str, Any], float]] = []
@@ -1189,7 +1492,10 @@ def probe_reachable_nodes(
                 continue
 
     if not results:
-        fallback = _select_balanced_nodes(candidates, protocol_order, max_nodes=max_nodes)
+        safe_fallback_pool = [n for n in candidates if not is_ssrf_host(str(n.get("server") or ""))]
+        if not safe_fallback_pool:
+            return [], len(probe_pool), 0
+        fallback = _select_balanced_nodes(safe_fallback_pool, protocol_order, max_nodes=max_nodes)
         return _assign_unique_tags(fallback), len(probe_pool), 0
 
     results.sort(key=lambda item: (1 if is_low_priority_tag(item[1]["tag"]) else 0, item[2], item[0]))
@@ -1217,7 +1523,10 @@ def _normalize_domain_entry(raw: str) -> Tuple[Optional[str], bool]:
         return None, False
     except ValueError:
         pass
-    return (token, is_exact) if _VALID_DOMAIN_RE.match(token) else (None, False)
+    norm = _normalize_query_host(token)
+    if norm is None:
+        return None, False
+    return (norm, is_exact) if _VALID_DOMAIN_RE.match(norm) else (None, False)
 
 
 def resolve_agent_policy(
@@ -1290,20 +1599,27 @@ def _build_route_rules(
     allow_lan: bool = True,
     lan_allow_cidrs: Optional[str] = None,
     has_dns_in: bool = True,
+    ipv6_mode: str = DEFAULT_IPV6_MODE,
 ) -> List[Dict[str, Any]]:
-    rules: List[Dict[str, Any]] = [{"action": "sniff"}]
+    v6_mode = _normalize_ipv6_mode(ipv6_mode)
+    rules: List[Dict[str, Any]] = []
     if has_dns_in:
         rules.append({"inbound": "dns-in", "action": "hijack-dns"})
     rules.extend(
         [
+            {"action": "sniff"},
             {"protocol": "dns", "action": "hijack-dns"},
-            {"ip_cidr": [str(_METADATA_CIDR)], "action": "reject"},
+            {"ip_cidr": list(METADATA_CIDRS), "action": "reject"},
         ]
     )
+    if v6_mode == "block":
+        rules.append({"ip_version": 6, "action": "reject"})
     if allow_lan:
         raw_custom = (lan_allow_cidrs or "").strip()
         if raw_custom:
-            custom_nets, _ = _parse_cidr_list(raw_custom)
+            custom_nets, bad = _parse_cidr_list(raw_custom)
+            if bad:
+                log(f"Warning: ignoring invalid/disallowed VPN_LAN_ALLOW_CIDRS entries in route rules: {', '.join(bad)}")
             if custom_nets:
                 rules.append({"ip_cidr": [str(n) for n in custom_nets], "outbound": "direct"})
             rules.append({"ip_is_private": True, "action": "reject"})
@@ -1319,7 +1635,8 @@ def _build_route_rules(
             rules.append({"domain": exact_domains, "outbound": "proxy-select"})
         if suffix_domains:
             rules.append({"domain_suffix": suffix_domains, "outbound": "proxy-select"})
-        rules.append({"network": ["tcp", "udp"], "action": "reject"})
+        # Reject all non-allowlisted protocols including ICMP.
+        rules.append({"action": "reject"})
     return rules
 
 
@@ -1328,15 +1645,34 @@ def apply_agent_policy_rules(
     policy_info: Dict[str, Any],
     allow_lan: bool = True,
     lan_allow_cidrs: Optional[str] = None,
+    ipv6_mode: str = DEFAULT_IPV6_MODE,
 ) -> None:
+    invalid_entries = list(policy_info.get("invalid_entries") or [])
+    if invalid_entries:
+        log(f"Warning: ignoring invalid VPN_AGENT_POLICY entries: {', '.join(invalid_entries)}")
+
     has_dns_in = any(
         isinstance(ib, dict) and ib.get("tag") == "dns-in" for ib in (cfg.get("inbounds") or [])
     )
     cfg.setdefault("route", {})["rules"] = _build_route_rules(
-        policy_info, allow_lan=allow_lan, lan_allow_cidrs=lan_allow_cidrs, has_dns_in=has_dns_in
+        policy_info,
+        allow_lan=allow_lan,
+        lan_allow_cidrs=lan_allow_cidrs,
+        has_dns_in=has_dns_in,
+        ipv6_mode=ipv6_mode,
     )
 
     dns = cfg.setdefault("dns", {})
+    servers = dns.get("servers")
+    if not isinstance(servers, list) or not any(
+        isinstance(s, dict) and s.get("tag") == "dns-remote" for s in servers
+    ):
+        existing_tags = {s.get("tag") for s in (servers or []) if isinstance(s, dict)}
+        merged_servers = [s for s in _default_dns_servers() if s["tag"] not in existing_tags]
+        if isinstance(servers, list):
+            merged_servers.extend(servers)
+        dns["servers"] = merged_servers
+
     if policy_info.get("policy") == "allowlist":
         dns_rules: List[Dict[str, Any]] = []
         exact_domains = list(policy_info.get("exact_domains") or [])
@@ -1351,6 +1687,17 @@ def apply_agent_policy_rules(
         dns.pop("rules", None)
 
 
+def _fsync_dir(dir_path: str) -> None:
+    try:
+        dfd = os.open(dir_path, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
 def _atomic_write_text(path: str, content: str, mode: int = 0o600) -> None:
     dir_path = os.path.dirname(path) or "."
     os.makedirs(dir_path, exist_ok=True)
@@ -1358,8 +1705,11 @@ def _atomic_write_text(path: str, content: str, mode: int = 0o600) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
+        _fsync_dir(dir_path)
     except Exception:
         try:
             os.remove(tmp_path)
@@ -1428,6 +1778,8 @@ def _sync_runtime_fields(
     allow_lan: bool,
     lan_allow_cidrs: Optional[str],
     force_tun_replace: bool = False,
+    ipv6_mode: str = DEFAULT_IPV6_MODE,
+    urltest_interval: str = DEFAULT_URLTEST_INTERVAL,
 ) -> Tuple[bool, List[str]]:
     """Apply runtime topology, ports, security policy, and sing-box 1.12 hardening consistently."""
     before = json.dumps(cfg, sort_keys=True)
@@ -1437,6 +1789,8 @@ def _sync_runtime_fields(
     safe_stack = (tun_stack or DEFAULT_TUN_STACK).strip().lower()
     if safe_stack not in VALID_TUN_STACKS:
         safe_stack = DEFAULT_TUN_STACK
+    v6_mode = _normalize_ipv6_mode(ipv6_mode)
+    safe_urltest_interval = _normalize_urltest_interval(urltest_interval)
     safe_dns_port = safe_port(str(dns_listen_port), 1053)
     safe_mixed_port = safe_port(str(mixed_port), 2080)
     safe_clash_port = safe_port(str(clash_port), 9090)
@@ -1454,12 +1808,35 @@ def _sync_runtime_fields(
                 reasons.append("tun_in_removed(proxy)")
                 continue
             has_tun = True
-            addrs = ib.get("address") or ([ib["inet4_address"]] if ib.get("inet4_address") else [])
-            if force_tun_replace or not addrs or any(tun_cidr_overlaps(str(a), existing_nets) for a in addrs):
-                if ib.get("address") != [tun_address]:
+            # Migrate legacy inet4_address / inet6_address into unified address array.
+            legacy_addrs: List[str] = []
+            for lk in ("inet4_address", "inet6_address"):
+                lv = ib.pop(lk, None)
+                if isinstance(lv, list):
+                    legacy_addrs.extend(str(x) for x in lv if x)
+                elif isinstance(lv, str) and lv.strip():
+                    legacy_addrs.append(lv.strip())
+                if lv is not None:
+                    reasons.append(f"migrated_{lk}")
+            cur_addrs = list(ib.get("address") or []) + legacy_addrs
+            v4_addrs = [str(a) for a in cur_addrs if ":" not in str(a)]
+            v6_addrs = [str(a) for a in cur_addrs if ":" in str(a)] if v6_mode == "tunnel" else []
+            if force_tun_replace or not v4_addrs or any(tun_cidr_overlaps(a, existing_nets) for a in v4_addrs):
+                new_addrs = [tun_address, *v6_addrs]
+                if ib.get("address") != new_addrs:
                     reasons.append(f"tun_cidr->{tun_address}")
-                ib["address"] = [tun_address]
-                ib.pop("inet4_address", None)
+                ib["address"] = new_addrs
+            else:
+                new_addrs = [*v4_addrs, *v6_addrs]
+                if ib.get("address") != new_addrs:
+                    ib["address"] = new_addrs
+                    reasons.append("tun_address_normalized")
+            if ib.get("auto_route") is not True:
+                ib["auto_route"] = True
+                reasons.append("auto_route->true")
+            if ib.get("strict_route") is not True:
+                ib["strict_route"] = True
+                reasons.append("strict_route->true")
             for key, val in (("interface_name", tun_iface), ("mtu", safe_mtu), ("stack", safe_stack)):
                 if val and ib.get(key) != val:
                     ib[key] = val
@@ -1481,7 +1858,8 @@ def _sync_runtime_fields(
             ib["listen_port"] = target_port
             kept.append(ib)
         else:
-            kept.append(ib)
+            log(f"Warning: dropping unmanaged inbound '{tag or ib.get('type')}' during hardening")
+            reasons.append(f"dropped_inbound:{tag or ib.get('type')}")
 
     if not proxy_only and not has_tun:
         kept.insert(0, _make_tun_inbound(tun_iface, tun_address, safe_mtu, safe_stack, route_excludes))
@@ -1494,34 +1872,96 @@ def _sync_runtime_fields(
         reasons.append("dns_in_added")
     cfg["inbounds"] = kept
 
-    outbounds = [ob for ob in (cfg.get("outbounds") or []) if isinstance(ob, dict) and ob.get("tag")]
-    for ob in outbounds:
-        if ob.get("type") == "direct":
+    raw_outbounds = [ob for ob in (cfg.get("outbounds") or []) if isinstance(ob, dict) and ob.get("tag")]
+    outbounds: List[Dict[str, Any]] = []
+    dropped_tags = set()
+    direct_tags = {"direct"}
+    non_proxy_types = {"selector", "urltest", "direct", "block", "dns"}
+
+    for ob in raw_outbounds:
+        ob_type = str(ob.get("type") or "").strip().lower()
+        tag = str(ob.get("tag"))
+        if ob_type == "direct":
+            direct_tags.add(tag)
+            if tag == "direct":
+                ob["routing_mark"] = DEFAULT_FWMARK
+            else:
+                # Never stamp fwmark 0xff onto arbitrary user-defined direct outbounds.
+                if "routing_mark" in ob:
+                    ob.pop("routing_mark", None)
+                    reasons.append(f"removed_routing_mark:{tag}")
+        elif tag == "upstream-proxy":
             ob["routing_mark"] = DEFAULT_FWMARK
-        elif ob.get("tag") == "proxy-select":
-            members = [x for x in (ob.get("outbounds") or []) if x != "direct"]
+        elif ob_type not in non_proxy_types:
+            server = str(ob.get("server") or "").strip()
+            if server and is_ssrf_host(server):
+                log(f"Warning: dropping SSRF proxy outbound '{tag}' ({server})")
+                dropped_tags.add(tag)
+                reasons.append(f"dropped_ssrf_outbound:{tag}")
+                continue
+        outbounds.append(ob)
+
+    if not any(ob.get("tag") == "direct" and ob.get("type") == "direct" for ob in outbounds):
+        outbounds.append({"type": "direct", "tag": "direct", "routing_mark": DEFAULT_FWMARK})
+        reasons.append("direct_outbound_added")
+
+    for ob in outbounds:
+        tag = ob.get("tag")
+        if tag == "proxy-select":
+            members = [
+                x
+                for x in (ob.get("outbounds") or [])
+                if x not in direct_tags and x not in dropped_tags
+            ]
+            if len(members) != len(ob.get("outbounds") or []):
+                reasons.append("selector_direct_or_ssrf_removed")
             ob["outbounds"] = members
-            if ob.get("default") == "direct" or (members and ob.get("default") not in members):
-                ob["default"] = "auto-proxy" if "auto-proxy" in members else members[0]
-                reasons.append("selector_default_reset")
+            if members:
+                cur_def = ob.get("default")
+                if cur_def in direct_tags or cur_def in dropped_tags or cur_def not in members:
+                    ob["default"] = "auto-proxy" if "auto-proxy" in members else members[0]
+                    reasons.append("selector_default_reset")
+            else:
+                ob.pop("default", None)
+                reasons.append("selector_empty")
             ob["interrupt_exist_connections"] = True
-        elif ob.get("tag") == "auto-proxy":
-            ob["interval"] = "3m"
+        elif tag == "auto-proxy":
+            members = [
+                x
+                for x in (ob.get("outbounds") or [])
+                if x not in direct_tags and x not in dropped_tags
+            ]
+            if len(members) != len(ob.get("outbounds") or []):
+                reasons.append("urltest_direct_or_ssrf_removed")
+            ob["outbounds"] = members
+            ob["interval"] = safe_urltest_interval
             ob["tolerance"] = 150
-            ob["interrupt_exist_connections"] = False
+            ob["interrupt_exist_connections"] = True
     cfg["outbounds"] = outbounds
 
     dns = cfg.setdefault("dns", {})
-    dns.setdefault("servers", _default_dns_servers())
-    dns.setdefault("final", "dns-remote")
-    dns["strategy"] = "ipv4_only"
+    if not isinstance(dns.get("servers"), list) or not dns.get("servers"):
+        dns["servers"] = _default_dns_servers()
+    if dns.get("final") != "dns-remote":
+        dns["final"] = "dns-remote"
+        reasons.append("dns_final->dns-remote")
+    dns["strategy"] = "ipv4_only" if v6_mode == "block" else "prefer_ipv4"
     dns["independent_cache"] = True
 
     route = cfg.setdefault("route", {})
     route["auto_detect_interface"] = True
     route["default_mark"] = DEFAULT_FWMARK
     route["default_domain_resolver"] = "dns-direct"
-    apply_agent_policy_rules(cfg, policy_info, allow_lan=allow_lan, lan_allow_cidrs=lan_allow_cidrs)
+    if route.get("final") != "proxy-select":
+        route["final"] = "proxy-select"
+        reasons.append("route_final->proxy-select")
+    apply_agent_policy_rules(
+        cfg,
+        policy_info,
+        allow_lan=allow_lan,
+        lan_allow_cidrs=lan_allow_cidrs,
+        ipv6_mode=v6_mode,
+    )
 
     exp = cfg.setdefault("experimental", {})
     if cache_path:
@@ -1561,12 +2001,17 @@ def build_singbox_config(
     policy_info: Optional[Dict[str, Any]] = None,
     allow_lan: bool = True,
     lan_allow_cidrs: Optional[str] = None,
+    ipv6_mode: str = DEFAULT_IPV6_MODE,
+    urltest_interval: str = DEFAULT_URLTEST_INTERVAL,
 ) -> Dict[str, Any]:
-    """Build native Linux host sing-box 1.12 configuration preserving all D2-D5 invariants."""
-    if not nodes:
+    """Build native Linux host sing-box 1.12 configuration preserving all D1-D6 invariants."""
+    safe_nodes = [dict(n) for n in nodes if not is_ssrf_host(str(n.get("server") or ""))]
+    if not safe_nodes:
         raise ValueError("Cannot build sing-box config with zero valid proxy nodes")
 
-    node_outbounds: List[Dict[str, Any]] = [dict(n) for n in nodes]
+    v6_mode = _normalize_ipv6_mode(ipv6_mode)
+    safe_interval = _normalize_urltest_interval(urltest_interval)
+    node_outbounds: List[Dict[str, Any]] = safe_nodes
     upstream_ob = parse_upstream_proxy(upstream_proxy_url) if upstream_proxy_url.strip() else None
     if upstream_ob is not None:
         for n in node_outbounds:
@@ -1589,10 +2034,10 @@ def build_singbox_config(
             "tag": "auto-proxy",
             "outbounds": node_tags,
             "url": "https://www.gstatic.com/generate_204",
-            "interval": "3m",
+            "interval": safe_interval,
             "tolerance": 150,
             "idle_timeout": "30m",
-            "interrupt_exist_connections": False,
+            "interrupt_exist_connections": True,
         },
         *node_outbounds,
     ]
@@ -1605,7 +2050,7 @@ def build_singbox_config(
         excludes = (
             list(route_exclude_address)
             if route_exclude_address is not None
-            else list(LOOPBACK_EXCLUDE_CIDRS) + (list(LAN_EXCLUDE_CIDRS) if allow_lan else [])
+            else compute_route_exclude_addresses(allow_lan=allow_lan, ipv6_mode=v6_mode, host_info={"docker_bridges": [], "foreign_vpns": []})
         )
         inbounds.append(_make_tun_inbound(tun_iface, tun_address, mtu, tun_stack, excludes))
     inbounds.extend(
@@ -1617,7 +2062,12 @@ def build_singbox_config(
 
     cfg: Dict[str, Any] = {
         "log": {"level": "info", "timestamp": True},
-        "dns": {"servers": _default_dns_servers(), "final": "dns-remote", "strategy": "ipv4_only", "independent_cache": True},
+        "dns": {
+            "servers": _default_dns_servers(),
+            "final": "dns-remote",
+            "strategy": "ipv4_only" if v6_mode == "block" else "prefer_ipv4",
+            "independent_cache": True,
+        },
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
@@ -1636,12 +2086,19 @@ def build_singbox_config(
     resolved_policy = policy_info or resolve_agent_policy(
         policy=agent_policy, presets_raw=allow_presets, custom_domains_raw=allow_domains, extra_exact_domains=extra_exact_domains
     )
-    apply_agent_policy_rules(cfg, resolved_policy, allow_lan=allow_lan, lan_allow_cidrs=lan_allow_cidrs)
+    apply_agent_policy_rules(
+        cfg,
+        resolved_policy,
+        allow_lan=allow_lan,
+        lan_allow_cidrs=lan_allow_cidrs,
+        ipv6_mode=v6_mode,
+    )
     return cfg
 
 
-def build_sfa_export_config(host_cfg: Dict[str, Any]) -> Dict[str, Any]:
+def build_sfa_export_config(host_cfg: Dict[str, Any], ipv6_mode: str = DEFAULT_IPV6_MODE) -> Dict[str, Any]:
     """Produce an Android sing-box (SFA) copy without Linux fwmark, dns-in, clash_api, or host upstream-proxy."""
+    v6_mode = _normalize_ipv6_mode(ipv6_mode)
     cfg = copy.deepcopy(host_cfg)
     cfg["inbounds"] = [
         {"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "auto_route": True, "strict_route": True, "stack": "gvisor"}
@@ -1656,11 +2113,26 @@ def build_sfa_export_config(host_cfg: Dict[str, Any]) -> Dict[str, Any]:
         cleaned_outbounds.append(ob)
     cfg["outbounds"] = cleaned_outbounds
 
+    dns = cfg.setdefault("dns", {})
+    if v6_mode == "block":
+        dns["strategy"] = "ipv4_only"
+
     route = cfg.setdefault("route", {})
     route.pop("default_mark", None)
+    route["final"] = "proxy-select"
     rules = [r for r in (route.get("rules") or []) if not (isinstance(r, dict) and r.get("inbound") == "dns-in")]
     if not any(isinstance(r, dict) and r.get("action") == "sniff" for r in rules):
         rules.insert(0, {"action": "sniff"})
+    has_meta = any(
+        isinstance(r, dict) and r.get("action") == "reject" and set(METADATA_CIDRS).issubset(set(r.get("ip_cidr") or []))
+        for r in rules
+    )
+    if not has_meta:
+        rules.insert(1, {"ip_cidr": list(METADATA_CIDRS), "action": "reject"})
+    if v6_mode == "block" and not any(
+        isinstance(r, dict) and r.get("ip_version") == 6 and r.get("action") == "reject" for r in rules
+    ):
+        rules.insert(2, {"ip_version": 6, "action": "reject"})
     route["rules"] = rules
 
     exp = cfg.get("experimental") or {}
@@ -1691,13 +2163,16 @@ def harden_static_config(
     policy_info: Optional[Dict[str, Any]] = None,
     allow_lan: bool = True,
     lan_allow_cidrs: Optional[str] = None,
+    ipv6_mode: str = DEFAULT_IPV6_MODE,
+    urltest_interval: str = DEFAULT_URLTEST_INTERVAL,
 ) -> Dict[str, Any]:
     cfg = copy.deepcopy(raw_cfg)
+    v6_mode = _normalize_ipv6_mode(ipv6_mode)
     info = host_info or {"all_networks": [], "docker_bridges": [], "foreign_vpns": []}
     excludes = (
         list(route_exclude_address)
         if route_exclude_address is not None
-        else list(LOOPBACK_EXCLUDE_CIDRS) + (list(LAN_EXCLUDE_CIDRS) if allow_lan else [])
+        else compute_route_exclude_addresses(allow_lan=allow_lan, ipv6_mode=v6_mode, host_info=info)
     )
     resolved_policy = policy_info or resolve_agent_policy(
         policy=agent_policy, presets_raw=allow_presets, custom_domains_raw=allow_domains
@@ -1719,6 +2194,8 @@ def harden_static_config(
         policy_info=resolved_policy,
         allow_lan=allow_lan,
         lan_allow_cidrs=lan_allow_cidrs,
+        ipv6_mode=v6_mode,
+        urltest_interval=urltest_interval,
     )
     return cfg
 
@@ -1758,6 +2235,42 @@ def _create_safe_connection(
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     max_redirections = 5
 
+    def __init__(self, pin_origin: Optional[Tuple[str, int]] = None) -> None:
+        super().__init__()
+        self._pin_origin = pin_origin
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        location = headers.get("location") or headers.get("uri")
+        if not location:
+            raise urllib.request.HTTPError(req.full_url, code, msg, headers, fp)
+        newurl = urllib.parse.urljoin(req.full_url, location)
+        new_req = self.redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return fp
+        visited = dict(getattr(req, "redirect_dict", {}) or {})
+        visited[req.full_url] = visited.get(req.full_url, 0) + 1
+        if sum(visited.values()) > self.max_redirections or visited.get(newurl, 0) >= 4:
+            raise urllib.request.HTTPError(req.full_url, code, "Too many redirects", headers, fp)
+        new_req.redirect_dict = visited  # type: ignore[attr-defined]
+        try:
+            fp.read(MAX_REDIRECT_BODY_BYTES)
+        except Exception:
+            pass
+        try:
+            fp.close()
+        except Exception:
+            pass
+        return self.parent.open(new_req, timeout=getattr(req, "timeout", FETCH_TIMEOUT))
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(
         self,
         req: urllib.request.Request,
@@ -1767,7 +2280,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> Optional[urllib.request.Request]:
-        orig_scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
+        orig_parsed = urllib.parse.urlsplit(req.full_url)
+        orig_scheme = orig_parsed.scheme.lower()
         parsed = urllib.parse.urlsplit(newurl)
         new_scheme = parsed.scheme.lower()
         if new_scheme not in {"http", "https"}:
@@ -1776,6 +2290,15 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise ValueError("Blocked HTTPS to HTTP redirect downgrade")
         if is_ssrf_host(parsed.hostname or ""):
             raise ValueError("Blocked redirect to local or private address")
+        if self._pin_origin is not None:
+            orig_host, orig_port = self._pin_origin
+            new_host = _normalize_host_token(parsed.hostname or "")
+            try:
+                new_port = (443 if new_scheme == "https" else 80) if parsed.port is None else parsed.port
+            except ValueError:
+                raise ValueError("Blocked redirect with invalid port")
+            if new_host != orig_host or new_port != orig_port:
+                raise ValueError("Blocked cross-host or cross-port redirect during bootstrap")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -1790,6 +2313,7 @@ def _connect_via_upstream_proxy(
     if is_ssrf_host(target_host):
         raise ValueError(f"Blocked local/private subscription host: {target_host}")
 
+    deadline = time.monotonic() + max(0.2, float(timeout))
     proxy_host = str(proxy_cfg["server"])
     proxy_port = int(proxy_cfg["server_port"])
     proxy_type = str(proxy_cfg["type"])
@@ -1797,9 +2321,16 @@ def _connect_via_upstream_proxy(
     password = str(proxy_cfg.get("password") or "")
 
     targets = [(fam, st, pr, sa) for fam, st, pr, _c, sa in socket.getaddrinfo(proxy_host, proxy_port, 0, socket.SOCK_STREAM)]
-    sock = _dial_tcp(targets, timeout=timeout, fwmark=DEFAULT_FWMARK if use_fwmark else None)
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("Upstream proxy connection timed out")
+    sock = _dial_tcp(targets, timeout=rem, fwmark=DEFAULT_FWMARK if use_fwmark else None)
 
     try:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("Upstream proxy handshake timed out")
+        sock.settimeout(rem)
         if proxy_type == "socks":
             sock.sendall(b"\x05\x02\x00\x02" if (username or password) else b"\x05\x01\x00")
             ver, method = _read_exact(sock, 2)
@@ -1816,10 +2347,20 @@ def _connect_via_upstream_proxy(
             elif method != 0x00:
                 raise OSError(f"Unsupported SOCKS5 auth method: {method}")
 
-            host_b = target_host.strip("[]").encode("idna")
-            if len(host_b) > 255:
-                raise ValueError("Target hostname exceeds 255 bytes")
-            sock.sendall(b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + struct.pack("!H", int(target_port)))
+            cleaned_target = target_host.strip("[]")
+            port_bytes = struct.pack("!H", int(target_port))
+            try:
+                ip_obj = ipaddress.ip_address(cleaned_target)
+                if isinstance(ip_obj, ipaddress.IPv4Address):
+                    addr_req = b"\x01" + ip_obj.packed
+                else:
+                    addr_req = b"\x04" + ip_obj.packed
+            except ValueError:
+                host_b = cleaned_target.encode("idna")
+                if len(host_b) > 255:
+                    raise ValueError("Target hostname exceeds 255 bytes")
+                addr_req = b"\x03" + bytes([len(host_b)]) + host_b
+            sock.sendall(b"\x05\x01\x00" + addr_req + port_bytes)
             rep_hdr = _read_exact(sock, 4)
             if rep_hdr[0] != 5 or rep_hdr[1] != 0:
                 raise OSError(f"Upstream SOCKS5 CONNECT failed with reply code {rep_hdr[1]}")
@@ -1835,16 +2376,17 @@ def _connect_via_upstream_proxy(
             return sock
 
         cleaned_target = target_host.strip("[]")
+        if _CTRL_RE.search(cleaned_target):
+            raise ValueError("Invalid control character in CONNECT target")
         connect_target = f"[{cleaned_target}]:{int(target_port)}" if ":" in cleaned_target else f"{cleaned_target}:{int(target_port)}"
         hdr_lines = [f"CONNECT {connect_target} HTTP/1.1", f"Host: {connect_target}"]
         if username or password:
             token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
             hdr_lines.append(f"Proxy-Authorization: Basic {token}")
-        sock.sendall(("\r\n".join(hdr_lines) + "\r\n\r\n").encode("ascii"))
+        sock.sendall(("\r\n".join(hdr_lines) + "\r\n\r\n").encode("latin-1"))
 
-        status_line = _read_http_headers(sock).split(b"\r\n", 1)[0].decode("latin-1", errors="ignore")
-        parts = status_line.split()
-        if len(parts) < 2 or parts[1] != "200":
+        status_line = _read_http_headers(sock, deadline=deadline).split(b"\r\n", 1)[0].decode("latin-1", errors="ignore")
+        if not _HTTP_CONNECT_OK_RE.match(status_line):
             raise OSError(f"Upstream HTTP proxy CONNECT rejected: {status_line}")
         return sock
     except Exception:
@@ -1857,6 +2399,7 @@ def _connect_via_upstream_proxy(
 
 def _build_custom_opener(
     connect_fn: Callable[[Tuple[str, int], float, Optional[Tuple[str, int]]], socket.socket],
+    pin_origin: Optional[Tuple[str, int]] = None,
 ) -> urllib.request.OpenerDirector:
     class _HTTPConn(http.client.HTTPConnection):
         def connect(self) -> None:
@@ -1880,7 +2423,7 @@ def _build_custom_opener(
         urllib.request.ProxyHandler({}),
         _HTTPHandler(),
         _HTTPSHandler(),
-        _SafeRedirectHandler(),
+        _SafeRedirectHandler(pin_origin=pin_origin),
     )
 
 
@@ -1891,6 +2434,7 @@ def fetch_subscription_bytes(
     use_fwmark: bool = False,
     upstream_proxy_url: str = "",
     allow_http: Optional[bool] = None,
+    pin_origin: Optional[Tuple[str, int]] = None,
 ) -> bytes:
     parsed = urllib.parse.urlsplit(url)
     scheme = parsed.scheme.lower()
@@ -1902,18 +2446,25 @@ def fetch_subscription_bytes(
     if is_ssrf_host(parsed.hostname or ""):
         raise ValueError("Subscription URL points to a blocked local/private host")
 
+    deadline = time.monotonic() + max(1.0, float(timeout))
     req = urllib.request.Request(url, headers={"User-Agent": _GENERIC_UA, "Accept": "text/plain, */*"})
     proxy_cfg = parse_upstream_proxy(upstream_proxy_url) if (upstream_proxy_url or "").strip() else None
     if proxy_cfg is not None:
-        connect_fn = lambda addr, to, _src: _connect_via_upstream_proxy(addr, proxy_cfg, timeout=to, use_fwmark=use_fwmark)
+        connect_fn = lambda addr, to, _src: _connect_via_upstream_proxy(
+            addr, proxy_cfg, timeout=max(0.2, min(to, deadline - time.monotonic())), use_fwmark=use_fwmark
+        )
     elif use_fwmark:
-        connect_fn = lambda addr, to, src: _create_marked_connection(addr, timeout=to, source_address=src)
+        connect_fn = lambda addr, to, src: _create_marked_connection(
+            addr, timeout=max(0.2, min(to, deadline - time.monotonic())), source_address=src
+        )
     else:
-        connect_fn = lambda addr, to, src: _create_safe_connection(addr, timeout=to, source_address=src)
+        connect_fn = lambda addr, to, src: _create_safe_connection(
+            addr, timeout=max(0.2, min(to, deadline - time.monotonic())), source_address=src
+        )
 
     chunks: List[bytes] = []
     total = 0
-    with _build_custom_opener(connect_fn).open(req, timeout=timeout) as resp:
+    with _build_custom_opener(connect_fn, pin_origin=pin_origin).open(req, timeout=timeout) as resp:
         cl_hdr = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
         if cl_hdr:
             try:
@@ -1923,6 +2474,8 @@ def fetch_subscription_bytes(
                 if "exceeded" in str(exc):
                     raise
         while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError("Subscription download exceeded total timeout deadline")
             chunk = resp.read(65536)
             if not chunk:
                 break
@@ -1963,45 +2516,77 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
+def _has_valid_json_object(path: str) -> bool:
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+            return False
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return isinstance(data, dict)
+    except Exception:
+        return False
+
+
+def promote_last_good(state_dir: Optional[str] = None) -> bool:
+    base_state = state_dir or STATE_DIR
+    active_path = os.path.join(base_state, "config.active.json")
+    last_good_path = os.path.join(base_state, "config.last-good.json")
+    if not _has_valid_json_object(active_path):
+        return False
+    try:
+        with open(active_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        _atomic_write_text(last_good_path, content, mode=0o600)
+        return True
+    except OSError as exc:
+        log(f"Warning: could not promote config.last-good.json: {exc}")
+        return False
+
+
 def atomic_apply_config(
     cfg: Dict[str, Any],
     state_dir: Optional[str] = None,
     sing_box_bin: Optional[str] = None,
-    save_last_good: bool = True,
+    save_last_good: bool = False,
 ) -> Tuple[bool, bool, str]:
     base_state = state_dir or STATE_DIR
     sb_bin = sing_box_bin or SING_BOX_BIN
-    new_path = os.path.join(base_state, "config.new.json")
     active_path = os.path.join(base_state, "config.active.json")
     last_good_path = os.path.join(base_state, "config.last-good.json")
 
+    os.makedirs(base_state, exist_ok=True)
     serialized = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
-    _atomic_write_text(new_path, serialized, mode=0o600)
-    ok, err = validate_config_with_singbox(new_path, sing_box_bin=sb_bin)
-    if not ok:
-        try:
-            os.remove(new_path)
-        except OSError:
-            pass
-        return False, False, err
+    fd, tmp_path = tempfile.mkstemp(prefix=".config.new-", suffix=".json", dir=base_state)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(serialized)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, 0o600)
+        ok, err = validate_config_with_singbox(tmp_path, sing_box_bin=sb_bin)
+        if not ok:
+            return False, False, err
 
-    changed = file_sha256(active_path) != hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-    os.replace(new_path, active_path)
+        changed = file_sha256(active_path) != hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        os.replace(tmp_path, active_path)
+        _fsync_dir(base_state)
+        tmp_path = ""
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
     if save_last_good and (changed or not os.path.isfile(last_good_path)):
         _atomic_write_text(last_good_path, serialized, mode=0o600)
     return True, changed, ""
 
 
-def clear_singbox_cache(state_dir: Optional[str] = None) -> None:
-    base = state_dir or STATE_DIR
-    for suffix in ("cache.db", "cache.db-wal", "cache.db-shm"):
-        try:
-            os.remove(os.path.join(base, suffix))
-        except OSError:
-            pass
-
-
 def detect_init_restart_cmd() -> Optional[List[str]]:
+    if not _VALID_UNIT_NAME_RE.match(SINGBOX_UNIT):
+        log(f"Refusing to restart invalid unit name: {SINGBOX_UNIT!r}")
+        return None
     backend = (os.environ.get("VPN_INIT_BACKEND", "auto") or "auto").strip().lower()
     if backend == "auto":
         if os.path.isdir("/run/systemd/system") and shutil.which("systemctl"):
@@ -2016,66 +2601,78 @@ def detect_init_restart_cmd() -> Optional[List[str]]:
             backend = "none"
     svc_name = SINGBOX_UNIT[:-8] if SINGBOX_UNIT.endswith(".service") else SINGBOX_UNIT
     return {
-        "systemd": ["systemctl", "restart", SINGBOX_UNIT],
+        "systemd": ["systemctl", "restart", "--", SINGBOX_UNIT],
         "openrc": ["rc-service", svc_name, "restart"],
         "runit": ["sv", "restart", svc_name],
         "supervisor": ["supervisorctl", "restart", svc_name],
     }.get(backend)
 
 
-def restart_singbox() -> None:
-    clear_singbox_cache()
+def restart_singbox() -> bool:
+    """Restart sing-box without unlinking cache.db beforehand (ExecStartPre cleans cache.db* before start)."""
     cmd = detect_init_restart_cmd()
     if not cmd:
         log("No supported init backend detected; skipping automatic sing-box restart")
-        return
+        return False
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
         if res.returncode == 0:
-            log(f"Reloaded sing-box cleanly via {' '.join(cmd)} (cleared cache.db)")
-        else:
-            log(f"{' '.join(cmd)} returned {res.returncode}: {res.stderr.strip()}")
+            log(f"Reloaded sing-box cleanly via {' '.join(cmd)}")
+            return True
+        log(f"{' '.join(cmd)} returned {res.returncode}: {res.stderr.strip()}")
+        return False
     except Exception as exc:
         log(f"Could not restart sing-box automatically: {exc}")
+        return False
 
 
-def _maybe_restart(current_mode: str) -> None:
+def _maybe_restart(current_mode: str) -> bool:
     if current_mode == "direct":
         log("Skipping sing-box restart because host-vpn is in DIRECT mode")
-    else:
-        restart_singbox()
+        return True
+    return restart_singbox()
 
 
-def run_bootstrap_cmd(action: str, arg: Optional[str] = None) -> None:
+def run_bootstrap_cmd(action: str, arg: Optional[str] = None) -> bool:
+    if action not in {"bootstrap-allow", "bootstrap-revoke"}:
+        log(f"Refusing unsupported bootstrap action: {action!r}")
+        return False
+    if arg is not None and (not arg or arg.startswith("-") or _CTRL_RE.search(arg)):
+        log(f"Refusing invalid bootstrap argument: {arg!r}")
+        return False
     if not os.path.exists(VPN_CTL_BIN):
-        return
+        log(f"Bootstrap helper not found: {VPN_CTL_BIN}")
+        return False
     try:
-        subprocess.run([VPN_CTL_BIN, action] + ([arg] if arg else []), capture_output=True, text=True, timeout=10)
-    except Exception:
-        pass
+        cmd = [VPN_CTL_BIN, action] + ([arg] if arg else [])
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if res.returncode != 0:
+            log(f"{action} failed (exit {res.returncode}): {(res.stderr or res.stdout).strip()}")
+            return False
+        return True
+    except Exception as exc:
+        log(f"{action} execution failed: {exc}")
+        return False
 
 
 def _write_clash_secret(secret_path: str, secret: str) -> None:
+    """Persist clash_secret strictly as 0600 root:root (D4: never grant vpnstatus read access)."""
     _atomic_write_text(secret_path, secret + "\n", mode=0o600)
-    mode = 0o600
-    try:
-        os.chown(secret_path, 0, grp.getgrnam("vpnstatus").gr_gid)
-        mode = 0o640
-    except (KeyError, PermissionError, OSError):
-        pass
-    os.chmod(secret_path, mode)
 
 
 def ensure_clash_secret(run_vpn_dir: Optional[str] = None) -> str:
     secret_path = os.path.join(run_vpn_dir or RUN_VPN_DIR, "clash_secret")
     existing = read_text_file(secret_path)
     if existing and existing != "REPLACE_AT_RUNTIME":
+        try:
+            st = os.lstat(secret_path)
+            if stat.S_ISREG(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                os.chmod(secret_path, 0o600)
+        except OSError:
+            pass
         return existing
     generated = secrets.token_hex(24)
-    try:
-        _write_clash_secret(secret_path, generated)
-    except OSError:
-        pass
+    _write_clash_secret(secret_path, generated)
     return generated
 
 
@@ -2084,7 +2681,7 @@ def get_preferred_selected_node(active_path: str, run_vpn_dir: Optional[str] = N
     saved = read_text_file(os.path.join(run_vpn_dir or RUN_VPN_DIR, "selected_node"))
     if saved and saved not in {"direct", "auto-proxy"}:
         return saved
-    if os.path.isfile(active_path):
+    if _has_valid_json_object(active_path):
         try:
             with open(active_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
@@ -2100,14 +2697,15 @@ def get_preferred_selected_node(active_path: str, run_vpn_dir: Optional[str] = N
 def heal_active_config(
     active_path: str,
     host_info: Dict[str, Any],
-    safe_tun_addr: str,
-    route_excludes: List[str],
-    clash_secret: str,
-    clash_port: int,
+    safe_tun_addr: Optional[str] = None,
+    route_excludes: Optional[List[str]] = None,
+    clash_secret: str = "",
+    clash_port: int = 9090,
     dns_listen_port: int = 1053,
     state_dir: Optional[str] = None,
     sing_box_bin: Optional[str] = None,
     *,
+    tun_address: Optional[str] = None,
     tun_iface: str = DEFAULT_TUN_IFACE,
     tun_stack: str = DEFAULT_TUN_STACK,
     mtu: int = 1280,
@@ -2116,9 +2714,11 @@ def heal_active_config(
     policy_info: Optional[Dict[str, Any]] = None,
     allow_lan: bool = True,
     lan_allow_cidrs: Optional[str] = None,
+    ipv6_mode: str = DEFAULT_IPV6_MODE,
+    urltest_interval: str = DEFAULT_URLTEST_INTERVAL,
 ) -> bool:
     """Auto-heal persisted config.active.json when host topology, ports, or policy change (ST-3, ST-G9)."""
-    if not os.path.isfile(active_path):
+    if not _has_valid_json_object(active_path):
         return False
     try:
         with open(active_path, "r", encoding="utf-8") as f:
@@ -2128,16 +2728,18 @@ def heal_active_config(
     except Exception:
         return False
 
+    effective_tun_addr = tun_address or safe_tun_addr or DEFAULT_TUN_ADDRESS
+    effective_excludes = list(route_excludes) if route_excludes is not None else []
     modified, reasons = _sync_runtime_fields(
         cur_cfg,
         clash_secret=clash_secret,
         cache_path=None,
         tun_iface=tun_iface,
-        tun_address=safe_tun_addr,
+        tun_address=effective_tun_addr,
         tun_stack=tun_stack,
         mtu=mtu,
         proxy_only=proxy_only,
-        route_excludes=route_excludes,
+        route_excludes=effective_excludes,
         host_info=host_info,
         clash_port=clash_port,
         mixed_port=mixed_port,
@@ -2145,6 +2747,8 @@ def heal_active_config(
         policy_info=policy_info or resolve_agent_policy(),
         allow_lan=allow_lan,
         lan_allow_cidrs=lan_allow_cidrs,
+        ipv6_mode=ipv6_mode,
+        urltest_interval=urltest_interval,
     )
     if not modified:
         return False
@@ -2163,7 +2767,7 @@ def _sync_runtime_cli() -> int:
     secret_path = os.path.join(RUN_VPN_DIR, "clash_secret")
     lock_fd = _acquire_update_lock()
     try:
-        if not os.path.isfile(active_path):
+        if not _has_valid_json_object(active_path):
             ensure_clash_secret(RUN_VPN_DIR)
             return 0
         with open(active_path, "r", encoding="utf-8") as f:
@@ -2182,17 +2786,27 @@ def _sync_runtime_cli() -> int:
 
         exp = cfg.setdefault("experimental", {})
         clash = exp.setdefault("clash_api", {}) if isinstance(exp, dict) else {}
-        cfg_secret = str(clash.get("secret") or "").strip() if isinstance(clash, dict) else ""
-        if cfg_secret and cfg_secret != "REPLACE_AT_RUNTIME":
-            _write_clash_secret(secret_path, cfg_secret)
-        else:
-            secret = ensure_clash_secret(RUN_VPN_DIR)
-            if isinstance(clash, dict):
-                clash["secret"] = secret
+        existing_secret = read_text_file(secret_path)
+        if existing_secret and existing_secret != "REPLACE_AT_RUNTIME":
+            _write_clash_secret(secret_path, existing_secret)
+            if isinstance(clash, dict) and clash.get("secret") != existing_secret:
+                clash["secret"] = existing_secret
                 changed = True
+        else:
+            cfg_secret = str(clash.get("secret") or "").strip() if isinstance(clash, dict) else ""
+            if cfg_secret and cfg_secret != "REPLACE_AT_RUNTIME":
+                _write_clash_secret(secret_path, cfg_secret)
+            else:
+                secret = ensure_clash_secret(RUN_VPN_DIR)
+                if isinstance(clash, dict):
+                    clash["secret"] = secret
+                    changed = True
 
         if changed:
-            write_secure_json(active_path, cfg)
+            ok, _c, err = atomic_apply_config(cfg, state_dir=STATE_DIR, sing_box_bin=SING_BOX_BIN, save_last_good=False)
+            if not ok:
+                print(f"sync-runtime validation failed: {err}", file=sys.stderr)
+                return 1
         return 0
     except Exception as exc:
         print(f"sync-runtime failed: {exc}", file=sys.stderr)
@@ -2201,16 +2815,24 @@ def _sync_runtime_cli() -> int:
         _release_lock(lock_fd)
 
 
-def _acquire_update_lock() -> Optional[int]:
-    for base in (RUN_VPN_DIR, STATE_DIR):
+def _acquire_update_lock(timeout: float = 30.0) -> int:
+    """Acquire canonical /run/host-vpn/updater.lock fail-closed with bounded wait."""
+    os.makedirs(RUN_VPN_DIR, exist_ok=True)
+    lock_path = os.path.join(RUN_VPN_DIR, "updater.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    while True:
         try:
-            os.makedirs(base, exist_ok=True)
-            fd = os.open(os.path.join(base, "updater.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd
-        except OSError:
-            continue
-    return None
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise RuntimeError(f"Timed out acquiring {lock_path}")
+            time.sleep(0.1)
+        except OSError as exc:
+            os.close(fd)
+            raise RuntimeError(f"Failed acquiring {lock_path}: {exc}") from exc
 
 
 def _release_lock(fd: Optional[int]) -> None:
@@ -2223,20 +2845,51 @@ def _release_lock(fd: Optional[int]) -> None:
 
 
 def perform_update(cold_start: bool = False, export_sfa_path: str = "") -> bool:
+    """Hold updater.lock ONLY during fetch/parse/validate/replace; release BEFORE restarting sing-box."""
     sanitize_proxy_env()
-    lock_fd = _acquire_update_lock()
     try:
-        return _perform_update_locked(cold_start=cold_start, export_sfa_path=export_sfa_path)
+        lock_fd = _acquire_update_lock()
+    except RuntimeError as exc:
+        log(f"ERROR: {exc}")
+        return False
+    try:
+        ok, need_restart, current_mode, promote_after = _perform_update_locked(
+            cold_start=cold_start, export_sfa_path=export_sfa_path
+        )
     finally:
         _release_lock(lock_fd)
 
+    if ok and need_restart:
+        restarted = _maybe_restart(current_mode)
+        if restarted and promote_after:
+            promote_last_good(STATE_DIR)
+        elif not restarted:
+            log("Warning: sing-box restart failed; keeping previous config.last-good.json unchanged")
+    elif ok and promote_after and not export_sfa_path:
+        promote_last_good(STATE_DIR)
+    return ok
 
-def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") -> bool:
+
+def _perform_update_locked(
+    cold_start: bool = False, export_sfa_path: str = ""
+) -> Tuple[bool, bool, str, bool]:
     sub_url = (
         read_text_file(os.path.join(RUN_VPN_DIR, "subscription_url"))
         or os.environ.get("VPN_SUBSCRIPTION_URL", "").strip()
     )
-    sub_host = urllib.parse.urlsplit(sub_url).hostname or "" if sub_url else ""
+    sub_parsed = urllib.parse.urlsplit(sub_url) if sub_url else None
+    sub_scheme = (sub_parsed.scheme or "").lower() if sub_parsed else ""
+    sub_host_norm = _normalize_host_token(sub_parsed.hostname or "") if sub_parsed else None
+    try:
+        sub_port = (
+            ((443 if sub_scheme == "https" else 80) if sub_parsed.port is None else sub_parsed.port)
+            if sub_parsed
+            else 443
+        )
+    except ValueError:
+        sub_port = 0
+    sub_host = sub_host_norm or ""
+
     clash_secret = ensure_clash_secret(RUN_VPN_DIR)
     current_mode = (
         read_text_file(os.path.join(RUN_VPN_DIR, "mode")) or os.environ.get("VPN_FAIL_MODE", "strict")
@@ -2246,10 +2899,10 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
     active_path = os.path.join(STATE_DIR, "config.active.json")
     last_good_path = os.path.join(STATE_DIR, "config.last-good.json")
     static_path = os.path.join(ETC_DIR, "config.json")
-    had_existing_active = os.path.isfile(active_path)
+    had_existing_active = _has_valid_json_object(active_path)
 
     allow_insecure = is_truthy(os.environ.get("VPN_ALLOW_INSECURE", "0"))
-    probe_enabled = is_truthy(os.environ.get("VPN_PROBE_NODES", "1"))
+    probe_enabled = is_truthy(os.environ.get("VPN_PROBE_NODES", "0"))
     no_bootstrap = is_truthy(os.environ.get("VPN_NO_BOOTSTRAP", "0"))
     allow_lan = is_truthy(os.environ.get("VPN_ALLOW_LAN", "1"))
     lan_allow_cidrs = os.environ.get("VPN_LAN_ALLOW_CIDRS", "")
@@ -2261,12 +2914,14 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
     tun_iface = os.environ.get("VPN_TUN_IFACE", DEFAULT_TUN_IFACE).strip() or DEFAULT_TUN_IFACE
     tun_stack = os.environ.get("VPN_TUN_STACK", DEFAULT_TUN_STACK).strip().lower() or DEFAULT_TUN_STACK
     preferred_tun = os.environ.get("VPN_TUN_ADDRESS", DEFAULT_TUN_ADDRESS).strip() or DEFAULT_TUN_ADDRESS
+    ipv6_mode = _normalize_ipv6_mode(os.environ.get("VPN_IPV6_MODE", DEFAULT_IPV6_MODE))
+    urltest_interval = _normalize_urltest_interval(os.environ.get("VPN_URLTEST_INTERVAL", DEFAULT_URLTEST_INTERVAL))
 
     clash_port = safe_port(os.environ.get("VPN_CLASH_PORT"), 9090)
     mixed_port = safe_port(os.environ.get("VPN_MIXED_PORT"), 2080)
     dns_listen_port = safe_port(os.environ.get("VPN_DNS_LISTEN_PORT"), 1053)
     protocol_order = _normalize_protocol_order(os.environ.get("VPN_PROTOCOL_ORDER", "vless,hysteria2").split(","))
-    max_nodes = safe_int(os.environ.get("VPN_MAX_NODES"), 30, 1, 10000)
+    max_nodes = safe_int(os.environ.get("VPN_MAX_NODES"), 30, 1, 200)
     mtu = safe_int(os.environ.get("VPN_MTU"), 1280, 1200, 1500)
 
     if export_sfa_path:
@@ -2282,6 +2937,7 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
             coexist_vpn=coexist_vpn,
             host_info=host_info,
             lan_allow_cidrs=lan_allow_cidrs,
+            ipv6_mode=ipv6_mode,
         )
 
     agent_policy = os.environ.get("VPN_AGENT_POLICY", "open").strip().lower() or "open"
@@ -2298,11 +2954,20 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
     allow_bootstrap_fallback = is_truthy(os.environ.get("VPN_ALLOW_BOOTSTRAP_FALLBACK", "0"))
     can_bootstrap = (
         bool(sub_host)
+        and (1 <= sub_port <= 65535)
         and not no_bootstrap
         and not upstream_proxy
         and ((cold_start and not had_existing_active) or allow_bootstrap_fallback)
     )
-    do_probe = probe_enabled and not upstream_proxy and not (had_existing_active and not cold_start)
+    # D1/SB-08: direct SO_MARK=255 probing is opt-in (default 0) and unconditionally off
+    # when VPN_NO_BOOTSTRAP=1 or exporting SFA config or using an upstream proxy.
+    do_probe = (
+        probe_enabled
+        and not no_bootstrap
+        and not upstream_proxy
+        and not export_sfa_path
+        and not (had_existing_active and not cold_start)
+    )
 
     if sub_url:
         redacted = redact_url(sub_url)
@@ -2310,24 +2975,32 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
         try:
             if cold_start and can_bootstrap and not had_existing_active:
                 log(f"Cold-start bootstrap: temporarily allowing HTTPS to {sub_host}")
-                run_bootstrap_cmd("bootstrap-allow", sub_host)
+                if not run_bootstrap_cmd("bootstrap-allow", sub_host):
+                    raise RuntimeError(f"bootstrap-allow failed for {sub_host}")
                 bootstrap_opened = True
 
             log(f"Fetching subscription from {redacted}")
             try:
                 raw_bytes = fetch_subscription_bytes(
-                    sub_url, use_fwmark=bootstrap_opened, upstream_proxy_url=upstream_proxy
+                    sub_url,
+                    use_fwmark=False,
+                    upstream_proxy_url=upstream_proxy,
+                    pin_origin=(sub_host, sub_port) if (bootstrap_opened and sub_host and sub_port) else None,
                 )
             except Exception as tunnel_exc:
                 if can_bootstrap and not bootstrap_opened:
                     log(
                         f"Tunnel fetch failed ({tunnel_exc}); retrying once via scoped "
-                        f"bootstrap-allow + fwmark 0xff for {sub_host}"
+                        f"bootstrap-allow for {sub_host}"
                     )
-                    run_bootstrap_cmd("bootstrap-allow", sub_host)
+                    if not run_bootstrap_cmd("bootstrap-allow", sub_host):
+                        raise RuntimeError(f"bootstrap-allow retry failed for {sub_host}")
                     bootstrap_opened = True
                     raw_bytes = fetch_subscription_bytes(
-                        sub_url, use_fwmark=True, upstream_proxy_url=upstream_proxy
+                        sub_url,
+                        use_fwmark=False,
+                        upstream_proxy_url=upstream_proxy,
+                        pin_origin=(sub_host, sub_port) if (sub_host and sub_port) else None,
                     )
                 else:
                     raise
@@ -2338,7 +3011,7 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
                 bootstrap_opened = False
 
             uris = decode_subscription_payload(raw_bytes)
-            pool_cap = max(max_nodes * 4, 120) if do_probe else max_nodes
+            pool_cap = min(max(max_nodes * 4, 120), MAX_PROBE_POOL) if do_probe else max_nodes
             candidates, stats = parse_subscription_uris(
                 uris,
                 allow_insecure=allow_insecure,
@@ -2359,7 +3032,7 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
                 )
             else:
                 if probe_enabled and not do_probe:
-                    log("Skipping direct node pre-probe (steady-state refresh or upstream proxy active)")
+                    log("Skipping direct node pre-probe (VPN_NO_BOOTSTRAP=1, export, steady-state, or upstream proxy)")
                 nodes = candidates
 
             log(
@@ -2394,24 +3067,23 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
                     policy_info=policy_info,
                     allow_lan=allow_lan,
                     lan_allow_cidrs=lan_allow_cidrs,
+                    ipv6_mode=ipv6_mode,
+                    urltest_interval=urltest_interval,
                 )
                 if export_sfa_path:
-                    write_secure_json(export_sfa_path, build_sfa_export_config(cfg))
+                    write_secure_json(export_sfa_path, build_sfa_export_config(cfg, ipv6_mode=ipv6_mode))
                     log(f"Exported Android SFA config to {export_sfa_path}")
-                    return True
+                    return True, False, current_mode, False
 
-                ok, changed, err = atomic_apply_config(cfg)
+                ok, changed, err = atomic_apply_config(cfg, save_last_good=False)
                 if ok:
                     applied_default = (_find_outbound(cfg, "proxy-select") or {}).get("default", "auto-proxy")
                     log(
                         f"Applied dynamic host config ({len(nodes)} nodes, default={applied_default}, "
-                        f"stack={tun_stack}, excludes={len(route_excludes)}, changed={changed})"
+                        f"stack={tun_stack}, ipv6={ipv6_mode}, excludes={len(route_excludes)}, changed={changed})"
                     )
-                    if cold_start:
-                        clear_singbox_cache()
-                    if changed and (not cold_start or had_existing_active):
-                        _maybe_restart(current_mode)
-                    return True
+                    need_restart = bool(changed and (not cold_start or had_existing_active))
+                    return True, need_restart, current_mode, True
                 log(f"Validation failed for dynamic host config: {err}")
             else:
                 log("No usable proxy nodes remained after parsing/filtering")
@@ -2423,7 +3095,7 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
 
     if export_sfa_path:
         log("FATAL: Cannot export SFA config without a valid subscription")
-        return False
+        return False, False, current_mode, False
 
     sync_kwargs: Dict[str, Any] = dict(
         clash_secret=clash_secret,
@@ -2439,10 +3111,12 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
         policy_info=policy_info,
         allow_lan=allow_lan,
         lan_allow_cidrs=lan_allow_cidrs,
+        ipv6_mode=ipv6_mode,
+        urltest_interval=urltest_interval,
     )
 
     # Step 2: Cold-start fallback to config.last-good.json (with full runtime/policy re-sync)
-    if not had_existing_active and os.path.isfile(last_good_path):
+    if not had_existing_active and _has_valid_json_object(last_good_path):
         try:
             with open(last_good_path, "r", encoding="utf-8") as f:
                 lg_cfg = json.load(f)
@@ -2457,13 +3131,13 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
                 ok, _, err = atomic_apply_config(lg_cfg, save_last_good=False)
                 if ok:
                     log("Cold-start fallback: restored config.last-good.json")
-                    return True
+                    return True, False, current_mode, False
                 log(f"config.last-good.json failed validation: {err}")
         except Exception as exc:
             log(f"Could not load config.last-good.json: {exc}")
 
     # Step 3: Fallback to static /etc/host-vpn/config.json
-    if not had_existing_active and os.path.isfile(static_path):
+    if not had_existing_active and _has_valid_json_object(static_path):
         try:
             with open(static_path, "r", encoding="utf-8") as f:
                 static_cfg = json.load(f)
@@ -2473,10 +3147,10 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
                 route_exclude_address=route_excludes,
                 **sync_kwargs,
             )
-            ok, _, err = atomic_apply_config(hardened, save_last_good=True)
+            ok, _, err = atomic_apply_config(hardened, save_last_good=False)
             if ok:
                 log(f"Fallback: applied hardened static {static_path}")
-                return True
+                return True, False, current_mode, True
             log(f"Static {static_path} failed validation: {err}")
         except Exception as exc:
             log(f"Could not load static {static_path}: {exc}")
@@ -2484,15 +3158,15 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
     # Step 4: Keep & heal existing config.active.json (deferred here to avoid double sing-box check)
     if had_existing_active:
         healed = heal_active_config(active_path=active_path, route_excludes=route_excludes, **sync_kwargs)
-        if healed and not cold_start:
-            _maybe_restart(current_mode)
-        return True
+        need_restart = bool(healed and not cold_start)
+        return True, need_restart, current_mode, False
 
     log("FATAL: No valid subscription, last-good, or static host sing-box config available")
-    return False
+    return False, False, current_mode, False
 
 
 def main() -> int:
+    load_host_vpn_env()
     parser = argparse.ArgumentParser(description="host-vpn dynamic sing-box 1.12 subscription updater")
     parser.add_argument("--once", action="store_true", help="Run a single update and exit")
     parser.add_argument("--cold-start", action="store_true", help="Allow scoped cold-start bootstrap if needed")
@@ -2535,7 +3209,8 @@ def main() -> int:
     interval = safe_int(os.environ.get("VPN_REFRESH_INTERVAL"), 21600, 300, 604800)
 
     try:
-        perform_update(cold_start=True)
+        active_path = os.path.join(STATE_DIR, "config.active.json")
+        perform_update(cold_start=not _has_valid_json_object(active_path))
         while running:
             ready, _, _ = select.select([rfd], [], [], interval)
             if ready:

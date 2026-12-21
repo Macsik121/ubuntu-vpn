@@ -6,12 +6,12 @@ PartOf=host-vpn.target
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/host-vpn/vpn.env
 ExecStart=/usr/local/lib/host-vpn/vpn-watchdog.sh
 Restart=always
 RestartSec=5
-TimeoutStopSec=10
+TimeoutStopSec=25
 # Note: keep CAP_SETUID/CAP_SETGID, /run/user access & AF_UNIX for runuser/notify-send desktop alerts.
+# Note: ProtectSystem=full keeps /etc read-only; direct-file DNS distros need a dedicated drop-in helper.
 PrivateTmp=true
 ProtectSystem=full
 ProtectKernelModules=true

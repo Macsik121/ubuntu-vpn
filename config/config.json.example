@@ -1,6 +1,6 @@
 {
   "log": {
-    "level": "warn",
+    "level": "info",
     "timestamp": true
   },
   "dns": {
@@ -44,8 +44,6 @@
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
-        "169.254.0.0/16",
-        "fc00::/7",
         "fe80::/10"
       ]
     },
@@ -80,10 +78,10 @@
         "example-vless-reality"
       ],
       "url": "https://www.gstatic.com/generate_204",
-      "interval": "3m",
+      "interval": "15m",
       "tolerance": 150,
       "idle_timeout": "30m",
-      "interrupt_exist_connections": false
+      "interrupt_exist_connections": true
     },
     {
       "type": "vless",
@@ -131,8 +129,17 @@
       },
       {
         "ip_cidr": [
-          "169.254.169.254/32"
+          "169.254.169.254/32",
+          "169.254.170.2/32",
+          "169.254.169.250/32",
+          "169.254.169.253/32",
+          "fd00:ec2::254/128",
+          "100.100.100.200/32"
         ],
+        "action": "reject"
+      },
+      {
+        "ip_version": 6,
         "action": "reject"
       },
       {

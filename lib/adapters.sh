@@ -3,10 +3,11 @@
 # host-vpn — Distro-Agnostic Linux Host Adapters (D1, D2, D3, D4, D5)
 #
 # Provides 4 pluggable OS adapters + environment conflict detectors + shared
-# state/file/probe helpers so core VPN scripts stay identical across distros:
+# state/file/probe/validation helpers so core VPN scripts stay identical:
 #   1. InitAdapter     (systemd | openrc | runit | supervisor)
 #   2. DnsAdapter      (systemd-resolved | resolvconf | nat-redirect | direct-file)
-#   3. FirewallAdapter (detection: iptables-nft | iptables-legacy | iptables | nftables)
+#   3. FirewallAdapter (iptables-nft | iptables-legacy | iptables | nftables-only*)
+#      * nftables-only is detected and honestly reported unsupported until Phase 2.
 #   4. NotifyAdapter   (dbus-notify | dunst | none)
 # ==============================================================================
 
@@ -22,8 +23,92 @@ HOST_VPN_TARGET_UNIT="${HOST_VPN_TARGET_UNIT:-host-vpn.target}"
 HOST_VPN_RESOLV_CONF="${HOST_VPN_RESOLV_CONF:-/etc/resolv.conf}"
 
 # ------------------------------------------------------------------------------
-# 0. Shared State, Atomic File, TUN, Probe & Env Helpers
+# 0. Shared State, Validation, Atomic File, TUN, Probe & Env Helpers
 # ------------------------------------------------------------------------------
+
+# Canonical truthy check matching Python is_truthy(): 1|true|yes|on (NET-M01).
+is_truthy() {
+    local val="${1:-}"
+    val="${val%$'\r'}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    case "${val,,}" in
+        1|true|yes|on) return 0 ;;
+        *)             return 1 ;;
+    esac
+}
+
+is_valid_port() {
+    local p="${1:-}"
+    [[ "$p" =~ ^[0-9]+$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
+}
+
+# Validate Linux interface name (1..15 chars, no slash, dot-traversal, or leading '-').
+is_valid_iface() {
+    local iface="${1:-}"
+    (( ${#iface} >= 1 && ${#iface} <= 15 )) || return 1
+    [[ "$iface" =~ ^[a-zA-Z0-9_.-]+$ ]] || return 1
+    [[ "$iface" != -* && "$iface" != .* && "$iface" != *..* ]]
+}
+
+# Strict IPv4 literal check (4 octets, 0..255, no leading zeros except '0').
+is_valid_ipv4() {
+    local ip="${1:-}" o1 o2 o3 o4
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}" o4="${BASH_REMATCH[4]}"
+    local oct
+    for oct in "$o1" "$o2" "$o3" "$o4"; do
+        [[ "$oct" == "0" || "$oct" != 0* ]] || return 1
+        (( 10#$oct >= 0 && 10#$oct <= 255 )) || return 1
+    done
+    return 0
+}
+
+# Strict IPv4 or IPv6 literal check (uses Python ipaddress for IPv6 edge cases).
+is_valid_ip() {
+    local ip="${1:-}"
+    [[ -n "$ip" && "$ip" != -* && "$ip" != *[[:space:]]* ]] || return 1
+    if is_valid_ipv4 "$ip"; then
+        return 0
+    fi
+    [[ "$ip" == *:* ]] || return 1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import ipaddress, sys
+s = sys.argv[1]
+try:
+    ipaddress.IPv6Address(s)
+except Exception:
+    sys.exit(1)
+' "$ip" >/dev/null 2>&1
+        return $?
+    fi
+    [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]]
+}
+
+# Centralized Pango/HTML escaping + control/ANSI stripping for desktop notifications (ADP-10).
+sanitize_pango_markup() {
+    local s="${1:-}"
+    s="${s//$'\r'/ }"
+    s="${s//$'\n'/ }"
+    s="${s//$'\t'/ }"
+    if command -v sed >/dev/null 2>&1; then
+        # Use sed (not bash ${//} with '&') to stay safe under Bash 5.2 patsub_replacement
+        printf '%s' "$s" | LC_ALL=C sed -E $'s/\x1b\\[[0-9;?]*[ -/]*[@-~]//g; s/[\x01-\x1f\x7f]//g; s/&/\\&amp;/g; s/</\\&lt;/g; s/>/\\&gt;/g'
+        return 0
+    fi
+    local out="" i ch
+    for (( i = 0; i < ${#s}; i++ )); do
+        ch="${s:i:1}"
+        case "$ch" in
+            '&') out+='&amp;' ;;
+            '<') out+='&lt;' ;;
+            '>') out+='&gt;' ;;
+            *)   out+="$ch" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
 
 # Strip inherited system proxy env vars so internal VPN tooling never loops (D5).
 sanitize_proxy_env() {
@@ -61,20 +146,29 @@ write_file_atomic() {
     return 1
 }
 
-# 0-fork TUN presence check (rejects path traversal / empty iface).
+# 0-fork TUN presence check (rejects path traversal / empty iface / invalid names).
 is_tun_present() {
     local iface="${1:-}"
-    [[ -n "$iface" && "$iface" != */* && "$iface" != "." && "$iface" != ".." && -e "/sys/class/net/${iface}" ]]
+    is_valid_iface "$iface" && [[ -e "/sys/class/net/${iface}" ]]
 }
 
-# Lightweight L7 connectivity check against 204 endpoints (no custom UA).
+# Lightweight L7 connectivity check against configurable 204 endpoints (ADP-13).
+# Requires strict HTTP 204 unless VPN_PROBE_ACCEPT_200 is truthy.
 probe_l7_204() {
-    local timeout_s="${1:-4}" url code
+    local timeout_s="${1:-4}" url code accept_200=0
+    local urls_raw="${VPN_PROBE_URLS:-https://www.gstatic.com/generate_204 https://cp.cloudflare.com/generate_204}"
+    local -a urls=()
     command -v curl >/dev/null 2>&1 || return 1
-    for url in "https://www.gstatic.com/generate_204" "https://cp.cloudflare.com/generate_204"; do
+    is_truthy "${VPN_PROBE_ACCEPT_200:-0}" && accept_200=1
+    local IFS=' ,'
+    read -r -a urls <<< "$urls_raw"
+    unset IFS
+    for url in "${urls[@]}"; do
+        [[ "$url" == https://* || "$url" == http://* ]] || continue
         code="$(curl -4 -sS -o /dev/null -w '%{http_code}' --noproxy '*' \
-            --connect-timeout 3 --max-time "$timeout_s" "$url" 2>/dev/null || true)"
-        [[ "$code" == "200" || "$code" == "204" ]] && return 0
+            --connect-timeout 3 --max-time "$timeout_s" -- "$url" 2>/dev/null || true)"
+        [[ "$code" == "204" ]] && return 0
+        (( accept_200 == 1 )) && [[ "$code" == "200" ]] && return 0
     done
     return 1
 }
@@ -93,16 +187,27 @@ _is_allowed_vpn_env_key() {
 # Safe KEY=VALUE env loader (never executes shell commands; caller env wins).
 load_host_vpn_env() {
     local env_file="${1:-$HOST_VPN_ENV_FILE}"
-    [[ -e "$env_file" && -r "$env_file" ]] || return 0
+    [[ -e "$env_file" || -L "$env_file" ]] || return 0
+    if [[ -L "$env_file" ]]; then
+        echo "[adapters] Refusing to load ${env_file}: symlinks are disallowed" >&2
+        return 1
+    fi
     if [[ ! -f "$env_file" ]]; then
         echo "[adapters] Refusing to load ${env_file}: not a regular file" >&2
         return 1
     fi
+    [[ -r "$env_file" ]] || {
+        if (( EUID == 0 )); then
+            echo "[adapters] Refusing to load ${env_file}: not readable" >&2
+            return 1
+        fi
+        return 0
+    }
 
-    # ST-1 security gate: single stat call; fail closed when running as root.
+    # ST-1 / CTL-12 security gate: stat without -L; root requires 0600 (no group/other bits).
     if command -v stat >/dev/null 2>&1; then
         local owner_uid="" perm_oct="" perm_dec
-        read -r owner_uid perm_oct < <(stat -L -c '%u %a' "$env_file" 2>/dev/null || true)
+        read -r owner_uid perm_oct < <(stat -c '%u %a' "$env_file" 2>/dev/null || true)
         if [[ -z "$owner_uid" || -z "$perm_oct" || ! "$perm_oct" =~ ^[0-7]+$ ]]; then
             if (( EUID == 0 )); then
                 echo "[adapters] Refusing to load ${env_file}: stat failed or invalid metadata" >&2
@@ -114,7 +219,11 @@ load_host_vpn_env() {
                 echo "[adapters] Refusing to load ${env_file}: owner UID=${owner_uid} (must be root/0)" >&2
                 return 1
             fi
-            if (( (perm_dec & 022) != 0 )); then
+            if (( EUID == 0 && (perm_dec & 077) != 0 )); then
+                echo "[adapters] Refusing to load ${env_file}: insecure permissions 0${perm_oct} (must be 0600 root:root)" >&2
+                return 1
+            fi
+            if (( EUID != 0 && (perm_dec & 022) != 0 )); then
                 echo "[adapters] Refusing to load ${env_file}: insecure permissions 0${perm_oct} (must not be group/world writable)" >&2
                 return 1
             fi
@@ -186,19 +295,26 @@ detect_init_backend() {
     fi
 }
 
+_is_valid_unit_name() {
+    local u="${1:-}"
+    [[ -n "$u" && "$u" != -* && "$u" =~ ^[a-zA-Z0-9_.@-]+$ ]]
+}
+
 _init_ctl() {
     local dry_tag="$1" kind="$2" action="$3"
-    local backend sb_svc target_svc sup_sb sv_act
+    local backend sb_svc target_svc sv_act
     backend="$(detect_init_backend)" || return 1
 
-    if [[ "${VPN_ADAPTER_DRY_RUN:-0}" == "1" ]]; then
+    if is_truthy "${VPN_ADAPTER_DRY_RUN:-0}"; then
         printf '[dry-run] %s backend=%s\n' "$dry_tag" "$backend"
         return 0
     fi
 
     sb_svc="${HOST_VPN_SINGBOX_UNIT%.service}"
     target_svc="${HOST_VPN_TARGET_UNIT%.target}"
-    sup_sb="${sb_svc#host-vpn-}"
+    _is_valid_unit_name "$HOST_VPN_SINGBOX_UNIT" && _is_valid_unit_name "$HOST_VPN_TARGET_UNIT" \
+        || { echo "[adapters] Invalid unit/service name configured." >&2; return 1; }
+    # CM-01: keep supervisor program name identical across Bash and Python (host-vpn-sing-box)
     case "$action" in
         start)   sv_act="up" ;;
         stop)    sv_act="down" ;;
@@ -210,10 +326,24 @@ _init_ctl() {
     case "$kind" in
         singbox)
             case "$backend" in
-                systemd)    systemctl "$action" "$HOST_VPN_SINGBOX_UNIT" ;;
+                systemd)    systemctl "$action" -- "$HOST_VPN_SINGBOX_UNIT" ;;
                 openrc)     rc-service "$sb_svc" "$action" ;;
                 runit)      sv "$sv_act" "$sb_svc" ;;
-                supervisor) supervisorctl "$action" "$sup_sb" ;;
+                supervisor) supervisorctl "$action" "$sb_svc" ;;
+                *)          return 1 ;;
+            esac
+            ;;
+        helpers)
+            svcs=("${target_svc}-status" "${target_svc}-watchdog")
+            case "$backend" in
+                systemd)    systemctl "$action" -- "${target_svc}-status.service" "${target_svc}-watchdog.service" ;;
+                openrc)
+                    local s rc=0
+                    for s in "${svcs[@]}"; do rc-service "$s" "$action" || rc=1; done
+                    return "$rc"
+                    ;;
+                runit)      sv "$sv_act" "${svcs[@]}" ;;
+                supervisor) supervisorctl "$action" "${svcs[@]}" ;;
                 *)          return 1 ;;
             esac
             ;;
@@ -224,13 +354,10 @@ _init_ctl() {
                 svcs=("$sb_svc" "${target_svc}-status" "${target_svc}-watchdog")
             fi
             case "$backend" in
-                systemd)    systemctl "$action" "$HOST_VPN_TARGET_UNIT" ;;
+                systemd)    systemctl "$action" -- "$HOST_VPN_TARGET_UNIT" ;;
                 openrc)     rc-service "$target_svc" "$action" ;;
                 runit)      sv "$sv_act" "${svcs[@]}" ;;
-                supervisor)
-                    svcs[$([[ "$action" == "stop" ]] && echo 2 || echo 0)]="$sup_sb"
-                    supervisorctl "$action" "${svcs[@]}"
-                    ;;
+                supervisor) supervisorctl "$action" "${svcs[@]}" ;;
                 *)          return 1 ;;
             esac
             ;;
@@ -243,23 +370,29 @@ init_start_singbox()   { _init_ctl init_start_singbox   singbox start; }
 init_stop_singbox()    { _init_ctl init_stop_singbox    singbox stop; }
 init_start_stack()     { _init_ctl init_start_stack     stack   start; }
 init_stop_stack()      { _init_ctl init_stop_stack      stack   stop; }
+init_restart_helpers() { _init_ctl init_restart_helpers helpers restart; }
 
 init_is_singbox_running() {
     local backend sb_svc out
     backend="$(detect_init_backend)" || return 1
     sb_svc="${HOST_VPN_SINGBOX_UNIT%.service}"
+    _is_valid_unit_name "$HOST_VPN_SINGBOX_UNIT" || return 1
     case "$backend" in
-        systemd) systemctl is-active --quiet "$HOST_VPN_SINGBOX_UNIT" 2>/dev/null ;;
+        systemd) systemctl is-active --quiet -- "$HOST_VPN_SINGBOX_UNIT" 2>/dev/null ;;
         openrc)  rc-service "$sb_svc" status >/dev/null 2>&1 ;;
         runit)
             out="$(sv status "$sb_svc" 2>/dev/null)" || return 1
             [[ "$out" =~ ^run: ]]
             ;;
         supervisor)
-            out="$(supervisorctl status "${sb_svc#host-vpn-}" 2>/dev/null)" || return 1
+            # CM-01: exact unstripped service name host-vpn-sing-box
+            out="$(supervisorctl status "$sb_svc" 2>/dev/null)" || return 1
             [[ "$out" =~ (^|$'\n')[^[:space:]]+[[:space:]]+RUNNING([[:space:]]|$) ]]
             ;;
-        none) pgrep -x sing-box >/dev/null 2>&1 ;;
+        none)
+            # Avoid matching unrelated container sing-box processes (ADP-09)
+            pgrep -f -- "^${HOST_VPN_LIB_DIR}/sing-box([[:space:]]|$)" >/dev/null 2>&1
+            ;;
         *)    return 1 ;;
     esac
 }
@@ -268,25 +401,54 @@ init_is_singbox_running() {
 # 2. DnsAdapter (systemd-resolved | resolvconf | nat-redirect | direct-file)
 # ------------------------------------------------------------------------------
 _is_managed_resolv_symlink() {
-    local path="$1"
-    _RESOLV_TARGET="$(readlink -f "$path" 2>/dev/null || true)"
+    local path="$1" raw_target=""
+    _RESOLV_TARGET=""
+    if [[ -L "$path" ]]; then
+        raw_target="$(readlink "$path" 2>/dev/null || true)"
+    fi
+    _RESOLV_TARGET="$(readlink -f "$path" 2>/dev/null || printf '%s' "$raw_target")"
     case "$_RESOLV_TARGET" in
-        */systemd/resolve/*|*/NetworkManager/*|*/resolvconf/*) return 0 ;;
+        */systemd/resolve/*|*/NetworkManager/*|*/resolvconf/*|*/openresolv/*|*/connman/*|*/dhcpcd/*|*/netconfig/*|*/wicked/*)
+            return 0
+            ;;
+    esac
+    case "$raw_target" in
+        */systemd/resolve/*|*/NetworkManager/*|*/resolvconf/*|*/openresolv/*|*/connman/*|*/dhcpcd/*|*/netconfig/*|*/wicked/*)
+            return 0
+            ;;
     esac
     return 1
 }
 
+# ADP-04: Return 0 strictly when /etc/resolv.conf uses systemd-resolved's stub resolver
+# (127.0.0.53 / 127.0.0.54 ONLY) and never match /run/systemd/resolve/resolv.conf or mixed files.
 _resolv_uses_stub() {
-    local path="$1" target="" line
+    local path="$1" target="" line ns saw_stub=0 saw_other=0
+    local -a f
     target="$(readlink -f "$path" 2>/dev/null || true)"
-    [[ "$target" == *"/systemd/resolve/"* ]] && return 0
+    case "$target" in
+        */systemd/resolve/resolv.conf)
+            return 1
+            ;;
+    esac
     if [[ -f "$path" && -r "$path" ]]; then
         while IFS= read -r line || [[ -n "$line" ]]; do
             line="${line%$'\r'}"
-            [[ "$line" =~ ^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$) ]] && return 0
+            line="${line%%#*}"
+            read -ra f <<< "$line"
+            [[ "${f[0]:-}" == "nameserver" ]] || continue
+            ns="${f[1]:-}"
+            [[ -n "$ns" ]] || continue
+            if [[ "$ns" == "127.0.0.53" || "$ns" == "127.0.0.54" ]]; then
+                saw_stub=1
+            else
+                saw_other=1
+            fi
         done < "$path"
+        (( saw_stub == 1 && saw_other == 0 )) && return 0
+        return 1
     fi
-    return 1
+    [[ "$target" == *"/systemd/resolve/stub-resolv.conf" ]]
 }
 
 detect_dns_backend() {
@@ -299,7 +461,7 @@ detect_dns_backend() {
     fi
 
     local resolv_path="${HOST_VPN_RESOLV_CONF:-/etc/resolv.conf}"
-    local target=""
+    local target="" rc_bin="" rc_real=""
     [[ -e "$resolv_path" || -L "$resolv_path" ]] && target="$(readlink -f "$resolv_path" 2>/dev/null || true)"
 
     if command -v resolvectl >/dev/null 2>&1 \
@@ -312,24 +474,116 @@ detect_dns_backend() {
         echo "[adapters] systemd-resolved is active but ${resolv_path} does not use its stub; falling back." >&2
     fi
 
-    if command -v resolvconf >/dev/null 2>&1; then
-        case "$target" in
-            */systemd/resolve/*|*/NetworkManager/*) ;;
-            *) printf 'resolvconf\n'; return 0 ;;
-        esac
+    # ADP-05: detect /usr/sbin/resolvconf -> ../bin/resolvectl compat shim via readlink -f
+    rc_bin="$(command -v resolvconf 2>/dev/null || true)"
+    if [[ -n "$rc_bin" ]]; then
+        rc_real="$(readlink -f "$rc_bin" 2>/dev/null || printf '%s' "$rc_bin")"
+        if [[ "${rc_real##*/}" == "resolvectl" ]]; then
+            if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null && _resolv_uses_stub "$resolv_path"; then
+                printf 'systemd-resolved\n'
+                return 0
+            fi
+            echo "[adapters] Skipping resolvconf compat shim (${rc_bin} -> ${rc_real}); falling back to nat-redirect." >&2
+        else
+            case "$target" in
+                */systemd/resolve/*|*/NetworkManager/*|*/connman/*|*/dhcpcd/*|*/netconfig/*|*/wicked/*) ;;
+                *) printf 'resolvconf\n'; return 0 ;;
+            esac
+        fi
     fi
 
     # Transparent iptables/nftables NAT redirect (:53 -> 127.0.0.1:1053) never mutates /etc/resolv.conf
     printf 'nat-redirect\n'
 }
 
+_list_physical_links() {
+    command -v ip >/dev/null 2>&1 || return 0
+    local tun_iface="$1" line iface
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        iface="${line#*: }"
+        iface="${iface%%[:@]*}"
+        iface="${iface#"${iface%%[![:space:]]*}"}"
+        is_valid_iface "$iface" || continue
+        [[ "$iface" == "lo" || "$iface" == "$tun_iface" ]] && continue
+        case "$iface" in
+            docker*|br-*|podman*|cni*|virbr*|lxdbr*|incusbr*|lxcbr*|vboxnet*|vmnet*|mpqemubr*|veth*|tailscale*|wg*|tun*|tap*)
+                continue
+                ;;
+        esac
+        if [[ -e "/sys/class/net/${iface}/device" ]] || [[ "$iface" =~ ^(en|eth|wl|ww) ]]; then
+            printf '%s\n' "$iface"
+        fi
+    done < <(ip -o link show 2>/dev/null || true)
+}
+
+_parse_resolvectl_setting() {
+    local out="${1:-}"
+    case "${out,,}" in
+        *": resolve"*) printf 'resolve\n' ;;
+        *": yes"*)     printf 'yes\n' ;;
+        *": no"*)      printf 'no\n' ;;
+        *)             printf '\n' ;;
+    esac
+}
+
+_harden_physical_resolved_links() {
+    local tun_iface="$1"
+    local state_file="${HOST_VPN_RUN_DIR}/resolved-link-hardening.state"
+    local link mdns_val llmnr_val droute_val saved=""
+    local -a links=()
+    mapfile -t links < <(_list_physical_links "$tun_iface")
+    (( ${#links[@]} > 0 )) || return 0
+
+    if [[ ! -s "$state_file" ]]; then
+        for link in "${links[@]}"; do
+            mdns_val="$(_parse_resolvectl_setting "$(resolvectl mdns "$link" 2>/dev/null || true)")"
+            llmnr_val="$(_parse_resolvectl_setting "$(resolvectl llmnr "$link" 2>/dev/null || true)")"
+            droute_val="$(_parse_resolvectl_setting "$(resolvectl default-route "$link" 2>/dev/null || true)")"
+            saved+="${link}|${mdns_val}|${llmnr_val}|${droute_val}"$'\n'
+        done
+        saved="${saved%$'\n'}"
+        [[ -n "$saved" ]] && write_file_atomic "$state_file" "$saved" 0644 || true
+    fi
+
+    for link in "${links[@]}"; do
+        resolvectl mdns "$link" no 2>/dev/null || true
+        resolvectl llmnr "$link" no 2>/dev/null || true
+        resolvectl default-route "$link" false 2>/dev/null || true
+    done
+}
+
+_restore_physical_resolved_links() {
+    local state_file="${HOST_VPN_RUN_DIR}/resolved-link-hardening.state"
+    [[ -f "$state_file" && -r "$state_file" ]] || return 0
+    local link mdns_val llmnr_val droute_val
+    while IFS='|' read -r link mdns_val llmnr_val droute_val || [[ -n "$link" ]]; do
+        is_valid_iface "$link" || continue
+        [[ -e "/sys/class/net/${link}" ]] || continue
+        [[ "$mdns_val" =~ ^(yes|no|resolve)$ ]] && resolvectl mdns "$link" "$mdns_val" 2>/dev/null || true
+        [[ "$llmnr_val" =~ ^(yes|no|resolve)$ ]] && resolvectl llmnr "$link" "$llmnr_val" 2>/dev/null || true
+        [[ "$droute_val" =~ ^(yes|no)$ ]] && resolvectl default-route "$link" "$droute_val" 2>/dev/null || true
+    done < "$state_file"
+    rm -f "$state_file"
+}
+
+_warn_if_immutable_file() {
+    local path="$1" attrs=""
+    command -v lsattr >/dev/null 2>&1 || return 0
+    attrs="$(lsattr -d "$path" 2>/dev/null | awk '{print $1}' || true)"
+    [[ "$attrs" == *i* ]] && echo "[adapters] Hint: ${path} has immutable flag (+i); run 'chattr -i ${path}' if intended." >&2 || true
+}
+
 dns_activate_tun() {
     local tun_iface="${1:-${VPN_TUN_IFACE:-sing-tun}}"
     local dns_ip="${2:-1.1.1.1}"
+    is_valid_iface "$tun_iface" || { echo "[adapters] dns_activate_tun: invalid interface '${tun_iface}'" >&2; return 1; }
+    is_valid_ip "$dns_ip" || { echo "[adapters] dns_activate_tun: invalid DNS IP '${dns_ip}'" >&2; return 1; }
+
     local backend
     backend="$(detect_dns_backend)" || return 1
 
-    if [[ "${VPN_ADAPTER_DRY_RUN:-0}" == "1" ]]; then
+    if is_truthy "${VPN_ADAPTER_DRY_RUN:-0}"; then
         printf '[dry-run] dns_activate_tun backend=%s iface=%s dns=%s\n' "$backend" "$tun_iface" "$dns_ip"
         return 0
     fi
@@ -346,10 +600,12 @@ dns_activate_tun() {
             resolvectl dns "$tun_iface" "$dns_ip" || { echo "[adapters] resolvectl dns failed for ${tun_iface}" >&2; rc=1; }
             resolvectl domain "$tun_iface" '~.' || { echo "[adapters] resolvectl domain failed for ${tun_iface}" >&2; rc=1; }
             resolvectl default-route "$tun_iface" true || { echo "[adapters] resolvectl default-route failed for ${tun_iface}" >&2; rc=1; }
-            # Best-effort per-link hardening (older systemd versions may lack subcommands).
+            # Keep DoT disabled on sing-tun (sing-box handles upstream DoH after hijack)
             resolvectl dnsovertls "$tun_iface" no 2>/dev/null || true
             resolvectl mdns "$tun_iface" no 2>/dev/null || true
             resolvectl llmnr "$tun_iface" no 2>/dev/null || true
+            # ADP-06: harden physical links (mDNS/LLMNR/default-route) with revert state
+            _harden_physical_resolved_links "$tun_iface"
             resolvectl flush-caches 2>/dev/null || echo "[adapters] Warning: resolvectl flush-caches failed" >&2
             return "$rc"
             ;;
@@ -359,20 +615,44 @@ dns_activate_tun() {
                     echo "[adapters] resolvconf -a ${tun_iface}.inet failed" >&2
                     return 1
                 fi
+                # Warn if Debian resolvconf merged other nameservers ahead of sing-tun.inet (ADP-05)
+                if [[ -r "$resolv_path" ]] && grep -Eq "^[[:space:]]*nameserver[[:space:]]+" "$resolv_path"; then
+                    local mixed_ns=""
+                    mixed_ns="$(grep -E '^[[:space:]]*nameserver[[:space:]]+' "$resolv_path" | awk '{print $2}' | grep -vxF "$dns_ip" || true)"
+                    if [[ -n "$mixed_ns" ]]; then
+                        echo "[adapters] WARNING: resolvconf merged non-VPN nameservers alongside ${dns_ip}: $(tr '\n' ' ' <<< "$mixed_ns")" >&2
+                    fi
+                fi
             fi
             ;;
         direct-file)
+            # ADP-07: MUST return non-zero when refusing managed symlink overwrite
             if _is_managed_resolv_symlink "$resolv_path"; then
                 echo "[adapters] Refusing to overwrite managed symlink (${resolv_path} -> ${_RESOLV_TARGET}); use systemd-resolved or nat-redirect." >&2
-                return 0
+                return 1
             fi
+            # ADP-15: atomic backup; avoid overwriting original with our own sentinel
             if [[ -f "$resolv_path" && -r "$resolv_path" && ! -s "$orig_file" ]]; then
-                mkdir -p "$HOST_VPN_RUN_DIR" || { echo "[adapters] Cannot create ${HOST_VPN_RUN_DIR}" >&2; return 1; }
-                cp "$resolv_path" "$orig_file" && chmod 644 "$orig_file" \
-                    || { echo "[adapters] Failed to back up ${resolv_path}" >&2; return 1; }
+                local cur_content=""
+                cur_content="$(read_state_file "$resolv_path" "")"
+                if [[ "$cur_content" != "nameserver ${dns_ip}" ]]; then
+                    mkdir -p "$HOST_VPN_RUN_DIR" || { echo "[adapters] Cannot create ${HOST_VPN_RUN_DIR}" >&2; return 1; }
+                    local btmp
+                    btmp="$(mktemp "${HOST_VPN_RUN_DIR}/.resolv.conf.orig.XXXXXX")" || { echo "[adapters] Failed to create temp backup" >&2; return 1; }
+                    if cp "$resolv_path" "$btmp" && chmod 0644 "$btmp" && mv -f "$btmp" "$orig_file"; then
+                        :
+                    else
+                        rm -f "$btmp"
+                        echo "[adapters] Failed to back up ${resolv_path}" >&2
+                        return 1
+                    fi
+                fi
             fi
-            write_file_atomic "$resolv_path" "nameserver ${dns_ip}" 0644 \
-                || { echo "[adapters] Failed to update ${resolv_path}" >&2; return 1; }
+            if ! write_file_atomic "$resolv_path" "nameserver ${dns_ip}" 0644; then
+                _warn_if_immutable_file "$resolv_path"
+                echo "[adapters] Failed to update ${resolv_path}" >&2
+                return 1
+            fi
             ;;
         nat-redirect)
             return 0
@@ -386,10 +666,12 @@ dns_activate_tun() {
 
 dns_revert_tun() {
     local tun_iface="${1:-${VPN_TUN_IFACE:-sing-tun}}"
+    is_valid_iface "$tun_iface" || { echo "[adapters] dns_revert_tun: invalid interface '${tun_iface}'" >&2; return 1; }
+
     local backend
     backend="$(detect_dns_backend)" || return 1
 
-    if [[ "${VPN_ADAPTER_DRY_RUN:-0}" == "1" ]]; then
+    if is_truthy "${VPN_ADAPTER_DRY_RUN:-0}"; then
         printf '[dry-run] dns_revert_tun backend=%s iface=%s\n' "$backend" "$tun_iface"
         return 0
     fi
@@ -399,6 +681,7 @@ dns_revert_tun() {
     case "$backend" in
         systemd-resolved)
             local rc=0
+            _restore_physical_resolved_links
             if ! resolvectl revert "$tun_iface" 2>/dev/null && is_tun_present "$tun_iface"; then
                 echo "[adapters] resolvectl revert failed for ${tun_iface}" >&2
                 rc=1
@@ -412,8 +695,9 @@ dns_revert_tun() {
         direct-file)
             if [[ -s "$orig_file" ]]; then
                 if _is_managed_resolv_symlink "$resolv_path"; then
-                    echo "[adapters] Refusing to overwrite managed symlink (${resolv_path} -> ${_RESOLV_TARGET})." >&2
-                    return 0
+                    rm -f "$orig_file"
+                    echo "[adapters] Refusing to overwrite managed symlink (${resolv_path} -> ${_RESOLV_TARGET}); removed stale backup." >&2
+                    return 1
                 fi
                 local dir base tmp
                 dir="${resolv_path%/*}"
@@ -421,10 +705,11 @@ dns_revert_tun() {
                 [[ -n "$dir" ]] || dir="/"
                 base="${resolv_path##*/}"
                 tmp="$(mktemp "${dir}/.${base}.XXXXXX")" || return 1
-                if cp "$orig_file" "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$resolv_path"; then
+                if cp "$orig_file" "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$resolv_path"; then
                     rm -f "$orig_file"
                 else
                     rm -f "$tmp"
+                    _warn_if_immutable_file "$resolv_path"
                     echo "[adapters] Failed to restore ${resolv_path}" >&2
                     return 1
                 fi
@@ -441,14 +726,29 @@ dns_revert_tun() {
 }
 
 # ------------------------------------------------------------------------------
-# 3. FirewallAdapter Detection (iptables-nft | iptables-legacy | iptables | nftables)
+# 3. FirewallAdapter Detection (D3: iptables-nft supported; nftables-only honest)
 # ------------------------------------------------------------------------------
 detect_fw_backend() {
     local requested="${VPN_FW_BACKEND:-auto}"
     if [[ "$requested" != "auto" && -n "$requested" ]]; then
         case "$requested" in
-            iptables-nft|iptables-legacy|iptables|nftables|none) printf '%s\n' "$requested"; return 0 ;;
-            *) echo "[adapters] Unsupported firewall backend: ${requested}" >&2; return 1 ;;
+            iptables-nft|iptables-legacy|iptables)
+                printf '%s\n' "$requested"
+                return 0
+                ;;
+            nftables|nftables-only)
+                echo "[adapters] WARNING: nftables-only backend is unsupported until Phase 2 (requires iptables-nft/iptables-legacy/iptables)." >&2
+                printf 'nftables-only\n'
+                return 0
+                ;;
+            none)
+                printf 'none\n'
+                return 1
+                ;;
+            *)
+                echo "[adapters] Unsupported firewall backend: ${requested}" >&2
+                return 1
+                ;;
         esac
     fi
 
@@ -461,12 +761,45 @@ detect_fw_backend() {
     done
 
     if command -v nft >/dev/null 2>&1; then
-        printf 'nftables\n'
+        echo "[adapters] WARNING: nftables-only host detected; native nftables backend is unsupported until Phase 2." >&2
+        printf 'nftables-only\n'
         return 0
     fi
 
     printf 'none\n'
     return 1
+}
+
+# Returns 0 strictly for firewall backends implemented in Phase 1.
+fw_backend_is_supported() {
+    local backend="${1:-}"
+    [[ -n "$backend" ]] || backend="$(detect_fw_backend 2>/dev/null || echo none)"
+    case "$backend" in
+        iptables-nft|iptables-legacy|iptables) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# ADP-02: Detect active host firewall managers (UFW / firewalld) for coexistence warnings.
+detect_host_firewalls() {
+    local ufw_out="" fwd_backend=""
+    if command -v ufw >/dev/null 2>&1; then
+        if (( EUID == 0 )); then
+            ufw_out="$(ufw status 2>/dev/null | head -n 1 || true)"
+            [[ "$ufw_out" == *"Status: active"* ]] && printf 'ufw:active\n'
+        elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ufw 2>/dev/null; then
+            printf 'ufw:active\n'
+        fi
+    fi
+
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        if [[ -r /etc/firewalld/firewalld.conf ]]; then
+            fwd_backend="$(grep -E '^[[:space:]]*FirewallBackend=' /etc/firewalld/firewalld.conf | tail -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+        fi
+        printf 'firewalld:active(%s)\n' "${fwd_backend:-unknown}"
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        printf 'firewalld:active(unknown)\n'
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -490,9 +823,10 @@ detect_notify_backend() {
     fi
 }
 
-# Prints: "<user>|<uid>|<bus_path>|<display>|<wayland_display>" for first active desktop session
+# Prints: "<user>|<uid>|<bus_path>|<display>|<wayland_display>" (prefers active over online; ADP-14)
 discover_desktop_session() {
     local user="" uid="" bus="" disp="" wayland_disp=""
+    local online_user="" online_uid="" online_bus="" online_disp=""
 
     if command -v loginctl >/dev/null 2>&1; then
         local sid s_uid s_user _rest
@@ -513,11 +847,15 @@ discover_desktop_session() {
                 local mu="${sid_uid[$cur_id]:-}" muser="${sid_user[$cur_id]:-}"
                 [[ -n "$mu" && -n "$muser" ]] || return 1
                 [[ "$cur_type" == "x11" || "$cur_type" == "wayland" ]] || return 1
-                [[ "$cur_state" == "active" || "$cur_state" == "online" ]] || return 1
                 [[ -S "/run/user/${mu}/bus" ]] || return 1
-                user="$muser"; uid="$mu"; bus="/run/user/${mu}/bus"
-                disp="${cur_disp:-$([[ "$cur_type" == "x11" ]] && printf ':0' || true)}"
-                return 0
+                local mdisp="${cur_disp:-$([[ "$cur_type" == "x11" ]] && printf ':0' || true)}"
+                if [[ "$cur_state" == "active" ]]; then
+                    user="$muser"; uid="$mu"; bus="/run/user/${mu}/bus"; disp="$mdisp"
+                    return 0
+                elif [[ "$cur_state" == "online" && -z "$online_uid" ]]; then
+                    online_user="$muser"; online_uid="$mu"; online_bus="/run/user/${mu}/bus"; online_disp="$mdisp"
+                fi
+                return 1
             }
             while IFS= read -r line || [[ -n "$line" ]]; do
                 if [[ -z "$line" ]]; then
@@ -534,23 +872,51 @@ discover_desktop_session() {
             done < <(loginctl show-session "${sids[@]}" -p Id -p Type -p State -p Display 2>/dev/null || true)
             [[ -n "$uid" ]] || _match_session_stanza || true
             unset -f _match_session_stanza
+            if [[ -z "$uid" && -n "$online_uid" ]]; then
+                user="$online_user"; uid="$online_uid"; bus="$online_bus"; disp="$online_disp"
+            fi
         fi
     fi
 
-    # Fallback: scan /run/user/*/bus for first desktop user (UID >= 1000)
+    # Fallback: scan /run/user/*/bus verifying socket owner UID & graphical display (ADP-14)
     if [[ -z "$uid" ]]; then
-        local sock cand_uid cand_user
+        local sock cand_uid cand_user sock_owner="" xsock xowner=""
+        local fb_user="" fb_uid="" fb_bus="" fb_disp=""
         for sock in /run/user/*/bus; do
             [[ -S "$sock" ]] || continue
             cand_uid="${sock#/run/user/}"
             cand_uid="${cand_uid%/bus}"
             [[ "$cand_uid" =~ ^[0-9]+$ ]] && (( cand_uid >= 1000 )) || continue
+            if command -v stat >/dev/null 2>&1; then
+                sock_owner="$(stat -c '%u' "$sock" 2>/dev/null || true)"
+                [[ "$sock_owner" == "$cand_uid" ]] || continue
+            fi
             cand_user="$(id -nu "$cand_uid" 2>/dev/null || true)"
-            if [[ -n "$cand_user" ]]; then
-                user="$cand_user"; uid="$cand_uid"; bus="$sock"
+            [[ -n "$cand_user" ]] || continue
+            local has_wl=0 found_disp=""
+            local wcand
+            for wcand in "/run/user/${cand_uid}"/wayland-[0-9]*; do
+                if [[ -S "$wcand" ]]; then has_wl=1; break; fi
+            done
+            for xsock in /tmp/.X11-unix/X[0-9]*; do
+                [[ -S "$xsock" ]] || continue
+                if command -v stat >/dev/null 2>&1; then
+                    xowner="$(stat -c '%u' "$xsock" 2>/dev/null || true)"
+                    [[ "$xowner" == "$cand_uid" ]] || continue
+                fi
+                found_disp=":${xsock##*/X}"
                 break
+            done
+            if (( has_wl == 1 )) || [[ -n "$found_disp" ]]; then
+                user="$cand_user"; uid="$cand_uid"; bus="$sock"; disp="$found_disp"
+                break
+            elif [[ -z "$fb_uid" ]]; then
+                fb_user="$cand_user"; fb_uid="$cand_uid"; fb_bus="$sock"
             fi
         done
+        if [[ -z "$uid" && -n "$fb_uid" ]]; then
+            user="$fb_user"; uid="$fb_uid"; bus="$fb_bus"; disp="$fb_disp"
+        fi
     fi
 
     [[ -n "$user" && -n "$uid" && -n "$bus" ]] || return 1
@@ -567,15 +933,27 @@ discover_desktop_session() {
 }
 
 notify_desktop_user() {
-    local title="$1" body="$2" urgency="${3:-normal}" expire_ms="${4:-8000}"
+    local title="${1:-}" body="${2:-}" urgency="${3:-normal}" expire_ms="${4:-8000}"
 
-    [[ "${VPN_GUI_NOTIFICATIONS:-1}" == "1" ]] || return 0
+    is_truthy "${VPN_GUI_NOTIFICATIONS:-1}" || return 0
     local backend
     backend="$(detect_notify_backend)" || return 0
     [[ "$backend" != "none" ]] || return 0
 
-    if [[ "${VPN_ADAPTER_DRY_RUN:-0}" == "1" ]]; then
-        printf '[dry-run] notify_desktop_user backend=%s urgency=%s title=%s\n' "$backend" "$urgency" "$title"
+    case "$urgency" in
+        low|normal|critical) ;;
+        *) urgency="normal" ;;
+    esac
+    [[ "$expire_ms" =~ ^[0-9]+$ ]] || expire_ms="8000"
+
+    # ADP-10: centralized Pango/HTML escaping + control/ANSI stripping before display
+    local safe_title safe_body
+    safe_title="$(sanitize_pango_markup "$title")"
+    safe_body="$(sanitize_pango_markup "$body")"
+
+    if is_truthy "${VPN_ADAPTER_DRY_RUN:-0}"; then
+        printf '[dry-run] notify_desktop_user backend=%s urgency=%s title=%s body=%s\n' \
+            "$backend" "$urgency" "$safe_title" "$safe_body"
         return 0
     fi
 
@@ -599,13 +977,14 @@ notify_desktop_user() {
     [[ -n "$disp" ]] && env_args+=("DISPLAY=${disp}")
     [[ -n "$wayland_disp" ]] && env_args+=("WAYLAND_DISPLAY=${wayland_disp}")
 
+    # ADP-10: '--' prevents title/body starting with '-' from being parsed as CLI flags
     local -a notify_cmd=(
         timeout 3 "$nbin"
         -a "host-vpn"
         -u "$urgency"
         -t "$expire_ms"
         -h "string:x-canonical-private-synchronous:host-vpn"
-        "$title" "$body"
+        -- "$safe_title" "$safe_body"
     )
 
     if (( EUID == uid )); then
@@ -621,12 +1000,15 @@ notify_desktop_user() {
 # 5. Environment & Coexistence Detectors (D5: Docker, Foreign VPNs, System Proxy)
 # ------------------------------------------------------------------------------
 
-# Prints "<iface> <cidr>" for Docker / Podman / CNI / Libvirt bridges on the host
+# Prints "<iface> <cidr>" for container/VM bridges (ADP-03; excludes br-lan, includes IPv6).
 detect_docker_bridges() {
     local ip_output="${VPN_MOCK_IP_ADDR_OUTPUT:-}"
     if [[ -z "$ip_output" ]]; then
         command -v ip >/dev/null 2>&1 || return 0
         ip_output="$(ip -4 -o addr show 2>/dev/null || true)"
+        local ip6_output=""
+        ip6_output="$(ip -6 -o addr show scope global 2>/dev/null || true)"
+        [[ -n "$ip6_output" ]] && ip_output+="${ip_output:+$'\n'}${ip6_output}"
     fi
     [[ -n "$ip_output" ]] || return 0
 
@@ -637,22 +1019,26 @@ detect_docker_bridges() {
         read -ra f <<< "$line"
         iface="${f[1]:-}"
         iface="${iface%%[:@]*}"
+        # Explicitly exclude host physical LAN bridge br-lan (ADP-03)
+        [[ "$iface" == "br-lan" ]] && continue
         case "$iface" in
-            docker0|br-*|podman*|cni*|virbr*)
+            docker*|br-*|podman*|cni*|virbr*|lxdbr*|incusbr*|lxcbr*|vboxnet*|vmnet*|mpqemubr*)
                 cidr=""
                 for (( i = 2; i < ${#f[@]} - 1; i++ )); do
-                    if [[ "${f[i]}" == "inet" ]]; then
+                    if [[ "${f[i]}" == "inet" || "${f[i]}" == "inet6" ]]; then
                         cidr="${f[i+1]}"
                         break
                     fi
                 done
-                [[ -n "$cidr" ]] && printf '%s %s\n' "$iface" "$cidr"
+                if [[ -n "$cidr" && "${cidr,,}" != fe80:* ]]; then
+                    printf '%s %s\n' "$iface" "$cidr"
+                fi
                 ;;
         esac
     done <<< "$ip_output"
 }
 
-# Prints "<iface>" for foreign VPN/tunnel interfaces (excluding our own sing-tun)
+# Prints "<iface>" for UP foreign VPN/tunnel interfaces (excluding our own sing-tun; ADP-08).
 detect_foreign_vpns() {
     local tun_iface="${VPN_TUN_IFACE:-sing-tun}"
     local link_output="${VPN_MOCK_IP_LINK_OUTPUT:-}"
@@ -662,16 +1048,25 @@ detect_foreign_vpns() {
     fi
     [[ -n "$link_output" ]] || return 0
 
-    local line iface
+    local line iface flags
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
+        # ADP-08: require IFF_UP inside <...> flags (handles wg/tailscale state UNKNOWN while UP)
+        if [[ "$line" =~ \<([^>]*)\> ]]; then
+            flags=",${BASH_REMATCH[1]},"
+            [[ "$flags" == *",UP,"* ]] || continue
+        else
+            continue
+        fi
         iface="${line#*: }"
         [[ "$iface" == "$line" ]] && iface="${line#*:}"
         iface="${iface%%[:@]*}"
         iface="${iface#"${iface%%[![:space:]]*}"}"
         [[ -n "$iface" && "$iface" != "$tun_iface" ]] || continue
+        # Avoid false-positive dummy kernel tunl0
+        [[ "$iface" =~ ^tunl[0-9]*$ ]] && continue
         case "$iface" in
-            tailscale*|wg*|tun*|tap*|nordlynx*|ppp*|zt*|mullvad*|proton*|ovpn*|ipsec*|xfrm*|wt*|awg*|CloudflareWARP*)
+            tailscale*|wg*|tun*|tap*|nordlynx*|ppp*|zt*|mullvad*|proton*|ovpn*|ipsec*|xfrm*|wt[0-9]*|awg*|CloudflareWARP*|nebula*|cscotun*|gpd*)
                 printf '%s\n' "$iface"
                 ;;
         esac
@@ -706,9 +1101,7 @@ detect_system_proxies() {
     fi
 }
 
-# Checks whether requested loopback ports are already bound by a foreign process (ST-5).
-# Strictly inspects column 5 (Local Address:Port) and ignores our own sing-box /
-# vpn-status-server processes so restarts and diagnostics never produce false positives.
+# Checks whether requested loopback ports are already bound by a foreign process (ST-5 / ADP-12).
 detect_port_conflicts() {
     local ports=("$@")
     if [[ ${#ports[@]} -eq 0 ]]; then
@@ -721,7 +1114,10 @@ detect_port_conflicts() {
     fi
 
     local ss_out="${VPN_MOCK_SS_OUTPUT:-}"
-    if [[ -z "$ss_out" ]]; then
+    local is_mock=0
+    if [[ -n "$ss_out" ]]; then
+        is_mock=1
+    else
         command -v ss >/dev/null 2>&1 || return 0
         ss_out="$(ss -Hlnptu 2>/dev/null || true)"
     fi
@@ -742,6 +1138,12 @@ detect_port_conflicts() {
         [[ "$lport" =~ ^[0-9]+$ && "$wanted" == *" ${lport} "* ]] || continue
 
         rest="${f[*]:6}"
+        # ADP-12: when non-root ss omits process metadata, avoid false-positive conflict reports
+        if [[ -z "$rest" && "$is_mock" -eq 0 && "$EUID" -ne 0 ]]; then
+            echo "[adapters] Note: ss omitted owner info for port ${lport} (non-root); skipping unverified conflict." >&2
+            continue
+        fi
+
         conflict_name=""
         saw_own=0
         while [[ "$rest" =~ $proc_re ]]; do

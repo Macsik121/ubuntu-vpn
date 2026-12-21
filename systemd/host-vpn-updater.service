@@ -1,10 +1,10 @@
 [Unit]
 Description=host-vpn — Dynamic Subscription Refresher
 After=network-online.target host-vpn-sing-box.service
+PartOf=host-vpn.target
 
 [Service]
 Type=oneshot
-EnvironmentFile=-/etc/host-vpn/vpn.env
 Environment=VPN_NO_BOOTSTRAP=1
 ExecStart=/usr/bin/python3 /usr/local/lib/host-vpn/vpn-sub-updater.py --once
 NoNewPrivileges=true

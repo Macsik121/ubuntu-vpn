@@ -1,16 +1,16 @@
 [Unit]
-Description=host-vpn — Host-Safe Boot Kill-Switch (0ms boot leak window)
+Description=host-vpn — Host-Safe Boot Kill-Switch (fail-closed)
 DefaultDependencies=no
 After=local-fs.target systemd-modules-load.service systemd-tmpfiles-setup.service
-Before=network-pre.target shutdown.target
+Before=network-pre.target ufw.service systemd-resolved.service shutdown.target
 Wants=network-pre.target
 Conflicts=shutdown.target
 PartOf=host-vpn.target
+OnFailure=host-vpn-killswitch-failclosed.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-EnvironmentFile=-/etc/host-vpn/vpn.env
 ExecStart=/usr/local/bin/vpn-ctl init
 
 [Install]

@@ -8,18 +8,19 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/host-vpn/vpn.env
 RuntimeDirectory=host-vpn
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 StateDirectory=host-vpn
 StateDirectoryMode=0700
-# ST-G1: only run cold-start subscription bootstrap if config.active.json does not exist yet
+# Only run cold-start bootstrap if config.active.json does not exist yet (no updater.lock loop)
 ExecStartPre=+/bin/sh -c '[ -s /var/lib/host-vpn/config.active.json ] || /usr/bin/python3 /usr/local/lib/host-vpn/vpn-sub-updater.py --once --cold-start'
-# ST-G9: align stale dns-in.listen_port (e.g. legacy 5353 -> 1053) & clash_secret before sing-box binds
-ExecStartPre=+-/usr/local/bin/vpn-ctl sync-config
+# CM-03: remove cache.db* only after previous sing-box has stopped, right before starting
+ExecStartPre=+/bin/rm -f /var/lib/host-vpn/cache.db /var/lib/host-vpn/cache.db-wal /var/lib/host-vpn/cache.db-shm
 ExecStart=/usr/local/lib/host-vpn/sing-box run -c /var/lib/host-vpn/config.active.json
 ExecStartPost=+-/usr/local/bin/vpn-ctl post-start
+StandardOutput=append:/var/log/host-vpn/sing-box.log
+StandardError=append:/var/log/host-vpn/sing-box.log
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
@@ -28,7 +29,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/host-vpn /run/host-vpn
+ReadWritePaths=/var/lib/host-vpn /run/host-vpn /var/log/host-vpn
 ProtectKernelModules=true
 ProtectKernelLogs=true
 ProtectControlGroups=true

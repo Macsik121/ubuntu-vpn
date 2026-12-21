@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # NetworkManager dispatcher hook (/etc/NetworkManager/dispatcher.d/90-host-vpn)
-# Atomically repairs kill-switch/DNS and triggers guarded local refresh on roaming.
+# Atomically repairs kill-switch/DNS, closes stale connections on roaming, and
+# triggers guarded local refresh without skipping virbr* or dropping events.
 set -euo pipefail
 
 IFACE="${1:-}" ACTION="${2:-}" CONN_STATE="${CONNECTIVITY_STATE:-}"
@@ -11,60 +12,107 @@ VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 [[ -x "$VPN_CTL_BIN" ]] || VPN_CTL_BIN="${LIB_DIR}/vpn-ctl.sh"
 UPDATER_BIN="${VPN_UPDATER_BIN:-${LIB_DIR}/vpn-sub-updater.py}"
 
-[[ -r "${LIB_DIR}/adapters.sh" ]] || exit 0
+_log() {
+    local prio="${1:-daemon.warning}" msg="$2"
+    if command -v logger >/dev/null 2>&1; then
+        logger -t host-vpn -p "$prio" "nm-hook: ${msg}" 2>/dev/null || true
+    fi
+    printf '[90-host-vpn] %s\n' "$msg" >&2
+}
+
+[[ -r "${LIB_DIR}/adapters.sh" ]] || { _log daemon.err "adapters.sh missing at ${LIB_DIR}"; exit 0; }
 # shellcheck source=/dev/null
 source "${LIB_DIR}/adapters.sh"
 sanitize_proxy_env
-load_host_vpn_env "${HOST_VPN_ENV_FILE:-${ETC_DIR}/vpn.env}" || exit 0
+ENV_FILE="${HOST_VPN_ENV_FILE:-${ETC_DIR}/vpn.env}"
+if ! load_host_vpn_env "$ENV_FILE"; then
+    _log daemon.err "Failed to load ${ENV_FILE}; keeping existing kill-switch state (aborting hook)."
+    exit 1
+fi
 
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
+CLASH_PORT="${VPN_CLASH_PORT:-9090}"
 UPDATER_COOLDOWN="${VPN_NM_UPDATER_COOLDOWN:-300}"
 [[ "$UPDATER_COOLDOWN" =~ ^[0-9]+$ ]] || UPDATER_COOLDOWN=300
 
-case "$IFACE" in "$TUN_IFACE"|lo|veth*|virbr*) exit 0 ;; esac
+# Do NOT skip virbr* (RT-10: libvirt bridges require FORWARD kill-switch enforcement).
+case "$IFACE" in "$TUN_IFACE"|lo|veth*) exit 0 ;; esac
 
 SHOULD_UPDATE=0
+CLOSE_CONNS=0
 case "$ACTION" in
     up|dhcp4-change)
         [[ -n "$IFACE" && "$IFACE" != "none" ]] || exit 0
-        SHOULD_UPDATE=1 ;;
+        SHOULD_UPDATE=1
+        CLOSE_CONNS=1 ;;
     dhcp6-change|vpn-up|vpn-down)
-        [[ -n "$IFACE" && "$IFACE" != "none" ]] || exit 0 ;;
+        [[ -n "$IFACE" && "$IFACE" != "none" ]] || exit 0
+        CLOSE_CONNS=1 ;;
     connectivity-change)
         case "$CONN_STATE" in
             NONE|UNKNOWN) exit 0 ;;
             PORTAL|LIMITED) SHOULD_UPDATE=0 ;;
-            *) SHOULD_UPDATE=1 ;;
+            *) SHOULD_UPDATE=1; CLOSE_CONNS=1 ;;
         esac ;;
     *) exit 0 ;;
 esac
 
+_close_stale_connections() {
+    local secret_file="${RUN_DIR}/clash_secret" secret="" esc=""
+    [[ -r "$secret_file" && "$CLASH_PORT" =~ ^[0-9]+$ ]] && command -v curl >/dev/null 2>&1 || return 0
+    IFS= read -r secret < "$secret_file" || true
+    secret="${secret//[[:space:]]/}"
+    [[ -n "$secret" ]] || return 0
+    esc="${secret//\\/\\\\}"; esc="${esc//\"/\\\"}"
+    printf 'header = "Authorization: Bearer %s"\n' "$esc" \
+        | curl -fsS --max-time 1 -K - -X DELETE "http://127.0.0.1:${CLASH_PORT}/connections" >/dev/null 2>&1 || true
+}
+
 MODE="$(read_state_file "${RUN_DIR}/mode" "${VPN_FAIL_MODE:-strict}")"
 [[ "${MODE,,}" == "direct" ]] && exit 0
-mkdir -p "$RUN_DIR" 2>/dev/null || exit 0
+mkdir -p "$RUN_DIR" 2>/dev/null || { _log daemon.err "Cannot create ${RUN_DIR}"; exit 1; }
 
+PENDING_FILE="${RUN_DIR}/nm-hook.pending"
 if command -v flock >/dev/null 2>&1; then
     exec 9>"${RUN_DIR}/nm-hook.lock" || exit 0
-    flock -n 9 || exit 0
+    if ! flock -n 9; then
+        # Coalesce rapid roaming events instead of dropping them silently.
+        : > "$PENDING_FILE" 2>/dev/null || true
+        exit 0
+    fi
 fi
 
-[[ -x "$VPN_CTL_BIN" ]] && VPN_NO_BOOTSTRAP=1 "$VPN_CTL_BIN" init </dev/null >/dev/null 2>&1 || true
+_iter=0
+while (( _iter < 3 )); do
+    _iter=$((_iter + 1))
+    rm -f "$PENDING_FILE" 2>/dev/null || true
+
+    MODE="$(read_state_file "${RUN_DIR}/mode" "${VPN_FAIL_MODE:-strict}")"
+    [[ "${MODE,,}" == "direct" ]] && exit 0
+
+    [[ -x "$VPN_CTL_BIN" ]] && VPN_NO_BOOTSTRAP=1 "$VPN_CTL_BIN" init </dev/null >/dev/null 2>&1 || true
+    if [[ "$CLOSE_CONNS" -eq 1 ]]; then
+        _close_stale_connections
+    fi
+    [[ -e "$PENDING_FILE" ]] || break
+done
 
 if [[ "$SHOULD_UPDATE" -eq 1 && -f "$UPDATER_BIN" ]] && command -v python3 >/dev/null 2>&1; then
     stamp="${RUN_DIR}/nm-updater.stamp"
-    printf -v now '%(%s)T' -1
-    last_ts="$(read_state_file "$stamp" "0")"
-    [[ "$last_ts" =~ ^[0-9]+$ ]] || last_ts=0
-    if (( now - last_ts >= UPDATER_COOLDOWN )); then
-        write_file_atomic "$stamp" "$now" 0644 || true
-        (
-            exec 9>&-
-            if command -v flock >/dev/null 2>&1; then
-                exec 8>"${RUN_DIR}/nm-updater.lock" || exit 0
-                flock -n 8 || exit 0
-            fi
+    (
+        exec 9>&-
+        if command -v flock >/dev/null 2>&1; then
+            exec 8>"${RUN_DIR}/nm-updater.lock" || exit 0
+            flock -n 8 || exit 0
+        fi
+        printf -v now '%(%s)T' -1
+        last_ts="$(read_state_file "$stamp" "0")"
+        [[ "$last_ts" =~ ^[0-9]+$ ]] || last_ts=0
+        if (( now - last_ts >= UPDATER_COOLDOWN )); then
+            # Write stamp ONLY after acquiring nm-updater.lock and passing cooldown.
+            write_file_atomic "$stamp" "$now" 0644 || true
             VPN_NO_BOOTSTRAP=1 exec python3 "$UPDATER_BIN" --once
-        ) </dev/null >/dev/null 2>&1 &
-    fi
+        fi
+    ) </dev/null >/dev/null 2>&1 &
 fi
 exit 0

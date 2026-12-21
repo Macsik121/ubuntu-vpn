@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# host-vpn — Sequential 7-Step Linux Host Network Diagnostic Suite (D6)
+# host-vpn — 7-Step Linux Host Network Diagnostic Suite (D6, fail-closed)
+# Note: Steps [4/7] and [5/7] parallelize independent probes internally.
+# Exit codes: 0=verified pass, 1=check failure(s), 2=kernel checks skipped.
 # ==============================================================================
 set -euo pipefail
 
-# ST-G0: resolve symlinks (/usr/local/bin/vpn-diag -> /usr/local/lib/host-vpn/vpn-diag.sh)
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-$(cd "$(dirname "$SCRIPT_PATH")" && pwd)}"
 # shellcheck source=/dev/null
@@ -25,7 +26,6 @@ MIXED_PORT="${VPN_MIXED_PORT:-2080}"
 DNS_LISTEN_PORT="${VPN_DNS_LISTEN_PORT:-1053}"
 RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
 LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}"
-SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-host-vpn-sing-box.service}"
 VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 [[ -x "$VPN_CTL_BIN" ]] || VPN_CTL_BIN="${HOST_VPN_LIB_DIR}/vpn-ctl.sh"
 
@@ -33,8 +33,23 @@ PING_TARGETS=(google.com github.com cloudflare.com 1.1.1.1 8.8.4.4)
 DIG_TARGETS=(google.com github.com)
 HTTPS_TARGETS=(https://google.com https://github.com https://cloudflare.com)
 
-DRY_RUN=0; [[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
-PASS_CNT=0 WARN_CNT=0 FAIL_CNT=0 ROOT_KS_VERIFIED=0 DIAG_TMP=""
+DRY_RUN=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run) DRY_RUN=1; shift ;;
+        -h|--help)
+            echo "Usage: [sudo] vpn-diag [--dry-run]"
+            exit 0
+            ;;
+        *)
+            echo "[vpn-diag] ERROR: Unknown option: $1" >&2
+            echo "Usage: [sudo] vpn-diag [--dry-run]" >&2
+            exit 1
+            ;;
+    esac
+done
+
+PASS_CNT=0 WARN_CNT=0 FAIL_CNT=0 ROOT_KS_VERIFIED=0 KS_ACTIVE_OK=0 SKIPPED_KERNEL=0 DIAG_TMP=""
 
 pass() { PASS_CNT=$((PASS_CNT + 1)); printf '  [PASS] %s\n' "$*"; }
 warn() { WARN_CNT=$((WARN_CNT + 1)); printf '  [WARN] %s\n' "$*"; }
@@ -44,9 +59,13 @@ section() { printf '\n==========================================================
 
 redact_text() {
     sed -E \
-        -e 's#(https?|vless|vmess|trojan|ss|hy2|hysteria2|tuic|socks[45][ah]?|wg)://[^[:space:]"'\'']+#\1://<redacted>#gi' \
-        -e 's#((Bearer|Basic)[[:space:]]+)[^[:space:]"'\'',;]+#\1<redacted>#gi' \
-        -e 's#(["'\'']?(password|uuid|secret|private_key|public_key|pbk|short_id|sid|auth|authorization|auth_str|obfs_password)["'\'']?[[:space:]]*[:=][[:space:]]*["'\'']?)[^[:space:],"'\''\}]+#\1<redacted>#gi'
+        -e 's#\<(https?|vless|vmess|trojan|ssr?|hy2|hysteria2?|tuic|socks[45][ah]?|wg)://[^[:space:]"'\''<>]+#<url-redacted>#gi' \
+        -e 's#/sub/[^[:space:]"'\''<>?#&,;]+#/sub/<redacted>#gi' \
+        -e 's#(\<(set-)?cookie["'\'']?[[:space:]]*[:=][[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:cntrl:]"'\''<>]+)#\1<redacted>#gi' \
+        -e 's#(\<authorization["'\'']?[[:space:]]*[:=][[:space:]]*["'\'']?)((Bearer|Basic)[[:space:]]+)?[^[:space:]"'\'',;}&]+#\1<redacted>#gi' \
+        -e 's#(\<(Bearer|Basic)[[:space:]]+)[^[:space:]"'\'',;}&]+#\1<redacted>#gi' \
+        -e 's#(\<(password|secret|access[_-]?token|refresh[_-]?token|api[_-]?key|token|private[_-]?key|public[_-]?key|pbk|short[_-]?id|sid|psk|key|uuid|auth([_-]?str)?|obfs[_-]?password|userinfo)["'\'']?[[:space:]]*[:=][[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'',;}&]+)#\1<redacted>#gi' \
+        -e 's#\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b#<uuid-redacted>#g'
 }
 
 route_via_tun() {
@@ -60,31 +79,90 @@ first_rule_matches_jump() {
     local rules="$1" parent="$2" chain="$3" line
     while IFS= read -r line; do
         if [[ "$line" == "-A ${parent} "* ]]; then
-            [[ "$line" == *"-j ${chain}" || "$line" == *"-j ${chain} "* ]] && return 0
+            [[ "$line" == "-A ${parent} -j ${chain}" ]] && return 0
             return 1
         fi
     done <<< "$rules"
     return 1
 }
 
+has_unconditional_jump() {
+    local rules="$1" parent="$2" chain="$3" line
+    while IFS= read -r line; do
+        [[ "$line" == "-A ${parent} -j ${chain}" ]] && return 0
+    done <<< "$rules"
+    return 1
+}
+
+has_catchall_reject() {
+    local rules="$1" chain="$2" line
+    while IFS= read -r line; do
+        [[ "$line" =~ ^-A[[:space:]]+${chain}[[:space:]]+-j[[:space:]]+REJECT([[:space:]]+--reject-with[[:space:]]+[a-z0-9-]+)?$ ]] && return 0
+    done <<< "$rules"
+    return 1
+}
+
+check_metadata_reject_order() {
+    local rules="$1" line meta_pos=0 first_allow_pos=0 idx=0
+    while IFS= read -r line; do
+        [[ "$line" == "-A HOSTVPN_OUT "* ]] || continue
+        idx=$((idx + 1))
+        if (( meta_pos == 0 )) && [[ "$line" =~ ^-A[[:space:]]+HOSTVPN_OUT[[:space:]]+-d[[:space:]]+169\.254\.169\.254/32[[:space:]]+-j[[:space:]]+REJECT ]]; then
+            meta_pos=$idx
+        elif (( first_allow_pos == 0 )); then
+            if [[ "$line" == *"-m mark --mark 0xff -j ACCEPT"* || "$line" == *"-j HOSTVPN_BS"* ]] \
+                || { [[ "$line" == *"-j ACCEPT"* ]] && [[ "$line" =~ -d[[:space:]]+(10\.|172\.16\.|192\.168\.|169\.254\.|100\.64\.) ]]; }; then
+                first_allow_pos=$idx
+            fi
+        fi
+    done <<< "$rules"
+    (( meta_pos > 0 && (first_allow_pos == 0 || meta_pos < first_allow_pos) ))
+}
+
 sum_nat_redirect_pkts() {
     awk '/REDIRECT/{sum+=$1} END{print sum+0}' <<< "$("$1" -t nat -L HOSTVPN_DNS_NAT -v -n -x 2>/dev/null || true)"
 }
+
 ipv6_enabled() { grep -qs '^0$' /proc/sys/net/ipv6/conf/*/disable_ipv6 2>/dev/null; }
+
+dig_has_noerror_answer() {
+    local file="$1"
+    grep -q 'status: NOERROR' "$file" 2>/dev/null || return 1
+    awk '/^;; ANSWER SECTION:/{f=1; next} /^;;/{f=0} f && NF>=5 && $0 !~ /^;/{ok=1} END{exit(ok?0:1)}' "$file" 2>/dev/null
+}
+
+dig_error_status() {
+    local file="$1"
+    if grep -qE 'connection timed out|no servers could be reached' "$file" 2>/dev/null; then
+        printf 'timeout'
+    elif grep -q 'status: SERVFAIL' "$file" 2>/dev/null; then
+        printf 'SERVFAIL'
+    elif grep -q 'status: REFUSED' "$file" 2>/dev/null; then
+        printf 'REFUSED'
+    elif grep -q 'status: NXDOMAIN' "$file" 2>/dev/null; then
+        printf 'NXDOMAIN'
+    elif grep -q 'status: NOERROR' "$file" 2>/dev/null; then
+        printf 'empty-NOERROR'
+    elif grep -qiE 'network unreachable|host unreachable|connection refused' "$file" 2>/dev/null; then
+        printf 'rejected'
+    else
+        printf 'unknown-error'
+    fi
+}
 
 echo "host-vpn Network Diagnostics — $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 echo "Dashboard: ${STATUS_URL}  (Exit IP JSON: https://ipinfo.io/json)"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
     cat <<EOF
-[dry-run] Planned sequential checks:
+[dry-run] Planned 7-step diagnostic checks (steps 4-5 run internal probes in parallel):
   [1/7] Service & TUN status (${TUN_IFACE})
-  [2/7] Adapters, Docker bridges, foreign VPNs, system proxies, port conflicts
-  [3/7] Routes, fwmark 0xff, HOSTVPN_* kill-switch chains, DNS resolver
-  [4/7] ping -c 4: ${PING_TARGETS[*]} + HTTPS timing
+  [2/7] Adapters, Docker/VM bridges, foreign VPNs, system proxies, port conflicts
+  [3/7] Routes, fwmark 0xff, HOSTVPN_* kill-switch & FORWARD chains, metadata REJECT, DNS NAT body
+  [4/7] ping -c 4: ${PING_TARGETS[*]} + HTTPS timing (skipped if kill-switch broken)
   [5/7] dig: ${DIG_TARGETS[*]} + @8.8.8.8 / @1.1.1.1 / +tcp / :853 / IPv6 DNS leak checks
-  [6/7] curl https://ipinfo.io/json + 2-endpoint IPv6 leak check
-  [7/7] MTU check, redacted recent errors & summary
+  [6/7] curl https://ipinfo.io/json + strict 2-endpoint IPv6 leak check
+  [7/7] MTU check, redacted sing-box.log errors & summary (exit 2 if kernel checks skipped)
 EOF
     exit 0
 fi
@@ -145,12 +223,12 @@ eg_str = " ".join(p for p in (eg.get("ip", "n/a"), f"({co})" if co else "", eg.g
 sb = "RUNNING" if d.get("singbox_running") else "STOPPED"
 tun = "UP" if d.get("tun_up") else "DOWN"
 mode, state, tif, node = d.get("mode"), d.get("state"), d.get("tun_iface"), d.get("active_node")
-delay = d.get("delay_ms") or "n/a"
-reach, total = d.get("reachable_nodes"), d.get("total_nodes")
+count = d.get("node_count", d.get("total_nodes", 0))
+ctl = "OK" if d.get("clash_ok") else "DEGRADED"
 print(f"  Mode / State    : {mode} / {state}")
 print(f"  sing-box / TUN  : {sb} / {tun} ({tif})")
-print(f"  Active Node     : {node} ({delay} ms)")
-print(f"  Reachable Pool  : {reach}/{total}")
+print(f"  Active Node     : {node}")
+print(f"  Pool / Control  : {count} nodes / {ctl}")
 print(f"  Live Egress     : {eg_str}")
 print(f"  Dashboard       : {sys.argv[1]}")
 ' "$STATUS_URL" 2>/dev/null || true
@@ -167,9 +245,9 @@ info "InitAdapter=${INIT_BACKEND} | DnsAdapter=${DNS_BACKEND} | FirewallAdapter=
 
 BRIDGES="$(detect_docker_bridges || true)"
 if [[ -n "$BRIDGES" ]]; then
-    info "Docker/Podman bridges detected:"; printf '%s\n' "$BRIDGES" | sed 's/^/    - /'
+    info "Docker/Podman/VM bridges detected:"; printf '%s\n' "$BRIDGES" | sed 's/^/    - /'
 else
-    info "No Docker/Podman bridges detected"
+    info "No container/VM bridges detected"
 fi
 FOREIGN="$(detect_foreign_vpns || true)"
 if [[ -n "$FOREIGN" ]]; then warn "Foreign VPN interfaces detected: $(tr '\n' ' ' <<< "$FOREIGN")"; else pass "No conflicting foreign VPN interfaces detected"; fi
@@ -199,7 +277,7 @@ if command -v ip >/dev/null 2>&1; then
     else
         info "fwmark 0xff IPv4 rule not active (mode=${MODE})"
     fi
-    [[ -n "$(ip -6 route show default 2>/dev/null || true)" ]] && HAS_V6_DEFAULT=1
+    [[ -n "$(ip -6 route show table all default 2>/dev/null || true)" ]] && HAS_V6_DEFAULT=1
     [[ -n "$(ip -6 addr show scope global 2>/dev/null || true)" ]] && HAS_V6_GLOBAL=1
     if ipv6_enabled; then
         if ip -6 rule show 2>/dev/null | grep -Eq 'fwmark (0xff|255).*lookup main'; then
@@ -211,18 +289,33 @@ if command -v ip >/dev/null 2>&1; then
 fi
 
 V6_KS_OK=0
-if [[ -n "$IPT_BIN" && "$EUID" -eq 0 ]]; then
+if [[ "$FW_BACKEND" == "nftables" || "$FW_BACKEND" == "nftables-only" || "$FW_BACKEND" == "none" ]]; then
+    SKIPPED_KERNEL=1
+    fail "Firewall backend '${FW_BACKEND}' cannot be verified in Phase 1 (native nftables lands in Phase 2, D3)"
+elif [[ "$EUID" -ne 0 ]]; then
+    SKIPPED_KERNEL=1
+    warn "Non-root run skipped kernel iptables/ip6tables verification (re-run with sudo; exit code will be non-zero)"
+elif [[ -n "$IPT_BIN" ]]; then
     ROOT_KS_VERIFIED=1
+    KS_ACTIVE_OK=1
     out_rules="$("$IPT_BIN" -t filter -S OUTPUT 2>/dev/null || true)"
     out_chain_rules="$("$IPT_BIN" -t filter -S HOSTVPN_OUT 2>/dev/null || true)"
     if first_rule_matches_jump "$out_rules" OUTPUT HOSTVPN_OUT; then
-        if [[ "$out_chain_rules" == *"-j REJECT"* ]]; then
-            pass "IPv4 kill-switch HOSTVPN_OUT is at OUTPUT pos 1 with REJECT (${IPT_BIN})"
+        if has_catchall_reject "$out_chain_rules" HOSTVPN_OUT; then
+            pass "IPv4 kill-switch HOSTVPN_OUT is unconditional OUTPUT pos 1 with catch-all REJECT (${IPT_BIN})"
         else
-            fail "IPv4 kill-switch chain HOSTVPN_OUT has NO REJECT rule"
+            KS_ACTIVE_OK=0
+            fail "IPv4 kill-switch chain HOSTVPN_OUT has NO catch-all REJECT rule"
+        fi
+        if check_metadata_reject_order "$out_chain_rules"; then
+            pass "HOSTVPN_OUT blocks 169.254.169.254/32 BEFORE fwmark 0xff / HOSTVPN_BS / LAN allow rules"
+        else
+            KS_ACTIVE_OK=0
+            fail "HOSTVPN_OUT missing 169.254.169.254/32 REJECT or placed after allow rules"
         fi
     elif [[ "$MODE" == "strict" ]]; then
-        fail "IPv4 kill-switch chain HOSTVPN_OUT is missing or NOT at OUTPUT pos 1"
+        KS_ACTIVE_OK=0
+        fail "IPv4 kill-switch chain HOSTVPN_OUT is missing or NOT unconditional OUTPUT pos 1"
     else
         info "Kill-switch chain HOSTVPN_OUT inactive (mode=${MODE})"
     fi
@@ -230,51 +323,72 @@ if [[ -n "$IPT_BIN" && "$EUID" -eq 0 ]]; then
     [[ "$("$IPT_BIN" -t filter -S HOSTVPN_BS 2>/dev/null || true)" == *"-A HOSTVPN_BS "* ]] \
         && warn "Temporary bootstrap chain HOSTVPN_BS is non-empty (UID 0 direct egress permitted until revoked)"
 
-    if first_rule_matches_jump "$("$IPT_BIN" -t nat -S OUTPUT 2>/dev/null || true)" OUTPUT HOSTVPN_DNS_NAT; then
-        pass "Transparent DNS NAT redirect (:53 -> 127.0.0.1:${DNS_LISTEN_PORT}) is at nat OUTPUT pos 1"
+    dns_nat_jump="$("$IPT_BIN" -t nat -S OUTPUT 2>/dev/null || true)"
+    dns_nat_body="$("$IPT_BIN" -t nat -S HOSTVPN_DNS_NAT 2>/dev/null || true)"
+    if first_rule_matches_jump "$dns_nat_jump" OUTPUT HOSTVPN_DNS_NAT; then
+        if grep -qE "^-A HOSTVPN_DNS_NAT -p udp --dport 53 -j REDIRECT --to-ports ${DNS_LISTEN_PORT}\$" <<< "$dns_nat_body" \
+            && grep -qE "^-A HOSTVPN_DNS_NAT -p tcp --dport 53 -j REDIRECT --to-ports ${DNS_LISTEN_PORT}\$" <<< "$dns_nat_body"; then
+            pass "Transparent DNS NAT redirect (UDP+TCP :53 -> :${DNS_LISTEN_PORT}) verified at nat OUTPUT pos 1"
+        else
+            KS_ACTIVE_OK=0
+            fail "HOSTVPN_DNS_NAT is missing UDP or TCP :53 REDIRECT --to-ports ${DNS_LISTEN_PORT} rule"
+        fi
     elif [[ "$MODE" == "strict" ]]; then
-        fail "HOSTVPN_DNS_NAT is missing or NOT at nat OUTPUT pos 1 in strict mode"
+        KS_ACTIVE_OK=0
+        fail "HOSTVPN_DNS_NAT is missing or NOT unconditional nat OUTPUT pos 1 in strict mode"
+    fi
+
+    # RT-10 / OBS-09: ALWAYS verify HOSTVPN_FWD (and HOSTVPN_FWD6) in strict mode; treat missing as [FAIL].
+    fwd_rules="$("$IPT_BIN" -t filter -S FORWARD 2>/dev/null || true)"
+    fwd_body="$("$IPT_BIN" -t filter -S HOSTVPN_FWD 2>/dev/null || true)"
+    if has_unconditional_jump "$fwd_rules" FORWARD HOSTVPN_FWD && [[ "$fwd_body" == *"-A HOSTVPN_FWD "* ]]; then
+        pass "FORWARD fail-closed chain HOSTVPN_FWD is unconditionally linked"
+    elif [[ "$MODE" == "strict" ]]; then
+        KS_ACTIVE_OK=0
+        fail "HOSTVPN_FWD is missing, empty, or not unconditionally jumped from FORWARD (container/VM leak risk)"
     fi
 
     if [[ -n "$BRIDGES" ]]; then
-        if grep -q -- '-j HOSTVPN_FWD' <<< "$("$IPT_BIN" -t filter -S FORWARD 2>/dev/null || true)" \
-            && grep -q -- '-j HOSTVPN_MASQ' <<< "$("$IPT_BIN" -t nat -S POSTROUTING 2>/dev/null || true)"; then
-            pass "Docker bridge chains HOSTVPN_FWD & HOSTVPN_MASQ are linked"
+        if has_unconditional_jump "$("$IPT_BIN" -t nat -S POSTROUTING 2>/dev/null || true)" POSTROUTING HOSTVPN_MASQ; then
+            pass "Bridge NAT chain HOSTVPN_MASQ is unconditionally linked"
         elif [[ "$MODE" == "strict" ]]; then
-            warn "Docker bridges present but HOSTVPN_FWD or HOSTVPN_MASQ is not linked"
-        fi
-        if ipv6_enabled && [[ -n "$IP6T_BIN" ]]; then
-            if grep -q -- '-j HOSTVPN_FWD6' <<< "$("$IP6T_BIN" -t filter -S FORWARD 2>/dev/null || true)"; then
-                pass "IPv6 Docker bridge chain HOSTVPN_FWD6 is linked"
-            elif [[ "$MODE" == "strict" ]]; then
-                warn "Docker bridges present with IPv6 enabled but HOSTVPN_FWD6 is not linked"
-            fi
+            KS_ACTIVE_OK=0
+            fail "Bridges detected but HOSTVPN_MASQ is not unconditionally linked"
         fi
     fi
 
-    if grep -q -- '-j HOSTVPN_MSS' <<< "$("$IPT_BIN" -t mangle -S 2>/dev/null || true)"; then
-        pass "TCP MSS clamping chain HOSTVPN_MSS is linked (mangle)"
+    if has_unconditional_jump "$("$IPT_BIN" -t mangle -S FORWARD 2>/dev/null || true)" FORWARD HOSTVPN_MSS; then
+        pass "TCP MSS clamping chain HOSTVPN_MSS is unconditionally linked (mangle FORWARD)"
     elif [[ -n "$BRIDGES" && "$MODE" == "strict" ]]; then
-        warn "HOSTVPN_MSS TCP MSS clamping chain is not linked"
+        warn "HOSTVPN_MSS TCP MSS clamping chain is not unconditionally linked"
     fi
 
     if ipv6_enabled; then
         if [[ -n "$IP6T_BIN" ]]; then
-            if first_rule_matches_jump "$("$IP6T_BIN" -t filter -S OUTPUT 2>/dev/null || true)" OUTPUT HOSTVPN_OUT6 \
-                && [[ "$("$IP6T_BIN" -t filter -S HOSTVPN_OUT6 2>/dev/null || true)" == *"-j REJECT"* ]]; then
+            out6_rules="$("$IP6T_BIN" -t filter -S OUTPUT 2>/dev/null || true)"
+            out6_body="$("$IP6T_BIN" -t filter -S HOSTVPN_OUT6 2>/dev/null || true)"
+            if first_rule_matches_jump "$out6_rules" OUTPUT HOSTVPN_OUT6 && has_catchall_reject "$out6_body" HOSTVPN_OUT6; then
                 V6_KS_OK=1
-                pass "IPv6 kill-switch HOSTVPN_OUT6 is at OUTPUT pos 1 with REJECT (${IP6T_BIN})"
+                pass "IPv6 kill-switch HOSTVPN_OUT6 is unconditional OUTPUT pos 1 with catch-all REJECT (${IP6T_BIN})"
             elif [[ "$MODE" == "strict" ]]; then
-                fail "IPv6 kill-switch HOSTVPN_OUT6 is missing, not at pos 1, or lacks REJECT"
+                KS_ACTIVE_OK=0
+                fail "IPv6 kill-switch HOSTVPN_OUT6 is missing, not unconditional pos 1, or lacks catch-all REJECT"
+            fi
+            fwd6_rules="$("$IP6T_BIN" -t filter -S FORWARD 2>/dev/null || true)"
+            fwd6_body="$("$IP6T_BIN" -t filter -S HOSTVPN_FWD6 2>/dev/null || true)"
+            if has_unconditional_jump "$fwd6_rules" FORWARD HOSTVPN_FWD6 && [[ "$fwd6_body" == *"-A HOSTVPN_FWD6 "* ]]; then
+                pass "IPv6 FORWARD fail-closed chain HOSTVPN_FWD6 is unconditionally linked"
+            elif [[ "$MODE" == "strict" ]]; then
+                KS_ACTIVE_OK=0
+                fail "IPv6 HOSTVPN_FWD6 is missing, empty, or not unconditionally jumped from FORWARD"
             fi
         elif [[ "$MODE" == "strict" ]]; then
+            KS_ACTIVE_OK=0
             fail "ip6tables unavailable while IPv6 is enabled in strict mode"
         fi
     else
         V6_KS_OK=1; info "IPv6 disabled in kernel sysctl"
     fi
-elif [[ "$EUID" -ne 0 ]]; then
-    info "Run with sudo to inspect kernel iptables/ip6tables chains (HOSTVPN_OUT / OUT6 / DNS_NAT / BS / FWD)"
 fi
 
 [[ -r /etc/resolv.conf ]] && info "/etc/resolv.conf nameservers: $(grep -E '^nameserver' /etc/resolv.conf | tr '\n' ' ' || echo none)"
@@ -285,18 +399,59 @@ if command -v resolvectl >/dev/null 2>&1 && [[ -n "$TUN_LINK" ]]; then
     [[ -n "$r_dom" ]] && info "resolvectl domain: ${r_dom}"
 fi
 
-# ST-G7: check rp_filter (kernel uses max(all, iface)) when Docker/Podman bridges exist
 if [[ -n "$BRIDGES" ]]; then
     RP_ALL="$(read_state_file /proc/sys/net/ipv4/conf/all/rp_filter "")"
     RP_TUN="$(read_state_file "/proc/sys/net/ipv4/conf/${TUN_IFACE}/rp_filter" "")"
     if [[ "$RP_ALL" == "1" || "$RP_TUN" == "1" ]]; then
-        warn "Strict rp_filter=1 (all=${RP_ALL:-n/a}, ${TUN_IFACE}=${RP_TUN:-n/a}) with Docker bridges may drop container -> ${TUN_IFACE} traffic"
+        warn "Strict rp_filter=1 (all=${RP_ALL:-n/a}, ${TUN_IFACE}=${RP_TUN:-n/a}) with bridges may drop container -> ${TUN_IFACE} traffic"
     elif [[ -n "$RP_ALL" || -n "$RP_TUN" ]]; then
-        pass "Kernel rp_filter (all=${RP_ALL:-n/a}, ${TUN_IFACE}=${RP_TUN:-n/a}) compatible with Docker -> ${TUN_IFACE} forwarding"
+        pass "Kernel rp_filter (all=${RP_ALL:-n/a}, ${TUN_IFACE}=${RP_TUN:-n/a}) compatible with bridge -> ${TUN_IFACE} forwarding"
     fi
 fi
 
-# [4/7] ICMP ping -c 4 (5 targets) + Real L7 HTTPS Timing (parallelized)
+# RT-14 / OBS-12: refuse direct external probes when kill-switch is broken or inactive without tunnel/proxy.
+ALLOW_LIVE_PROBES=0
+ALLOW_DIRECT_DNS_PING=0
+CURL_PROXY_ARGS=()
+case "$MODE" in
+    strict)
+        if [[ "$STATE" == "KILLSWITCH_ERROR" ]]; then
+            fail "Skipping live external probes: state is KILLSWITCH_ERROR (refusing direct leak)"
+        elif [[ "$ROOT_KS_VERIFIED" -eq 1 && "$KS_ACTIVE_OK" -eq 0 ]]; then
+            fail "Skipping live external probes: kill-switch failed integrity checks (refusing direct leak)"
+        elif [[ "$SKIPPED_KERNEL" -eq 1 && ( "$FW_BACKEND" == "nftables" || "$FW_BACKEND" == "nftables-only" ) ]]; then
+            fail "Skipping live external probes: nftables backend unverified (refusing direct leak)"
+        else
+            ALLOW_LIVE_PROBES=1
+            ALLOW_DIRECT_DNS_PING=1
+        fi
+        ;;
+    proxy)
+        if [[ "$MIXED_PORT" =~ ^[0-9]+$ ]] && (( MIXED_PORT >= 1 && MIXED_PORT <= 65535 )); then
+            CURL_PROXY_ARGS=(--proxy "http://127.0.0.1:${MIXED_PORT}")
+            ALLOW_LIVE_PROBES=1
+            info "Proxy mode: routing curl probes via http://127.0.0.1:${MIXED_PORT}; skipping raw ping/direct dig/IPv6 probes"
+        else
+            warn "Proxy mode: invalid VPN_MIXED_PORT; skipping live probes"
+        fi
+        ;;
+    fallback)
+        if [[ -n "$TUN_LINK" ]] && route_via_tun 1.1.1.1; then
+            ALLOW_LIVE_PROBES=1
+            info "Fallback mode: ${TUN_IFACE} route active; allowing tunneled HTTP checks (skipping raw IPv6 direct probes)"
+        else
+            warn "Fallback mode without active ${TUN_IFACE} default route; skipping direct probes to avoid leak"
+        fi
+        ;;
+    direct)
+        warn "Direct mode: VPN bypassed intentionally; skipping leak-check probes"
+        ;;
+    *)
+        fail "Unknown mode '${MODE}'; skipping live external probes (fail-closed)"
+        ;;
+esac
+
+# [4/7] ICMP ping -c 4 (5 targets) + Real L7 HTTPS Timing
 section "[4/7] ICMP ping -c 4 & Real L7 HTTPS Timing"
 info "Note: VLESS/Hysteria2 TUN proxies tunnel TCP/UDP; raw ICMP echo loss is normal if upstream drops ICMP."
 
@@ -304,48 +459,59 @@ HTTPS_OK_COUNT=0 HAVE_CURL=0 HAVE_PING=0
 command -v curl >/dev/null 2>&1 && HAVE_CURL=1
 command -v ping >/dev/null 2>&1 && HAVE_PING=1
 
-if [[ "$HAVE_CURL" -eq 1 ]]; then
-    for i in "${!HTTPS_TARGETS[@]}"; do
-        ( out="$(curl -4 -sS --connect-timeout 3 --max-time 6 -o /dev/null -w '%{http_code} %{time_total}s' "${HTTPS_TARGETS[$i]}" 2>/dev/null || true)"; printf '%s' "${out:-000 0s}" > "${DIAG_TMP}/https_${i}"; ) &
-    done
-fi
-if [[ "$HAVE_PING" -eq 1 ]]; then
-    for i in "${!PING_TARGETS[@]}"; do
-        ( ping -4 -c 4 -W 2 "${PING_TARGETS[$i]}" > "${DIAG_TMP}/ping_${i}" 2>&1; echo $? > "${DIAG_TMP}/ping_rc_${i}"; ) &
-    done
-fi
-wait
+if [[ "$ALLOW_LIVE_PROBES" -eq 0 ]]; then
+    warn "Live HTTPS/ICMP probes skipped for safety (mode=${MODE}, state=${STATE})"
+else
+    if [[ "$HAVE_CURL" -eq 1 ]]; then
+        for i in "${!HTTPS_TARGETS[@]}"; do
+            (
+                out="$(curl -4 "${CURL_PROXY_ARGS[@]}" -sS --connect-timeout 3 --max-time 6 -o /dev/null -w '%{http_code} %{time_total}s' "${HTTPS_TARGETS[$i]}" 2>/dev/null || true)"
+                printf '%s' "${out:-000 0s}" > "${DIAG_TMP}/https_${i}"
+            ) &
+        done
+    fi
+    if [[ "$HAVE_PING" -eq 1 && "$ALLOW_DIRECT_DNS_PING" -eq 1 ]]; then
+        for i in "${!PING_TARGETS[@]}"; do
+            ( ping -4 -c 4 -W 2 "${PING_TARGETS[$i]}" > "${DIAG_TMP}/ping_${i}" 2>&1; echo $? > "${DIAG_TMP}/ping_rc_${i}"; ) &
+        done
+    fi
+    wait
 
-if [[ "$HAVE_CURL" -eq 1 ]]; then
-    for i in "${!HTTPS_TARGETS[@]}"; do
-        url="${HTTPS_TARGETS[$i]}"; out="$(read_state_file "${DIAG_TMP}/https_${i}" "000 0s")"
-        code="${out%% *}"; elapsed="${out#* }"
-        if [[ "$code" =~ ^(200|204|301|302)$ ]]; then
-            HTTPS_OK_COUNT=$((HTTPS_OK_COUNT + 1)); pass "HTTPS ${url} -> HTTP ${code} (${elapsed})"
+    if [[ "$HAVE_CURL" -eq 1 ]]; then
+        for i in "${!HTTPS_TARGETS[@]}"; do
+            url="${HTTPS_TARGETS[$i]}"; out="$(read_state_file "${DIAG_TMP}/https_${i}" "000 0s")"
+            code="${out%% *}"; elapsed="${out#* }"
+            if [[ "$code" =~ ^(200|204|301|302)$ ]]; then
+                HTTPS_OK_COUNT=$((HTTPS_OK_COUNT + 1)); pass "HTTPS ${url} -> HTTP ${code} (${elapsed})"
+            else
+                fail "HTTPS ${url} -> failed (${out})"
+            fi
+        done
+    else
+        fail "curl command not installed"
+    fi
+
+    if [[ "$ALLOW_DIRECT_DNS_PING" -eq 1 ]]; then
+        if [[ "$HAVE_PING" -eq 1 ]]; then
+            for i in "${!PING_TARGETS[@]}"; do
+                host="${PING_TARGETS[$i]}"; rc="$(read_state_file "${DIAG_TMP}/ping_rc_${i}" "1")"
+                summary="$(tail -n 2 "${DIAG_TMP}/ping_${i}" 2>/dev/null | tr '\n' ' ' || true)"
+                printf '  --- ping -c 4 %s ---\n' "$host"
+                if [[ "$rc" -eq 0 ]]; then pass "ping -c 4 ${host}: ${summary}"
+                elif [[ "$HTTPS_OK_COUNT" -gt 0 ]]; then warn "ping -c 4 ${host} dropped/timed out (expected for ICMP over VLESS/Hy2 TUN; HTTPS is healthy): ${summary}"
+                else fail "ping -c 4 ${host} failed and HTTPS is down: ${summary}"; fi
+            done
         else
-            fail "HTTPS ${url} -> failed (${out})"
+            warn "ping command not installed (install iputils-ping)"
         fi
-    done
-else
-    fail "curl command not installed"
-fi
-
-if [[ "$HAVE_PING" -eq 1 ]]; then
-    for i in "${!PING_TARGETS[@]}"; do
-        host="${PING_TARGETS[$i]}"; rc="$(read_state_file "${DIAG_TMP}/ping_rc_${i}" "1")"
-        summary="$(tail -n 2 "${DIAG_TMP}/ping_${i}" 2>/dev/null | tr '\n' ' ' || true)"
-        printf '  --- ping -c 4 %s ---\n' "$host"
-        if [[ "$rc" -eq 0 ]]; then pass "ping -c 4 ${host}: ${summary}"
-        elif [[ "$HTTPS_OK_COUNT" -gt 0 ]]; then warn "ping -c 4 ${host} dropped/timed out (expected for ICMP over VLESS/Hy2 TUN; HTTPS is healthy): ${summary}"
-        else fail "ping -c 4 ${host} failed and HTTPS is down: ${summary}"; fi
-    done
-else
-    warn "ping command not installed (install iputils-ping)"
+    fi
 fi
 
 # [5/7] DNS Resolution (dig) & Direct-DNS Leak Test
 section "[5/7] DNS Resolution (dig) & Direct-DNS Leak Check"
-if command -v dig >/dev/null 2>&1; then
+if [[ "$ALLOW_DIRECT_DNS_PING" -eq 0 ]]; then
+    warn "Direct DNS leak probes skipped (mode=${MODE}, state=${STATE})"
+elif command -v dig >/dev/null 2>&1; then
     for i in "${!DIG_TARGETS[@]}"; do
         ( dig +short +time=3 +tries=1 "${DIG_TARGETS[$i]}" A > "${DIAG_TMP}/dig_${i}" 2>&1 || true ) &
     done
@@ -353,7 +519,7 @@ if command -v dig >/dev/null 2>&1; then
     for i in "${!DIG_TARGETS[@]}"; do
         dom="${DIG_TARGETS[$i]}"; raw_dig="$(cat "${DIAG_TMP}/dig_${i}" 2>/dev/null || true)"
         ans="$(grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' <<< "$raw_dig" | head -n 3 | tr '\n' ' ' || true)"
-        if [[ -n "$ans" ]]; then pass "dig ${dom} -> ${ans}"; else fail "dig ${dom} returned no A records ($(head -n 2 <<< "$raw_dig" | tr '\n' ' '))"; fi
+        if [[ -n "$ans" ]]; then pass "dig ${dom} -> ${ans}"; else fail "dig ${dom} returned no valid A records ($(head -n 2 <<< "$raw_dig" | tr '\n' ' '))"; fi
     done
 
     nat_pkts_before=""
@@ -372,12 +538,14 @@ if command -v dig >/dev/null 2>&1; then
     ( timeout 2 bash -c 'exec 3<>/dev/tcp/1.1.1.1/853' 2>/dev/null && printf 'OPEN' || printf 'BLOCKED' ) > "${DIAG_TMP}/dot_853" &
     wait
 
-    any_direct=0 answered_list="" bypass_any=0 bypass_list=""
+    any_direct=0 answered_list="" bypass_any=0 bypass_list="" err_list=""
     for entry in "8.8.8.8:leak_8888:${r8888_tun}" "1.1.1.1:leak_1111:${r1111_tun}" "8.8.8.8+tcp:leak_tcp53:${r8888_tun}"; do
         IFS=':' read -r lbl fname via_tun <<< "$entry"
-        if grep -q 'ANSWER SECTION' "${DIAG_TMP}/${fname}" 2>/dev/null; then
+        if dig_has_noerror_answer "${DIAG_TMP}/${fname}"; then
             any_direct=1; answered_list+="${lbl} "
             [[ "$via_tun" -eq 0 ]] && { bypass_any=1; bypass_list+="${lbl} "; }
+        else
+            err_list+="${lbl}=$(dig_error_status "${DIAG_TMP}/${fname}") "
         fi
     done
 
@@ -387,45 +555,55 @@ if command -v dig >/dev/null 2>&1; then
                 tun_delta_msg=""
                 if [[ "$tun_tx_before" =~ ^[0-9]+$ && -r "/sys/class/net/${TUN_IFACE}/statistics/tx_packets" ]]; then
                     tun_tx_after="$(read_state_file "/sys/class/net/${TUN_IFACE}/statistics/tx_packets" "")"
-                    [[ "$tun_tx_after" =~ ^[0-9]+$ ]] && tun_delta_msg=" (+$(( tun_tx_after - tun_tx_before )) tx pkts)"
+                    [[ "$tun_tx_after" =~ ^[0-9]+$ ]] && tun_delta_msg=" (+$(( tun_tx_after - tun_tx_before )) global tx pkts; note: non-isolated counter)"
                 fi
-                pass "Direct :53 (${answered_list% }) routed into ${TUN_IFACE}${tun_delta_msg} (HOSTVPN_DNS_NAT bypassed by -o ${TUN_IFACE} -j RETURN)"
+                pass "Direct :53 (${answered_list% }) main route points to ${TUN_IFACE}${tun_delta_msg} (note: ip route get ignores fwmark/OUTPUT policy)"
             elif [[ -n "$nat_pkts_before" && -n "$IPT_BIN" ]]; then
                 nat_delta=$(( $(sum_nat_redirect_pkts "$IPT_BIN") - nat_pkts_before ))
-                if (( nat_delta > 0 )); then pass "Direct :53 (${bypass_list% }) intercepted by HOSTVPN_DNS_NAT (+${nat_delta} pkts -> :${DNS_LISTEN_PORT})"
-                else fail "DNS LEAK DETECTED: ${bypass_list% } bypassed ${TUN_IFACE} and answered WITHOUT incrementing HOSTVPN_DNS_NAT counter"; fi
+                if (( nat_delta > 0 )); then
+                    pass "Direct :53 (${bypass_list% }) intercepted while HOSTVPN_DNS_NAT increased (+${nat_delta} global pkts -> :${DNS_LISTEN_PORT})"
+                else
+                    fail "DNS LEAK DETECTED: ${bypass_list% } bypassed ${TUN_IFACE} and answered WITHOUT incrementing HOSTVPN_DNS_NAT"
+                fi
             else
-                info "Direct :53 (${bypass_list% }) bypassed ${TUN_IFACE}; run with sudo to verify HOSTVPN_DNS_NAT intercepted it"
+                warn "Direct :53 (${bypass_list% }) bypassed ${TUN_IFACE}; run with sudo to verify HOSTVPN_DNS_NAT intercepted it"
             fi
+        elif [[ "$ROOT_KS_VERIFIED" -eq 1 && "$KS_ACTIVE_OK" -eq 1 && "$err_list" != *timeout* && "$err_list" != *SERVFAIL* && "$err_list" != *REFUSED* && "$err_list" != *empty-NOERROR* ]]; then
+            pass "Direct :53 actively rejected under verified strict kill-switch (${err_list% })"
+        elif [[ "$ROOT_KS_VERIFIED" -eq 1 && "$KS_ACTIVE_OK" -eq 1 ]]; then
+            warn "Direct :53 returned non-answer error/timeout (${err_list% }); not counted as PASS (verify DNS NAT/reject counters)"
         else
-            pass "Direct :53 (@8.8.8.8 / @1.1.1.1 / +tcp) blocked directly by strict kill-switch"
+            warn "Direct :53 did not answer (${err_list% }); inconclusive because kernel kill-switch is unverified"
         fi
-    elif [[ "$any_direct" -eq 1 ]]; then
-        info "Direct :53 (${answered_list% }) answered in ${MODE} mode (expected when kill-switch is inactive)"
-    else
-        warn "Direct :53 (@8.8.8.8 / @1.1.1.1 / +tcp) failed in ${MODE} mode"
     fi
 
     if [[ "$(read_state_file "${DIAG_TMP}/dot_853" "BLOCKED")" == "OPEN" ]]; then
         if [[ "$MODE" == "strict" ]]; then
-            if [[ "$r1111_tun" -eq 1 ]]; then pass "TCP/853 to 1.1.1.1 routed via ${TUN_IFACE} (tunneled, no direct ISP DoT leak)"
-            else fail "DoT LEAK: direct TCP/853 to 1.1.1.1 bypassed ${TUN_IFACE} in strict mode"; fi
-        else
-            info "Direct DoT TCP/853 to 1.1.1.1 is reachable in ${MODE} mode"
+            if [[ "$r1111_tun" -eq 1 ]]; then
+                pass "TCP/853 to 1.1.1.1 route points via ${TUN_IFACE} (verify no fwmark bypass)"
+            else
+                fail "DoT LEAK: direct TCP/853 to 1.1.1.1 bypassed ${TUN_IFACE} in strict mode"
+            fi
         fi
+    elif [[ "$ROOT_KS_VERIFIED" -eq 1 && "$KS_ACTIVE_OK" -eq 1 ]]; then
+        pass "Direct DoT (1.1.1.1:853) blocked under verified strict kill-switch"
     else
-        pass "Direct DoT (1.1.1.1:853) blocked/unreachable"
+        warn "Direct DoT (1.1.1.1:853) unreachable (inconclusive without sudo kill-switch verification)"
     fi
 
-    if grep -q 'ANSWER SECTION' "${DIAG_TMP}/leak_v6dns" 2>/dev/null; then
-        if [[ "$MODE" == "strict" ]]; then fail "IPv6 DNS LEAK DETECTED via @2606:4700:4700::1111"
-        else warn "Direct IPv6 DNS (@2606:4700:4700::1111) answered in ${MODE} mode"; fi
+    v6dns_status="$(dig_error_status "${DIAG_TMP}/leak_v6dns")"
+    if dig_has_noerror_answer "${DIAG_TMP}/leak_v6dns"; then
+        fail "IPv6 DNS LEAK DETECTED via @2606:4700:4700::1111"
+    elif [[ "$V6_KS_OK" -eq 1 && "$v6dns_status" == "rejected" ]]; then
+        pass "Direct IPv6 DNS (@2606:4700:4700::1111) actively rejected under verified IPv6 kill-switch"
+    elif [[ "$V6_KS_OK" -eq 1 ]]; then
+        warn "Direct IPv6 DNS check did not return clean reject (${v6dns_status}); HOSTVPN_OUT6 verified, not counted as PASS"
     else
-        pass "Direct IPv6 DNS (@2606:4700:4700::1111) blocked/unavailable"
+        warn "Direct IPv6 DNS check inconclusive (${v6dns_status}; HOSTVPN_OUT6 unverified)"
     fi
 
     res_txt="$(grep -E '^"[0-9a-fA-F:.]+"$' "${DIAG_TMP}/resolver_txt" 2>/dev/null | tr '\n' ' ' || true)"
-    [[ -n "$res_txt" ]] && info "Resolver echo (o-o.myaddr.l.google.com TXT): ${res_txt}"
+    [[ -n "$res_txt" ]] && info "Resolver echo (informational; o-o.myaddr.l.google.com TXT): ${res_txt}"
 else
     warn "dig command not installed (install dnsutils / bind-utils); falling back to getent"
     for dom in "${DIG_TARGETS[@]}"; do
@@ -434,47 +612,64 @@ else
     done
 fi
 
-# [6/7] Exit IP (curl https://ipinfo.io/json) & 2-Endpoint IPv6 Leak Test
+# [6/7] Exit IP (curl https://ipinfo.io/json) & Strict 2-Endpoint IPv6 Leak Test
 section "[6/7] Exit IP (curl https://ipinfo.io/json) & IPv6 Leak Check"
-if [[ "$HAVE_CURL" -eq 1 ]]; then
-    if ipinfo_body="$(curl -4 -fsS --connect-timeout 3 --max-time 6 https://ipinfo.io/json 2>&1)"; then
-        pass "curl https://ipinfo.io/json succeeded:"; printf '%s\n' "$ipinfo_body" | sed 's/^/    /'
+if [[ "$ALLOW_LIVE_PROBES" -eq 0 ]]; then
+    warn "Exit IP & IPv6 leak probes skipped for safety (mode=${MODE}, state=${STATE})"
+elif [[ "$HAVE_CURL" -eq 1 ]]; then
+    if ipinfo_body="$(curl -4 "${CURL_PROXY_ARGS[@]}" -fsS --connect-timeout 3 --max-time 6 https://ipinfo.io/json 2>&1)"; then
+        if [[ "$ROOT_KS_VERIFIED" -eq 1 && "$KS_ACTIVE_OK" -eq 1 ]]; then
+            pass "curl https://ipinfo.io/json succeeded (kill-switch verified):"
+        else
+            warn "curl https://ipinfo.io/json returned below — confirm exit IP matches VPN (kill-switch unverified):"
+        fi
+        printf '%s\n' "$ipinfo_body" | redact_text | sed 's/^/    /'
     else
         warn "curl https://ipinfo.io/json failed or rate-limited ($(tr '\n' ' ' <<< "$ipinfo_body" | redact_text)); checking fallback https://api.ip.sb/geoip"
-        if fallback_body="$(curl -4 -fsS --connect-timeout 3 --max-time 6 https://api.ip.sb/geoip 2>&1)"; then
-            pass "Fallback GeoIP succeeded: ${fallback_body}"
+        if fallback_body="$(curl -4 "${CURL_PROXY_ARGS[@]}" -fsS --connect-timeout 3 --max-time 6 https://api.ip.sb/geoip 2>&1)"; then
+            if [[ "$ROOT_KS_VERIFIED" -eq 1 && "$KS_ACTIVE_OK" -eq 1 ]]; then
+                pass "Fallback GeoIP succeeded: $(redact_text <<< "$fallback_body")"
+            else
+                warn "Fallback GeoIP returned (confirm exit IP matches VPN; kill-switch unverified): $(redact_text <<< "$fallback_body")"
+            fi
         else
             fail "Both ipinfo.io/json and fallback GeoIP failed"
         fi
     fi
 
-    [[ "$MODE" == "strict" && "$ROOT_KS_VERIFIED" -eq 0 ]] \
-        && warn "Non-root run cannot verify kernel kill-switch chains; confirm exit IP above matches your VPN (re-run with sudo for full leak proof)"
+    if [[ "$ALLOW_DIRECT_DNS_PING" -eq 1 ]]; then
+        v6_ip="" v6_all_rejected=1 v6_rc_summary=""
+        for v6_url in "https://api64.ipify.org" "https://ipv6.icanhazip.com"; do
+            cand="" cand_rc=0
+            cand="$(curl -6 -fsS --connect-timeout 2 --max-time 3 "$v6_url" 2>/dev/null)" || cand_rc=$?
+            cand="${cand//[[:space:]]/}"
+            if [[ "$cand_rc" -eq 0 && -n "$cand" && "$cand" == *:* ]]; then
+                v6_ip="$cand"
+                v6_all_rejected=0
+                v6_rc_summary+="${v6_url}=LEAK "
+                break
+            fi
+            v6_rc_summary+="${v6_url}=rc${cand_rc} "
+            [[ "$cand_rc" -eq 7 ]] || v6_all_rejected=0
+        done
 
-    v6_ip="" v6_rc=0
-    for v6_url in "https://api64.ipify.org" "https://ipv6.icanhazip.com"; do
-        cand="" cand_rc=0
-        cand="$(curl -6 -fsS --connect-timeout 2 --max-time 3 "$v6_url" 2>/dev/null)" || cand_rc=$?
-        cand="${cand//[[:space:]]/}"
-        if [[ "$cand_rc" -eq 0 && -n "$cand" && "$cand" == *:* ]]; then v6_ip="$cand"; break; fi
-        v6_rc="$cand_rc"
-    done
-
-    if [[ -n "$v6_ip" ]]; then
-        if [[ "$MODE" == "strict" ]]; then fail "IPv6 LEAK DETECTED! Public IPv6 returned in strict mode: ${v6_ip}"
-        else warn "Public IPv6 egress active (${v6_ip}) in ${MODE} mode"; fi
-    elif [[ "$HAS_V6_DEFAULT" -eq 0 && "$HAS_V6_GLOBAL" -eq 0 ]]; then
-        pass "Zero IPv6 leak (no global IPv6 address or default route)"
-    elif [[ "$V6_KS_OK" -eq 1 || "$v6_rc" -eq 7 ]]; then
-        pass "Zero IPv6 leak (public IPv6 egress blocked/rejected as expected)"
-    else
-        warn "IPv6 leak test inconclusive (curl rc=${v6_rc} with global IPv6 present and HOSTVPN_OUT6 unverified; re-run with sudo)"
+        if [[ -n "$v6_ip" ]]; then
+            fail "IPv6 LEAK DETECTED! Public IPv6 returned in strict mode: ${v6_ip}"
+        elif [[ "$HAS_V6_DEFAULT" -eq 0 && "$HAS_V6_GLOBAL" -eq 0 ]]; then
+            pass "Zero IPv6 leak (no global IPv6 address or default route in any table)"
+        elif [[ "$V6_KS_OK" -eq 1 && "$v6_all_rejected" -eq 1 ]]; then
+            pass "Zero IPv6 leak (HOSTVPN_OUT6 verified and all IPv6 endpoints rejected: ${v6_rc_summary% })"
+        elif [[ "$V6_KS_OK" -eq 1 ]]; then
+            warn "HOSTVPN_OUT6 verified, but IPv6 probe did not get clean rc=7 reject on all endpoints (${v6_rc_summary% })"
+        else
+            warn "IPv6 leak test inconclusive (${v6_rc_summary% }; HOSTVPN_OUT6 unverified — re-run with sudo)"
+        fi
     fi
 else
     fail "curl unavailable; skipped Exit IP & IPv6 leak checks"
 fi
 
-# [7/7] MTU Check, Recent Errors & Summary
+# [7/7] MTU Check, Redacted Recent Errors & Summary
 section "[7/7] MTU Check, Recent Errors & Final Summary"
 if [[ -n "$TUN_MTU" ]]; then
     if (( TUN_MTU >= 1200 && TUN_MTU <= 1420 )); then
@@ -487,12 +682,17 @@ fi
 if [[ -s "${LOG_DIR}/sing-box.log" ]]; then
     info "Recent sing-box warnings/errors (${LOG_DIR}/sing-box.log):"
     grep -E 'WARN|ERROR|FATAL' "${LOG_DIR}/sing-box.log" | tail -n 5 | redact_text | sed 's/^/    /' || true
-elif command -v journalctl >/dev/null 2>&1; then
-    info "Recent ${SINGBOX_UNIT} warnings/errors (journald):"
-    journalctl -u "$SINGBOX_UNIT" -n 50 --no-pager 2>/dev/null \
-        | grep -E 'WARN|ERROR|FATAL' | tail -n 5 | redact_text | sed 's/^/    /' || true
+else
+    info "No warnings/errors in ${LOG_DIR}/sing-box.log (file missing or empty)."
 fi
 
-printf '\n==================================================================\n SUMMARY:  PASS=%d  |  WARN=%d  |  FAIL=%d\n==================================================================\n' "$PASS_CNT" "$WARN_CNT" "$FAIL_CNT"
-(( FAIL_CNT > 0 )) && exit 1
+printf '\n==================================================================\n SUMMARY:  PASS=%d  |  WARN=%d  |  FAIL=%d  |  SKIPPED_KERNEL=%d\n==================================================================\n' \
+    "$PASS_CNT" "$WARN_CNT" "$FAIL_CNT" "$SKIPPED_KERNEL"
+if (( FAIL_CNT > 0 )); then
+    exit 1
+fi
+if (( SKIPPED_KERNEL > 0 )); then
+    echo "[vpn-diag] Incomplete verification: kernel kill-switch checks were skipped (exit 2)." >&2
+    exit 2
+fi
 exit 0
