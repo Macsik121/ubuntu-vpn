@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# NetworkManager dispatcher hook (/etc/NetworkManager/dispatcher.d/90-devinfra-vpn)
+# NetworkManager dispatcher hook (/etc/NetworkManager/dispatcher.d/90-host-vpn)
 # Atomically repairs kill-switch/DNS and triggers guarded local refresh on roaming.
 set -euo pipefail
 
 IFACE="${1:-}" ACTION="${2:-}" CONN_STATE="${CONNECTIVITY_STATE:-}"
-ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
-LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
-RUN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
+ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/host-vpn}"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}"
+RUN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
 VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 [[ -x "$VPN_CTL_BIN" ]] || VPN_CTL_BIN="${LIB_DIR}/vpn-ctl.sh"
 UPDATER_BIN="${VPN_UPDATER_BIN:-${LIB_DIR}/vpn-sub-updater.py}"

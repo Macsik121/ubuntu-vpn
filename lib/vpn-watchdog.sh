@@ -12,10 +12,10 @@ sanitize_proxy_env
 
 log() { local ts; printf -v ts '%(%Y-%m-%d %H:%M:%S)T' -1; printf '[%s] [host-vpn-watchdog] %s\n' "$ts" "$*"; }
 
-ENV_FILE="${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn/vpn.env}"
+ENV_FILE="${HOST_VPN_ENV_FILE:-/etc/host-vpn/vpn.env}"
 load_host_vpn_env "$ENV_FILE" || { log "ERROR: Refusing to start with rejected ${ENV_FILE} (fail-closed)." >&2; exit 1; }
 
-RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
 VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 [[ -x "$VPN_CTL_BIN" ]] || VPN_CTL_BIN="${HOST_VPN_LIB_DIR}/vpn-ctl.sh"
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
@@ -84,20 +84,20 @@ check_killswitch_integrity() {
     KS_ERROR=""
     if [[ "${VPN_ADAPTER_DRY_RUN:-0}" == "1" ]] || (( EUID != 0 )); then return 0; fi
     [[ -n "$IPT4" ]] || { KS_ERROR="no iptables backend"; return 1; }
-    first_rule_matches_jump "$("$IPT4" -t filter -S OUTPUT 2>/dev/null || true)" OUTPUT DEVINFRA_OUT \
-        || { KS_ERROR="DEVINFRA_OUT missing or not at OUTPUT pos 1"; return 1; }
-    first_rule_matches_jump "$("$IPT4" -t nat -S OUTPUT 2>/dev/null || true)" OUTPUT DEVINFRA_DNS_NAT \
-        || { KS_ERROR="DEVINFRA_DNS_NAT missing or not at nat OUTPUT pos 1"; return 1; }
+    first_rule_matches_jump "$("$IPT4" -t filter -S OUTPUT 2>/dev/null || true)" OUTPUT HOSTVPN_OUT \
+        || { KS_ERROR="HOSTVPN_OUT missing or not at OUTPUT pos 1"; return 1; }
+    first_rule_matches_jump "$("$IPT4" -t nat -S OUTPUT 2>/dev/null || true)" OUTPUT HOSTVPN_DNS_NAT \
+        || { KS_ERROR="HOSTVPN_DNS_NAT missing or not at nat OUTPUT pos 1"; return 1; }
     if grep -qs '^0$' /proc/sys/net/ipv6/conf/*/disable_ipv6 2>/dev/null; then
         [[ -n "$IPT6" ]] || { KS_ERROR="ip6tables missing while IPv6 is enabled"; return 1; }
-        first_rule_matches_jump "$("$IPT6" -t filter -S OUTPUT 2>/dev/null || true)" OUTPUT DEVINFRA_OUT6 \
-            || { KS_ERROR="DEVINFRA_OUT6 missing or not at IPv6 OUTPUT pos 1"; return 1; }
+        first_rule_matches_jump "$("$IPT6" -t filter -S OUTPUT 2>/dev/null || true)" OUTPUT HOSTVPN_OUT6 \
+            || { KS_ERROR="HOSTVPN_OUT6 missing or not at IPv6 OUTPUT pos 1"; return 1; }
     fi
-    if [[ "$("$IPT4" -t filter -S DEVINFRA_BS 2>/dev/null || true)" == *"-A DEVINFRA_BS "* ]]; then
+    if [[ "$("$IPT4" -t filter -S HOSTVPN_BS 2>/dev/null || true)" == *"-A HOSTVPN_BS "* ]]; then
         local now; printf -v now '%(%s)T' -1
         if (( now - LAST_BS_WARN_TS >= NOTIFY_COOLDOWN )); then
             LAST_BS_WARN_TS="$now"
-            log "WARNING: DEVINFRA_BS contains active UID 0 bootstrap rules."
+            log "WARNING: HOSTVPN_BS contains active UID 0 bootstrap rules."
         fi
     fi
     return 0

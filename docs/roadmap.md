@@ -51,7 +51,20 @@ flowchart TD
 - **`red-team`** (сквозной аудит по всей кодовой базе): цепочки атак и утечек (`[EX]`/`[ST]`) — вредоносная подписка → Remote-to-Root/SSRF, cold boot + публичный Wi-Fi + sleep/resume, Ubuntu VM + SSH/LAN + Docker `FORWARD` bypass, браузер → `127.0.0.1` API/дашборд, `SIGKILL` прокси → kill-switch.
 - **`verifier-net` и `verifier-ops`:** состязательная перепроверка каждого замечания (`CONFIRMED` / `REFINED` / `REJECTED`), проверка «Забором Честертона», матрица сквозных контрактов между файлами (`verifier-net`: `#1–#4`, `verifier-ops`: `#5–#7`), приоритизация **P0 / P1 / P2**.
 
-**Gate 0:** верифицированный реестр фактов `F#` с P0/P1/P2 + согласованный список решений `D#` для Фаз 1–4.
+**Gate 0:** верифицированный реестр фактов `F#` с P0/P1/P2 + согласованный список решений `D1–D7` (в частности, по `D3` нативный `nftables`-бэкенд и шаблоны non-`systemd` init-систем `openrc`/`runit`/`supervisor` вынесены в отдельный шаг Фазы 2; остальные решения `D1–D2`, `D4–D7` зафиксированы на Gate 0 перед стартом Фазы 0.5 и Фазы 1).
+
+---
+
+### Фаза 0.5. Изоляция пространства имён (`devinfra` → `host-vpn` / `HOSTVPN_*`) *(механический рефакторинг)*
+**Цель:** отвязать проект от старого пространства имён `devinfra` / `developer-infra` и зафиксировать чистый baseline в git без каких-либо функциональных изменений или изменений логики безопасности (все фиксы логики идут в Фазе 1).
+
+**Работы:**
+- Добавить `.gitignore` (`Downloads/`, `check-logs.txt`, `scp-problem-from-host-to-VM-again.txt`, `__pycache__/`, `*.pyc`, `*.pyo`, `.pytest_cache/`), удалить `lib/__pycache__/` и сделать baseline-коммит.
+- Переименовать файлы: `systemd/devinfra-*` → `systemd/host-vpn*`, `hooks/90-devinfra-vpn` → `hooks/90-host-vpn`, `hooks/devinfra-vpn-sleep` → `hooks/host-vpn-sleep`, `polkit/io.devinfra.vpn.policy` → `polkit/io.hostvpn.vpn.policy`.
+- Выполнить замену 1-в-1 во всех рабочих файлах (`install.sh`, `uninstall.sh`, `README.md`, `config/*`, `lib/*`, `systemd/*`, `hooks/*`, `polkit/*`): пути `/etc/host-vpn`, `/var/lib/host-vpn`, `/run/host-vpn`, `/var/log/host-vpn`, `/usr/local/lib/host-vpn`; юниты/хуки/Polkit action ID (`io.hostvpn.vpn.emergency-bypass`); цепочки `HOSTVPN_*` и `_has_hostvpn_chain`; убрать упоминания `developer-infra` из `README.md` и `polkit/io.hostvpn.vpn.policy`.
+- Проверить отсутствие остатков `devinfra`/`developer-infra` вне `docs/`, синтаксис shell/Python/JSON и `systemd-analyze verify`.
+
+**Gate 0.5:** чистый коммит механической изоляции, 0 остатков `devinfra`/`developer-infra`, все статические проверки зелёные.
 
 ---
 
@@ -83,6 +96,7 @@ flowchart TD
 - **Бескомпромиссный Full-Tunnel & IPv6:** `route.final = proxy`, осознанное решение по `auto_redirect` после `[IMPACT]`-проверки совместимости с kill-switch/UFW/Docker/VM, жёсткий выбор IPv6 без «полу-состояния» (либо полноценно в туннель, либо fail-closed block), корректная работа UDP/QUIC/WebRTC и MTU/MSS clamping.
 - **Сценарии VM / LAN-SSH / Публичный Wi-Fi:** L2/L3-тишина (`mDNS`/`LLMNR`/`SSDP`/IPv6 ND), узкие явные CIDR-исключения для LAN/SSH/хост↔VM (без исключения metadata IP), безопасный управляемый сценарий captive portal, Last-Known-Good и обратная совместимость конфигов.
 - **Модульность ядра (по решению Gate 0):** разделение монолитного модуля на чистые тестируемые компоненты (парсер подписок / сетевой транспорт / генератор конфига / runtime-утилиты) без лишних зависимостей.
+- **Кросс-дистро бэкенды (отдельный шаг Фазы 2 по `D3`):** реализация нативного `nftables`-бэкенда с полным паритетом IPv4/IPv6/DNS/`FORWARD` и шаблонов для non-`systemd` init-систем (`openrc`/`runit`/`supervisor`).
 
 **Состав роя (3 × `gemini-helium-xhigh` + `monitor`):**
 - **`routing-dev`** (`workspace: "share"`): генератор конфига, DNS/`bootstrap`, IPv6, Last-Known-Good, конфиг-шаблоны.

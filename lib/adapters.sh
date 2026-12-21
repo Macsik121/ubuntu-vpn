@@ -11,14 +11,14 @@
 # ==============================================================================
 
 # Default FHS host paths (all overridable for unit tests or custom distros)
-HOST_VPN_ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
+HOST_VPN_ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/host-vpn}"
 HOST_VPN_ENV_FILE="${HOST_VPN_ENV_FILE:-${HOST_VPN_ETC_DIR}/vpn.env}"
-HOST_VPN_RUN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-HOST_VPN_STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
-HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
-HOST_VPN_LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
-HOST_VPN_SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}"
-HOST_VPN_TARGET_UNIT="${HOST_VPN_TARGET_UNIT:-devinfra-vpn.target}"
+HOST_VPN_RUN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+HOST_VPN_STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"
+HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}"
+HOST_VPN_LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}"
+HOST_VPN_SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-host-vpn-sing-box.service}"
+HOST_VPN_TARGET_UNIT="${HOST_VPN_TARGET_UNIT:-host-vpn.target}"
 HOST_VPN_RESOLV_CONF="${HOST_VPN_RESOLV_CONF:-/etc/resolv.conf}"
 
 # ------------------------------------------------------------------------------
@@ -198,7 +198,7 @@ _init_ctl() {
 
     sb_svc="${HOST_VPN_SINGBOX_UNIT%.service}"
     target_svc="${HOST_VPN_TARGET_UNIT%.target}"
-    sup_sb="${sb_svc#devinfra-}"
+    sup_sb="${sb_svc#host-vpn-}"
     case "$action" in
         start)   sv_act="up" ;;
         stop)    sv_act="down" ;;
@@ -256,7 +256,7 @@ init_is_singbox_running() {
             [[ "$out" =~ ^run: ]]
             ;;
         supervisor)
-            out="$(supervisorctl status "${sb_svc#devinfra-}" 2>/dev/null)" || return 1
+            out="$(supervisorctl status "${sb_svc#host-vpn-}" 2>/dev/null)" || return 1
             [[ "$out" =~ (^|$'\n')[^[:space:]]+[[:space:]]+RUNNING([[:space:]]|$) ]]
             ;;
         none) pgrep -x sing-box >/dev/null 2>&1 ;;
@@ -601,10 +601,10 @@ notify_desktop_user() {
 
     local -a notify_cmd=(
         timeout 3 "$nbin"
-        -a "devinfra-vpn"
+        -a "host-vpn"
         -u "$urgency"
         -t "$expire_ms"
-        -h "string:x-canonical-private-synchronous:devinfra-vpn"
+        -h "string:x-canonical-private-synchronous:host-vpn"
         "$title" "$body"
     )
 

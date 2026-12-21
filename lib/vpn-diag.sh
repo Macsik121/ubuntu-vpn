@@ -4,14 +4,14 @@
 # ==============================================================================
 set -euo pipefail
 
-# ST-G0: resolve symlinks (/usr/local/bin/vpn-diag -> /usr/local/lib/devinfra-vpn/vpn-diag.sh)
+# ST-G0: resolve symlinks (/usr/local/bin/vpn-diag -> /usr/local/lib/host-vpn/vpn-diag.sh)
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-$(cd "$(dirname "$SCRIPT_PATH")" && pwd)}"
 # shellcheck source=/dev/null
 source "${HOST_VPN_LIB_DIR}/adapters.sh"
 sanitize_proxy_env
 
-ENV_FILE="${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn/vpn.env}"
+ENV_FILE="${HOST_VPN_ENV_FILE:-/etc/host-vpn/vpn.env}"
 load_host_vpn_env "$ENV_FILE" || { echo "[vpn-diag] ERROR: Refusing to run with rejected ${ENV_FILE}" >&2; exit 1; }
 
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
@@ -23,9 +23,9 @@ STATUS_URL="http://${STATUS_HOST}:${STATUS_PORT}"
 CLASH_PORT="${VPN_CLASH_PORT:-9090}"
 MIXED_PORT="${VPN_MIXED_PORT:-2080}"
 DNS_LISTEN_PORT="${VPN_DNS_LISTEN_PORT:-1053}"
-RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
-SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}"
+SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-host-vpn-sing-box.service}"
 VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 [[ -x "$VPN_CTL_BIN" ]] || VPN_CTL_BIN="${HOST_VPN_LIB_DIR}/vpn-ctl.sh"
 
@@ -68,7 +68,7 @@ first_rule_matches_jump() {
 }
 
 sum_nat_redirect_pkts() {
-    awk '/REDIRECT/{sum+=$1} END{print sum+0}' <<< "$("$1" -t nat -L DEVINFRA_DNS_NAT -v -n -x 2>/dev/null || true)"
+    awk '/REDIRECT/{sum+=$1} END{print sum+0}' <<< "$("$1" -t nat -L HOSTVPN_DNS_NAT -v -n -x 2>/dev/null || true)"
 }
 ipv6_enabled() { grep -qs '^0$' /proc/sys/net/ipv6/conf/*/disable_ipv6 2>/dev/null; }
 
@@ -80,7 +80,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 [dry-run] Planned sequential checks:
   [1/7] Service & TUN status (${TUN_IFACE})
   [2/7] Adapters, Docker bridges, foreign VPNs, system proxies, port conflicts
-  [3/7] Routes, fwmark 0xff, DEVINFRA_* kill-switch chains, DNS resolver
+  [3/7] Routes, fwmark 0xff, HOSTVPN_* kill-switch chains, DNS resolver
   [4/7] ping -c 4: ${PING_TARGETS[*]} + HTTPS timing
   [5/7] dig: ${DIG_TARGETS[*]} + @8.8.8.8 / @1.1.1.1 / +tcp / :853 / IPv6 DNS leak checks
   [6/7] curl https://ipinfo.io/json + 2-endpoint IPv6 leak check
@@ -214,58 +214,58 @@ V6_KS_OK=0
 if [[ -n "$IPT_BIN" && "$EUID" -eq 0 ]]; then
     ROOT_KS_VERIFIED=1
     out_rules="$("$IPT_BIN" -t filter -S OUTPUT 2>/dev/null || true)"
-    out_chain_rules="$("$IPT_BIN" -t filter -S DEVINFRA_OUT 2>/dev/null || true)"
-    if first_rule_matches_jump "$out_rules" OUTPUT DEVINFRA_OUT; then
+    out_chain_rules="$("$IPT_BIN" -t filter -S HOSTVPN_OUT 2>/dev/null || true)"
+    if first_rule_matches_jump "$out_rules" OUTPUT HOSTVPN_OUT; then
         if [[ "$out_chain_rules" == *"-j REJECT"* ]]; then
-            pass "IPv4 kill-switch DEVINFRA_OUT is at OUTPUT pos 1 with REJECT (${IPT_BIN})"
+            pass "IPv4 kill-switch HOSTVPN_OUT is at OUTPUT pos 1 with REJECT (${IPT_BIN})"
         else
-            fail "IPv4 kill-switch chain DEVINFRA_OUT has NO REJECT rule"
+            fail "IPv4 kill-switch chain HOSTVPN_OUT has NO REJECT rule"
         fi
     elif [[ "$MODE" == "strict" ]]; then
-        fail "IPv4 kill-switch chain DEVINFRA_OUT is missing or NOT at OUTPUT pos 1"
+        fail "IPv4 kill-switch chain HOSTVPN_OUT is missing or NOT at OUTPUT pos 1"
     else
-        info "Kill-switch chain DEVINFRA_OUT inactive (mode=${MODE})"
+        info "Kill-switch chain HOSTVPN_OUT inactive (mode=${MODE})"
     fi
 
-    [[ "$("$IPT_BIN" -t filter -S DEVINFRA_BS 2>/dev/null || true)" == *"-A DEVINFRA_BS "* ]] \
-        && warn "Temporary bootstrap chain DEVINFRA_BS is non-empty (UID 0 direct egress permitted until revoked)"
+    [[ "$("$IPT_BIN" -t filter -S HOSTVPN_BS 2>/dev/null || true)" == *"-A HOSTVPN_BS "* ]] \
+        && warn "Temporary bootstrap chain HOSTVPN_BS is non-empty (UID 0 direct egress permitted until revoked)"
 
-    if first_rule_matches_jump "$("$IPT_BIN" -t nat -S OUTPUT 2>/dev/null || true)" OUTPUT DEVINFRA_DNS_NAT; then
+    if first_rule_matches_jump "$("$IPT_BIN" -t nat -S OUTPUT 2>/dev/null || true)" OUTPUT HOSTVPN_DNS_NAT; then
         pass "Transparent DNS NAT redirect (:53 -> 127.0.0.1:${DNS_LISTEN_PORT}) is at nat OUTPUT pos 1"
     elif [[ "$MODE" == "strict" ]]; then
-        fail "DEVINFRA_DNS_NAT is missing or NOT at nat OUTPUT pos 1 in strict mode"
+        fail "HOSTVPN_DNS_NAT is missing or NOT at nat OUTPUT pos 1 in strict mode"
     fi
 
     if [[ -n "$BRIDGES" ]]; then
-        if grep -q -- '-j DEVINFRA_FWD' <<< "$("$IPT_BIN" -t filter -S FORWARD 2>/dev/null || true)" \
-            && grep -q -- '-j DEVINFRA_MASQ' <<< "$("$IPT_BIN" -t nat -S POSTROUTING 2>/dev/null || true)"; then
-            pass "Docker bridge chains DEVINFRA_FWD & DEVINFRA_MASQ are linked"
+        if grep -q -- '-j HOSTVPN_FWD' <<< "$("$IPT_BIN" -t filter -S FORWARD 2>/dev/null || true)" \
+            && grep -q -- '-j HOSTVPN_MASQ' <<< "$("$IPT_BIN" -t nat -S POSTROUTING 2>/dev/null || true)"; then
+            pass "Docker bridge chains HOSTVPN_FWD & HOSTVPN_MASQ are linked"
         elif [[ "$MODE" == "strict" ]]; then
-            warn "Docker bridges present but DEVINFRA_FWD or DEVINFRA_MASQ is not linked"
+            warn "Docker bridges present but HOSTVPN_FWD or HOSTVPN_MASQ is not linked"
         fi
         if ipv6_enabled && [[ -n "$IP6T_BIN" ]]; then
-            if grep -q -- '-j DEVINFRA_FWD6' <<< "$("$IP6T_BIN" -t filter -S FORWARD 2>/dev/null || true)"; then
-                pass "IPv6 Docker bridge chain DEVINFRA_FWD6 is linked"
+            if grep -q -- '-j HOSTVPN_FWD6' <<< "$("$IP6T_BIN" -t filter -S FORWARD 2>/dev/null || true)"; then
+                pass "IPv6 Docker bridge chain HOSTVPN_FWD6 is linked"
             elif [[ "$MODE" == "strict" ]]; then
-                warn "Docker bridges present with IPv6 enabled but DEVINFRA_FWD6 is not linked"
+                warn "Docker bridges present with IPv6 enabled but HOSTVPN_FWD6 is not linked"
             fi
         fi
     fi
 
-    if grep -q -- '-j DEVINFRA_MSS' <<< "$("$IPT_BIN" -t mangle -S 2>/dev/null || true)"; then
-        pass "TCP MSS clamping chain DEVINFRA_MSS is linked (mangle)"
+    if grep -q -- '-j HOSTVPN_MSS' <<< "$("$IPT_BIN" -t mangle -S 2>/dev/null || true)"; then
+        pass "TCP MSS clamping chain HOSTVPN_MSS is linked (mangle)"
     elif [[ -n "$BRIDGES" && "$MODE" == "strict" ]]; then
-        warn "DEVINFRA_MSS TCP MSS clamping chain is not linked"
+        warn "HOSTVPN_MSS TCP MSS clamping chain is not linked"
     fi
 
     if ipv6_enabled; then
         if [[ -n "$IP6T_BIN" ]]; then
-            if first_rule_matches_jump "$("$IP6T_BIN" -t filter -S OUTPUT 2>/dev/null || true)" OUTPUT DEVINFRA_OUT6 \
-                && [[ "$("$IP6T_BIN" -t filter -S DEVINFRA_OUT6 2>/dev/null || true)" == *"-j REJECT"* ]]; then
+            if first_rule_matches_jump "$("$IP6T_BIN" -t filter -S OUTPUT 2>/dev/null || true)" OUTPUT HOSTVPN_OUT6 \
+                && [[ "$("$IP6T_BIN" -t filter -S HOSTVPN_OUT6 2>/dev/null || true)" == *"-j REJECT"* ]]; then
                 V6_KS_OK=1
-                pass "IPv6 kill-switch DEVINFRA_OUT6 is at OUTPUT pos 1 with REJECT (${IP6T_BIN})"
+                pass "IPv6 kill-switch HOSTVPN_OUT6 is at OUTPUT pos 1 with REJECT (${IP6T_BIN})"
             elif [[ "$MODE" == "strict" ]]; then
-                fail "IPv6 kill-switch DEVINFRA_OUT6 is missing, not at pos 1, or lacks REJECT"
+                fail "IPv6 kill-switch HOSTVPN_OUT6 is missing, not at pos 1, or lacks REJECT"
             fi
         elif [[ "$MODE" == "strict" ]]; then
             fail "ip6tables unavailable while IPv6 is enabled in strict mode"
@@ -274,7 +274,7 @@ if [[ -n "$IPT_BIN" && "$EUID" -eq 0 ]]; then
         V6_KS_OK=1; info "IPv6 disabled in kernel sysctl"
     fi
 elif [[ "$EUID" -ne 0 ]]; then
-    info "Run with sudo to inspect kernel iptables/ip6tables chains (DEVINFRA_OUT / OUT6 / DNS_NAT / BS / FWD)"
+    info "Run with sudo to inspect kernel iptables/ip6tables chains (HOSTVPN_OUT / OUT6 / DNS_NAT / BS / FWD)"
 fi
 
 [[ -r /etc/resolv.conf ]] && info "/etc/resolv.conf nameservers: $(grep -E '^nameserver' /etc/resolv.conf | tr '\n' ' ' || echo none)"
@@ -389,13 +389,13 @@ if command -v dig >/dev/null 2>&1; then
                     tun_tx_after="$(read_state_file "/sys/class/net/${TUN_IFACE}/statistics/tx_packets" "")"
                     [[ "$tun_tx_after" =~ ^[0-9]+$ ]] && tun_delta_msg=" (+$(( tun_tx_after - tun_tx_before )) tx pkts)"
                 fi
-                pass "Direct :53 (${answered_list% }) routed into ${TUN_IFACE}${tun_delta_msg} (DEVINFRA_DNS_NAT bypassed by -o ${TUN_IFACE} -j RETURN)"
+                pass "Direct :53 (${answered_list% }) routed into ${TUN_IFACE}${tun_delta_msg} (HOSTVPN_DNS_NAT bypassed by -o ${TUN_IFACE} -j RETURN)"
             elif [[ -n "$nat_pkts_before" && -n "$IPT_BIN" ]]; then
                 nat_delta=$(( $(sum_nat_redirect_pkts "$IPT_BIN") - nat_pkts_before ))
-                if (( nat_delta > 0 )); then pass "Direct :53 (${bypass_list% }) intercepted by DEVINFRA_DNS_NAT (+${nat_delta} pkts -> :${DNS_LISTEN_PORT})"
-                else fail "DNS LEAK DETECTED: ${bypass_list% } bypassed ${TUN_IFACE} and answered WITHOUT incrementing DEVINFRA_DNS_NAT counter"; fi
+                if (( nat_delta > 0 )); then pass "Direct :53 (${bypass_list% }) intercepted by HOSTVPN_DNS_NAT (+${nat_delta} pkts -> :${DNS_LISTEN_PORT})"
+                else fail "DNS LEAK DETECTED: ${bypass_list% } bypassed ${TUN_IFACE} and answered WITHOUT incrementing HOSTVPN_DNS_NAT counter"; fi
             else
-                info "Direct :53 (${bypass_list% }) bypassed ${TUN_IFACE}; run with sudo to verify DEVINFRA_DNS_NAT intercepted it"
+                info "Direct :53 (${bypass_list% }) bypassed ${TUN_IFACE}; run with sudo to verify HOSTVPN_DNS_NAT intercepted it"
             fi
         else
             pass "Direct :53 (@8.8.8.8 / @1.1.1.1 / +tcp) blocked directly by strict kill-switch"
@@ -468,7 +468,7 @@ if [[ "$HAVE_CURL" -eq 1 ]]; then
     elif [[ "$V6_KS_OK" -eq 1 || "$v6_rc" -eq 7 ]]; then
         pass "Zero IPv6 leak (public IPv6 egress blocked/rejected as expected)"
     else
-        warn "IPv6 leak test inconclusive (curl rc=${v6_rc} with global IPv6 present and DEVINFRA_OUT6 unverified; re-run with sudo)"
+        warn "IPv6 leak test inconclusive (curl rc=${v6_rc} with global IPv6 present and HOSTVPN_OUT6 unverified; re-run with sudo)"
     fi
 else
     fail "curl unavailable; skipped Exit IP & IPv6 leak checks"

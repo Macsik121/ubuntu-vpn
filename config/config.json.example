@@ -145,7 +145,7 @@
   "experimental": {
     "cache_file": {
       "enabled": true,
-      "path": "/var/lib/devinfra-vpn/cache.db"
+      "path": "/var/lib/host-vpn/cache.db"
     },
     "clash_api": {
       "external_controller": "127.0.0.1:9090",

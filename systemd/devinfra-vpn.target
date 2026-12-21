@@ -1,7 +1,0 @@
-[Unit]
-Description=devinfra-vpn — Native Linux Host VPN Stack
-Wants=devinfra-vpn-killswitch.service devinfra-sing-box.service devinfra-vpn-watchdog.service devinfra-vpn-status.service devinfra-vpn-updater.timer
-After=devinfra-vpn-killswitch.service
-
-[Install]
-WantedBy=multi-user.target

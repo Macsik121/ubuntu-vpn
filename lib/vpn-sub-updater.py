@@ -112,12 +112,12 @@ _PORT_RANGE_RE = re.compile(r"^(\d{1,5})(?:[-:](\d{1,5}))?$")
 _CRLF_RE = re.compile(r"[\r\n]")
 
 # Host FHS default paths (overridable via environment)
-RUN_VPN_DIR = os.environ.get("HOST_VPN_RUN_DIR", "/run/devinfra-vpn")
-STATE_DIR = os.environ.get("HOST_VPN_STATE_DIR", "/var/lib/devinfra-vpn")
-ETC_DIR = os.environ.get("HOST_VPN_ETC_DIR", "/etc/devinfra-vpn")
-SING_BOX_BIN = os.environ.get("SING_BOX_BIN", "/usr/local/lib/devinfra-vpn/sing-box")
+RUN_VPN_DIR = os.environ.get("HOST_VPN_RUN_DIR", "/run/host-vpn")
+STATE_DIR = os.environ.get("HOST_VPN_STATE_DIR", "/var/lib/host-vpn")
+ETC_DIR = os.environ.get("HOST_VPN_ETC_DIR", "/etc/host-vpn")
+SING_BOX_BIN = os.environ.get("SING_BOX_BIN", "/usr/local/lib/host-vpn/sing-box")
 VPN_CTL_BIN = os.environ.get("VPN_CTL_BIN", "/usr/local/bin/vpn-ctl")
-SINGBOX_UNIT = os.environ.get("HOST_VPN_SINGBOX_UNIT", "devinfra-sing-box.service")
+SINGBOX_UNIT = os.environ.get("HOST_VPN_SINGBOX_UNIT", "host-vpn-sing-box.service")
 
 INTERNAL_INFRA_EXACT_DOMAINS: Tuple[str, ...] = (
     "api.ip.sb",
@@ -1542,7 +1542,7 @@ def _sync_runtime_fields(
 def build_singbox_config(
     nodes: List[Dict[str, Any]],
     clash_secret: str,
-    cache_path: str = "/var/lib/devinfra-vpn/cache.db",
+    cache_path: str = "/var/lib/host-vpn/cache.db",
     mtu: int = 1280,
     proxy_only: bool = False,
     tun_iface: str = DEFAULT_TUN_IFACE,
@@ -1673,7 +1673,7 @@ def build_sfa_export_config(host_cfg: Dict[str, Any]) -> Dict[str, Any]:
 def harden_static_config(
     raw_cfg: Dict[str, Any],
     clash_secret: str,
-    cache_path: str = "/var/lib/devinfra-vpn/cache.db",
+    cache_path: str = "/var/lib/host-vpn/cache.db",
     tun_address: str = DEFAULT_TUN_ADDRESS,
     clash_port: int = 9090,
     dns_listen_port: int = 1053,
@@ -2462,7 +2462,7 @@ def _perform_update_locked(cold_start: bool = False, export_sfa_path: str = "") 
         except Exception as exc:
             log(f"Could not load config.last-good.json: {exc}")
 
-    # Step 3: Fallback to static /etc/devinfra-vpn/config.json
+    # Step 3: Fallback to static /etc/host-vpn/config.json
     if not had_existing_active and os.path.isfile(static_path):
         try:
             with open(static_path, "r", encoding="utf-8") as f:

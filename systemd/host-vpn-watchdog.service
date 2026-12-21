@@ -1,13 +1,13 @@
 [Unit]
-Description=devinfra-vpn — L7 Tunnel Watchdog & Auto-Failover Daemon
-After=devinfra-sing-box.service
-Wants=devinfra-sing-box.service
-PartOf=devinfra-vpn.target
+Description=host-vpn — L7 Tunnel Watchdog & Auto-Failover Daemon
+After=host-vpn-sing-box.service
+Wants=host-vpn-sing-box.service
+PartOf=host-vpn.target
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/devinfra-vpn/vpn.env
-ExecStart=/usr/local/lib/devinfra-vpn/vpn-watchdog.sh
+EnvironmentFile=-/etc/host-vpn/vpn.env
+ExecStart=/usr/local/lib/host-vpn/vpn-watchdog.sh
 Restart=always
 RestartSec=5
 TimeoutStopSec=10
@@ -25,4 +25,4 @@ RestrictSUIDSGID=true
 UMask=0077
 
 [Install]
-WantedBy=devinfra-vpn.target multi-user.target
+WantedBy=host-vpn.target multi-user.target

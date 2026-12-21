@@ -23,7 +23,7 @@ VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 source "${HOST_VPN_LIB_DIR}/adapters.sh"
 
 sanitize_proxy_env
-if ! load_host_vpn_env "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn/vpn.env}"; then
+if ! load_host_vpn_env "${HOST_VPN_ENV_FILE:-/etc/host-vpn/vpn.env}"; then
     echo "[vpn-emergency-bypass] ERROR: Refusing to run with invalid/insecure vpn.env." >&2
     exit 1
 fi
@@ -45,7 +45,7 @@ fi
 
 CALLER_UID="${PKEXEC_UID:-${SUDO_UID:-unknown}}"
 if command -v logger >/dev/null 2>&1; then
-    logger -t devinfra-vpn -p authpriv.notice \
+    logger -t host-vpn -p authpriv.notice \
         "Emergency VPN bypass authorized via pkexec by UID=${CALLER_UID}; switching host to DIRECT ISP egress." || true
 fi
 

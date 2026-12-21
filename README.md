@@ -1,6 +1,6 @@
 # `host-vpn` — Native Linux Host VPN Stack (`sing-box 1.12.8`)
 
-Standalone, distro-agnostic Linux host VPN package extracted from `developer-infra`.
+Standalone, distro-agnostic Linux host VPN package (`host-vpn`).
 Routes **all host traffic** through `sing-box` (`stack: "mixed"`) as a native `systemd` service with **0ms boot leak window** (`Before=network-pre.target`), host-safe kill-switch (never flushes host UFW/firewalld/Docker chains), transparent leak-free DNS, Polkit password-protected emergency bypass, loopback status dashboard (`127.0.0.1:9099`), and a 7-step sequential network diagnostic suite.
 
 ---
@@ -10,10 +10,10 @@ Routes **all host traffic** through `sing-box` (`stack: "mixed"`) as a native `s
 ```text
 ubuntu-vpn/
 ├── install.sh                       # Preflight + pinned sing-box 1.12.8 (SHA256) + systemd/hooks/Polkit installer
-├── uninstall.sh                     # Clean teardown (preserves host UFW/Docker; --purge deletes /etc/devinfra-vpn & vpnstatus)
+├── uninstall.sh                     # Clean teardown (preserves host UFW/Docker; --purge deletes /etc/host-vpn & vpnstatus)
 ├── config/
-│   ├── vpn.env.example              # Host configuration template -> /etc/devinfra-vpn/{vpn.env (0600),vpn.env.example (0644)}
-│   └── config.json.example          # Static sing-box 1.12 fallback config -> /etc/devinfra-vpn/config.json.example (0644)
+│   ├── vpn.env.example              # Host configuration template -> /etc/host-vpn/{vpn.env (0600),vpn.env.example (0644)}
+│   └── config.json.example          # Static sing-box 1.12 fallback config -> /etc/host-vpn/config.json.example (0644)
 ├── lib/
 │   ├── adapters.sh                  # 4 pluggable OS adapters (Init, Dns, Firewall, Notify) + coexistence detectors
 │   ├── vpn-sub-updater.py           # Dynamic VLESS/Hysteria2 subscription parser, prober, roaming auto-healer, SFA export
@@ -23,17 +23,17 @@ ubuntu-vpn/
 │   ├── vpn-status-server.py         # Unprivileged read-only status dashboard on 127.0.0.1:9099 (ipinfo.io/json)
 │   └── vpn-diag.sh                  # Sequential 7-step network diagnostic script (installed as vpn-diag)
 ├── polkit/
-│   └── io.devinfra.vpn.policy       # Strict auth_admin Polkit policy for pkexec emergency bypass
+│   └── io.hostvpn.vpn.policy       # Strict auth_admin Polkit policy for pkexec emergency bypass
 ├── systemd/
-│   ├── devinfra-vpn.target          # Umbrella stack target
-│   ├── devinfra-vpn-killswitch.service # Before=network-pre.target (fail-closed across boot/shutdown/target restart)
-│   ├── devinfra-sing-box.service    # Sandboxed sing-box 1.12.8 service with cold-start updater hook
-│   ├── devinfra-vpn-updater.service/.timer # Periodic 6h subscription refresh (timer controls interval; VPN_REFRESH_INTERVAL is --daemon only)
-│   ├── devinfra-vpn-watchdog.service # L7 watchdog daemon
-│   └── devinfra-vpn-status.service  # Hardened unprivileged (vpnstatus) loopback dashboard
+│   ├── host-vpn.target          # Umbrella stack target
+│   ├── host-vpn-killswitch.service # Before=network-pre.target (fail-closed across boot/shutdown/target restart)
+│   ├── host-vpn-sing-box.service    # Sandboxed sing-box 1.12.8 service with cold-start updater hook
+│   ├── host-vpn-updater.service/.timer # Periodic 6h subscription refresh (timer controls interval; VPN_REFRESH_INTERVAL is --daemon only)
+│   ├── host-vpn-watchdog.service # L7 watchdog daemon
+│   └── host-vpn-status.service  # Hardened unprivileged (vpnstatus) loopback dashboard
 └── hooks/
-    ├── 90-devinfra-vpn              # NetworkManager dispatcher hook (Wi-Fi roaming & DHCP healing)
-    └── devinfra-vpn-sleep           # systemd-sleep hook (clean recovery after suspend/hibernate)
+    ├── 90-host-vpn              # NetworkManager dispatcher hook (Wi-Fi roaming & DHCP healing)
+    └── host-vpn-sleep           # systemd-sleep hook (clean recovery after suspend/hibernate)
 ```
 
 ---
@@ -50,7 +50,7 @@ cd ubuntu-vpn
 sudo ./install.sh
 
 # 3. Configure your dynamic subscription URL (file is root:root 0600)
-sudo nano /etc/devinfra-vpn/vpn.env
+sudo nano /etc/host-vpn/vpn.env
 
 # 4. Start the host VPN stack
 sudo vpn-ctl start
@@ -85,15 +85,15 @@ Open the local status dashboard in any browser: **`http://127.0.0.1:9099`** (inc
 | `sudo vpn-ctl bootstrap-allow <host>` | Temporarily allow UID 0 HTTPS to subscription host during cold-start |
 | `sudo vpn-ctl bootstrap-revoke` | Revoke temporary bootstrap rule |
 
-> **Status dashboard log access:** `install.sh` adds the unprivileged `vpnstatus` user to `systemd-journal` (when present) so `vpn-status-server.py` can read `journalctl -u devinfra-sing-box.service` if `/var/log/devinfra-vpn/sing-box.log` does not exist. Note that `systemd-journal` membership grants read-only access to the full host journal. `uninstall.sh --purge` removes the `vpnstatus` user and group.
-> **Subscription refresh cadence:** under `systemd`, `devinfra-vpn-updater.timer` runs `vpn-sub-updater.py --once` every `6h` (edit the timer override to change it); `VPN_REFRESH_INTERVAL` applies only to standalone `--daemon` mode.
+> **Status dashboard log access:** `install.sh` adds the unprivileged `vpnstatus` user to `systemd-journal` (when present) so `vpn-status-server.py` can read `journalctl -u host-vpn-sing-box.service` if `/var/log/host-vpn/sing-box.log` does not exist. Note that `systemd-journal` membership grants read-only access to the full host journal. `uninstall.sh --purge` removes the `vpnstatus` user and group.
+> **Subscription refresh cadence:** under `systemd`, `host-vpn-updater.timer` runs `vpn-sub-updater.py --once` every `6h` (edit the timer override to change it); `VPN_REFRESH_INTERVAL` applies only to standalone `--daemon` mode.
 > **DNS resolver note:** `sing-box 1.12` has no automatic DNS server failover group, so `dns-remote` and `dns-direct` each use a single DoH endpoint (`1.1.1.1`).
 
 ### Password-Protected Emergency Bypass (`pkexec`)
 If all VPN nodes go down in `strict` mode, traffic stays strictly blocked to prevent IP leaks and a critical desktop alert appears. To switch intentionally to direct ISP internet after entering your administrator password:
 
 ```bash
-pkexec /usr/local/lib/devinfra-vpn/vpn-emergency-bypass.sh
+pkexec /usr/local/lib/host-vpn/vpn-emergency-bypass.sh
 ```
 
 To re-enable full VPN protection afterwards:
@@ -106,15 +106,15 @@ sudo vpn-ctl strict
 
 ## Coexistence with Docker, Foreign VPNs & System Proxies
 - **LAN / Host↔VM SCP scoping (`VPN_ALLOW_LAN=1`, `VPN_LAN_ALLOW_CIDRS`):** by default `VPN_ALLOW_LAN=1` permits RFC1918 + link-local LAN traffic; set `VPN_LAN_ALLOW_CIDRS` (e.g. `192.168.1.0/24,172.21.188.19/32`) to restrict LAN/SSH/SCP exemptions to exact host/VM subnets instead of all RFC1918 ranges.
-- **Docker / Podman (`VPN_DOCKER_MODE=auto`):** automatically detects `docker0`, `br-*`, `podman*`, `virbr*`, excludes bridge subnets from TUN hijack (`route_exclude_address`), and routes container egress cleanly through `sing-tun` (`DEVINFRA_FWD` + `MASQUERADE`). If running `developer-infra` container simultaneously, either switch the container to `./vpn-ctl.sh direct` (recommended) or keep double-VPN with container `VPN_MTU=1200`.
+- **Docker / Podman (`VPN_DOCKER_MODE=auto`):** automatically detects `docker0`, `br-*`, `podman*`, `virbr*`, excludes bridge subnets from TUN hijack (`route_exclude_address`), and routes container egress cleanly through `sing-tun` (`HOSTVPN_FWD` + `MASQUERADE`). If running another containerized VPN simultaneously, either switch the container to direct egress (recommended) or keep double-VPN with container `VPN_MTU=1200`.
 - **Tailscale / WireGuard (`VPN_COEXIST_VPN=safe`):** excludes `100.64.0.0/10` automatically when `tailscale*` is detected.
-- **Pre-existing system proxy:** internal scripts strip ambient `HTTP_PROXY`/`HTTPS_PROXY` to prevent proxy loops. Set `VPN_UPSTREAM_PROXY=http://...` or `socks5://...` in `/etc/devinfra-vpn/vpn.env` to chain `sing-box` over a corporate proxy.
+- **Pre-existing system proxy:** internal scripts strip ambient `HTTP_PROXY`/`HTTPS_PROXY` to prevent proxy loops. Set `VPN_UPSTREAM_PROXY=http://...` or `socks5://...` in `/etc/host-vpn/vpn.env` to chain `sing-box` over a corporate proxy.
 
 ---
 
 ## Uninstall
 
 ```bash
-sudo ./uninstall.sh          # removes services/chains/binaries, preserves /etc/devinfra-vpn/vpn.env
+sudo ./uninstall.sh          # removes services/chains/binaries, preserves /etc/host-vpn/vpn.env
 sudo ./uninstall.sh --purge  # removes everything including configs, state, logs & vpnstatus user
 ```

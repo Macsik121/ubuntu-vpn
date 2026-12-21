@@ -2,8 +2,8 @@
 """
 Native Linux Host read-only VPN Status Dashboard & JSON API (127.0.0.1:9099).
 - Strictly loopback-bound (127.0.0.1), zero secrets exposed, strict CSP headers.
-- Reads live state from /run/devinfra-vpn, Clash API (127.0.0.1:9090), and
-  journald / /var/log/devinfra-vpn logs (redacting URLs/tokens/passwords).
+- Reads live state from /run/host-vpn, Clash API (127.0.0.1:9090), and
+  journald / /var/log/host-vpn logs (redacting URLs/tokens/passwords).
 - Includes direct https://ipinfo.io/json verification link (D6).
 """
 
@@ -58,13 +58,13 @@ def _is_loopback_url(url: str) -> bool:
 
 HOST = os.environ.get("VPN_STATUS_BIND", "127.0.0.1").strip() or "127.0.0.1"
 PORT = _safe_port(os.environ.get("VPN_STATUS_PORT"), 9099)
-RUN_VPN_DIR = os.environ.get("HOST_VPN_RUN_DIR", "/run/devinfra-vpn")
-LOG_DIR = os.environ.get("HOST_VPN_LOG_DIR", "/var/log/devinfra-vpn")
+RUN_VPN_DIR = os.environ.get("HOST_VPN_RUN_DIR", "/run/host-vpn")
+LOG_DIR = os.environ.get("HOST_VPN_LOG_DIR", "/var/log/host-vpn")
 CLASH_PORT = _safe_port(os.environ.get("VPN_CLASH_PORT"), 9090)
 CLASH_API_URL = os.environ.get("CLASH_API_URL", f"http://127.0.0.1:{CLASH_PORT}")
 MIXED_PORT = _safe_port(os.environ.get("VPN_MIXED_PORT"), 0, allow_zero=True)
 TUN_IFACE = os.environ.get("VPN_TUN_IFACE", "sing-tun")
-SINGBOX_UNIT = os.environ.get("HOST_VPN_SINGBOX_UNIT", "devinfra-sing-box.service")
+SINGBOX_UNIT = os.environ.get("HOST_VPN_SINGBOX_UNIT", "host-vpn-sing-box.service")
 
 EGRESS_CACHE_TTL = 15.0
 GEOIP_CACHE_TTL = 180.0
@@ -550,7 +550,7 @@ def render_html(st: Dict[str, Any]) -> str:
 <head>
   <meta charset="utf-8" />
   <meta http-equiv="refresh" content="8;url=/" />
-  <title>Host VPN Status — devinfra-vpn</title>
+  <title>Host VPN Status — host-vpn</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }}
     .wrap {{ max-width: 820px; margin: 0 auto; }}

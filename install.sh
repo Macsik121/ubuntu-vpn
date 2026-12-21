@@ -21,12 +21,12 @@ SING_BOX_VERSION="1.12.8"
 SING_BOX_SHA256_AMD64="b41d9ae438a4367e5fd5c4aa36fe040d0c1bfe5f91f96a072eef31f61d46670c"
 SING_BOX_SHA256_ARM64="67191d65fbabf2510a1becf865315f7592dd13dfeb07ad990dcb8455975167f5"
 
-ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
-LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/host-vpn}"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}"
 BIN_DIR="${HOST_VPN_BIN_DIR:-/usr/local/bin}"
-STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
-RUN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
+STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"
+RUN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}"
 SYSTEMD_DIR="${HOST_VPN_SYSTEMD_DIR:-/etc/systemd/system}"
 POLKIT_DIR="${HOST_VPN_POLKIT_DIR:-/usr/share/polkit-1/actions}"
 NM_HOOK_DIR="${HOST_VPN_NM_HOOK_DIR:-/etc/NetworkManager/dispatcher.d}"
@@ -135,8 +135,8 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  - sing-box ${SING_BOX_VERSION} (${ARCH}, sha256=${EXPECTED_SHA:0:12}...) -> ${LIB_DIR}/sing-box"
     echo "  - scripts & adapters -> ${LIB_DIR}/ + symlinks ${BIN_DIR}/{vpn-ctl,vpn-diag}"
     echo "  - config templates   -> ${ETC_DIR}/{vpn.env.example,config.json.example} + ${ETC_DIR}/vpn.env (0600 root:root)"
-    echo "  - Polkit policy      -> ${POLKIT_DIR}/io.devinfra.vpn.policy (exec.path=${LIB_DIR}/vpn-emergency-bypass.sh)"
-    echo "  - systemd units      -> ${SYSTEMD_DIR}/devinfra-vpn* (init=${INIT_BACKEND})"
+    echo "  - Polkit policy      -> ${POLKIT_DIR}/io.hostvpn.vpn.policy (exec.path=${LIB_DIR}/vpn-emergency-bypass.sh)"
+    echo "  - systemd units      -> ${SYSTEMD_DIR}/host-vpn* (init=${INIT_BACKEND})"
     echo "  - roaming/sleep hooks-> ${NM_HOOK_DIR} & ${SLEEP_HOOK_DIR}"
     echo "  - loopback ports     -> clash=${CLASH_PORT} status=${STATUS_PORT} mixed=${MIXED_PORT} dns=${DNS_LISTEN_PORT}"
     exit 0
@@ -150,7 +150,7 @@ if ! id -u vpnstatus >/dev/null 2>&1; then
     useradd -r -g vpnstatus -s /usr/sbin/nologin -d /nonexistent vpnstatus 2>/dev/null \
         || adduser -S -D -H -G vpnstatus -s /sbin/nologin vpnstatus 2>/dev/null || true
 fi
-# ST-G4: vpn-status-server.py reads `journalctl -u devinfra-sing-box.service` when sing-box.log is absent.
+# ST-G4: vpn-status-server.py reads `journalctl -u host-vpn-sing-box.service` when sing-box.log is absent.
 # NOTE: systemd-journal membership grants read-only access to the full host journal until scoped file logging is used.
 if getent group systemd-journal >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
     usermod -aG systemd-journal vpnstatus 2>/dev/null || true
@@ -226,37 +226,37 @@ fi
 if [[ -d "$(dirname "$POLKIT_DIR")" ]]; then
     install -d -m 0755 -o root -g root "$POLKIT_DIR"
     escaped_exec="$(printf '%s' "${LIB_DIR}/vpn-emergency-bypass.sh" | sed 's/[&|\\]/\\&/g')"
-    sed "s|/usr/local/lib/devinfra-vpn/vpn-emergency-bypass.sh|${escaped_exec}|g" \
-        "${SCRIPT_DIR}/polkit/io.devinfra.vpn.policy" > "${POLKIT_DIR}/io.devinfra.vpn.policy"
-    chown root:root "${POLKIT_DIR}/io.devinfra.vpn.policy"
-    chmod 0644 "${POLKIT_DIR}/io.devinfra.vpn.policy"
+    sed "s|/usr/local/lib/host-vpn/vpn-emergency-bypass.sh|${escaped_exec}|g" \
+        "${SCRIPT_DIR}/polkit/io.hostvpn.vpn.policy" > "${POLKIT_DIR}/io.hostvpn.vpn.policy"
+    chown root:root "${POLKIT_DIR}/io.hostvpn.vpn.policy"
+    chmod 0644 "${POLKIT_DIR}/io.hostvpn.vpn.policy"
 fi
 
 # 8. Install roaming & sleep hooks
 if [[ -d "$NM_HOOK_DIR" ]]; then
-    install -m 0755 -o root -g root "${SCRIPT_DIR}/hooks/90-devinfra-vpn" "${NM_HOOK_DIR}/90-devinfra-vpn"
+    install -m 0755 -o root -g root "${SCRIPT_DIR}/hooks/90-host-vpn" "${NM_HOOK_DIR}/90-host-vpn"
 fi
 if [[ -d "$(dirname "$SLEEP_HOOK_DIR")" ]]; then
     install -d -m 0755 -o root -g root "$SLEEP_HOOK_DIR"
-    install -m 0755 -o root -g root "${SCRIPT_DIR}/hooks/devinfra-vpn-sleep" "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep"
+    install -m 0755 -o root -g root "${SCRIPT_DIR}/hooks/host-vpn-sleep" "${SLEEP_HOOK_DIR}/host-vpn-sleep"
 fi
 
 # 9. Install & optionally enable systemd units
 if [[ "$INIT_BACKEND" == "systemd" && -d "$SYSTEMD_DIR" ]]; then
     install -m 0644 -o root -g root \
-        "${SCRIPT_DIR}/systemd/"{devinfra-vpn.target,devinfra-vpn-killswitch.service,devinfra-sing-box.service,devinfra-vpn-updater.service,devinfra-vpn-updater.timer,devinfra-vpn-watchdog.service,devinfra-vpn-status.service} \
+        "${SCRIPT_DIR}/systemd/"{host-vpn.target,host-vpn-killswitch.service,host-vpn-sing-box.service,host-vpn-updater.service,host-vpn-updater.timer,host-vpn-watchdog.service,host-vpn-status.service} \
         "${SYSTEMD_DIR}/"
     systemctl daemon-reload
     if [[ "$NO_ENABLE" -eq 0 ]]; then
-        systemctl enable devinfra-vpn.target devinfra-vpn-killswitch.service devinfra-vpn-updater.timer
-        echo "[install] Enabled systemd autostart (devinfra-vpn.target + Before=network-pre.target kill-switch)."
+        systemctl enable host-vpn.target host-vpn-killswitch.service host-vpn-updater.timer
+        echo "[install] Enabled systemd autostart (host-vpn.target + Before=network-pre.target kill-switch)."
     fi
-    if systemctl is-active --quiet devinfra-sing-box.service \
-        || { [[ "$MIGRATED_DNS_PORT" -eq 1 ]] && systemctl is-active --quiet devinfra-vpn-killswitch.service; }; then
+    if systemctl is-active --quiet host-vpn-sing-box.service \
+        || { [[ "$MIGRATED_DNS_PORT" -eq 1 ]] && systemctl is-active --quiet host-vpn-killswitch.service; }; then
         echo "[install] Restarting active host-vpn services to apply updated units/scripts..."
         "${BIN_DIR}/vpn-ctl" restart || true
     else
-        for u in devinfra-vpn-status.service devinfra-vpn-watchdog.service; do
+        for u in host-vpn-status.service host-vpn-watchdog.service; do
             systemctl is-active --quiet "$u" && systemctl restart "$u" || true
         done
     fi

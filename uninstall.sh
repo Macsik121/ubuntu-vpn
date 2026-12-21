@@ -2,18 +2,18 @@
 # ==============================================================================
 # host-vpn — Clean Native Linux Host Uninstaller
 #
-# Stops services, removes ONLY dedicated DEVINFRA_* iptables chains & reverts DNS
+# Stops services, removes ONLY dedicated HOSTVPN_* iptables chains & reverts DNS
 # (leaving host UFW / firewalld / Docker / Tailscale untouched), disables systemd
-# units, and removes installed files. Use --purge to also delete /etc/devinfra-vpn.
+# units, and removes installed files. Use --purge to also delete /etc/host-vpn.
 # ==============================================================================
 set -euo pipefail
 
-ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
-LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/host-vpn}"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}"
 BIN_DIR="${HOST_VPN_BIN_DIR:-/usr/local/bin}"
-STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
-RUN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
+STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"
+RUN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}"
 SYSTEMD_DIR="${HOST_VPN_SYSTEMD_DIR:-/etc/systemd/system}"
 POLKIT_DIR="${HOST_VPN_POLKIT_DIR:-/usr/share/polkit-1/actions}"
 NM_HOOK_DIR="${HOST_VPN_NM_HOOK_DIR:-/etc/NetworkManager/dispatcher.d}"
@@ -40,23 +40,23 @@ if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
 fi
 
 UNITS=(
-    devinfra-vpn.target
-    devinfra-vpn-killswitch.service
-    devinfra-sing-box.service
-    devinfra-vpn-updater.service
-    devinfra-vpn-updater.timer
-    devinfra-vpn-watchdog.service
-    devinfra-vpn-status.service
+    host-vpn.target
+    host-vpn-killswitch.service
+    host-vpn-sing-box.service
+    host-vpn-updater.service
+    host-vpn-updater.timer
+    host-vpn-watchdog.service
+    host-vpn-status.service
 )
 
-_has_devinfra_chain() {
+_has_hostvpn_chain() {
     local b
     for b in iptables-nft iptables-legacy iptables; do
-        command -v "$b" >/dev/null 2>&1 && "$b" -t filter -nL DEVINFRA_OUT >/dev/null 2>&1 && return 0
-        command -v "$b" >/dev/null 2>&1 && "$b" -t nat -nL DEVINFRA_DNS_NAT >/dev/null 2>&1 && return 0
+        command -v "$b" >/dev/null 2>&1 && "$b" -t filter -nL HOSTVPN_OUT >/dev/null 2>&1 && return 0
+        command -v "$b" >/dev/null 2>&1 && "$b" -t nat -nL HOSTVPN_DNS_NAT >/dev/null 2>&1 && return 0
     done
     for b in ip6tables-nft ip6tables-legacy ip6tables; do
-        command -v "$b" >/dev/null 2>&1 && "$b" -t filter -nL DEVINFRA_OUT6 >/dev/null 2>&1 && return 0
+        command -v "$b" >/dev/null 2>&1 && "$b" -t filter -nL HOSTVPN_OUT6 >/dev/null 2>&1 && return 0
     done
     return 1
 }
@@ -75,7 +75,7 @@ if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     systemctl disable "${UNITS[@]}" 2>/dev/null || true
 fi
 
-if [[ "$SYSTEMD_ACTIVE" -eq 0 ]] || _has_devinfra_chain || [[ -s "${RUN_DIR}/resolv.conf.orig" ]]; then
+if [[ "$SYSTEMD_ACTIVE" -eq 0 ]] || _has_hostvpn_chain || [[ -s "${RUN_DIR}/resolv.conf.orig" ]]; then
     if [[ -x "${BIN_DIR}/vpn-ctl" ]]; then
         "${BIN_DIR}/vpn-ctl" teardown 2>/dev/null || true
     elif [[ -x "${LIB_DIR}/vpn-ctl.sh" ]]; then
@@ -93,9 +93,9 @@ if [[ "$SYSTEMD_ACTIVE" -eq 1 ]]; then
 fi
 
 # 3. Remove Polkit policy, hooks, symlinks, and binaries
-rm -f "${POLKIT_DIR}/io.devinfra.vpn.policy"
-rm -f "${NM_HOOK_DIR}/90-devinfra-vpn"
-rm -f "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep"
+rm -f "${POLKIT_DIR}/io.hostvpn.vpn.policy"
+rm -f "${NM_HOOK_DIR}/90-host-vpn"
+rm -f "${SLEEP_HOOK_DIR}/host-vpn-sleep"
 rm -f "${BIN_DIR}/vpn-ctl" "${BIN_DIR}/vpn-diag"
 rm -rf "${LIB_DIR}" "${RUN_DIR}"
 

@@ -5,15 +5,15 @@
 # CRITICAL SAFETY INVARIANTS (Host Linux):
 #   - NEVER runs `iptables -F OUTPUT` or `iptables -P OUTPUT DROP` (preserves host
 #     UFW / firewalld / Docker / Tailscale / WireGuard rules).
-#   - Manages strictly dedicated jump chains: DEVINFRA_OUT, DEVINFRA_OUT6,
-#     DEVINFRA_BS, DEVINFRA_FWD, DEVINFRA_FWD6, DEVINFRA_MSS, DEVINFRA_DNS_NAT,
-#     DEVINFRA_MASQ — committed atomically via `*-restore --noflush`.
+#   - Manages strictly dedicated jump chains: HOSTVPN_OUT, HOSTVPN_OUT6,
+#     HOSTVPN_BS, HOSTVPN_FWD, HOSTVPN_FWD6, HOSTVPN_MSS, HOSTVPN_DNS_NAT,
+#     HOSTVPN_MASQ — committed atomically via `*-restore --noflush`.
 #   - Blocks direct ISP DNS (:53/:853) and 169.254.169.254/32; redirects host :53
 #     to sing-box dns-in (127.0.0.1:1053).
 # ==============================================================================
 set -euo pipefail
 
-# ST-G0: resolve symlinks (/usr/local/bin/vpn-ctl -> /usr/local/lib/devinfra-vpn/vpn-ctl.sh)
+# ST-G0: resolve symlinks (/usr/local/bin/vpn-ctl -> /usr/local/lib/host-vpn/vpn-ctl.sh)
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-$SCRIPT_DIR}"
@@ -22,13 +22,13 @@ HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-$SCRIPT_DIR}"
 source "${HOST_VPN_LIB_DIR}/adapters.sh"
 
 sanitize_proxy_env
-if ! load_host_vpn_env "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn/vpn.env}"; then
+if ! load_host_vpn_env "${HOST_VPN_ENV_FILE:-/etc/host-vpn/vpn.env}"; then
     echo "[vpn-ctl] ERROR: Refusing to run with invalid/insecure vpn.env." >&2
     exit 1
 fi
 
-RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"
 UPDATER_BIN="${VPN_UPDATER_BIN:-${HOST_VPN_LIB_DIR}/vpn-sub-updater.py}"
 DIAG_BIN="${VPN_DIAG_BIN:-${HOST_VPN_LIB_DIR}/vpn-diag.sh}"
 
@@ -51,9 +51,9 @@ COEXIST_VPN="${VPN_COEXIST_VPN:-safe}"
 AGENT_POLICY="${VPN_AGENT_POLICY:-open}"
 ALLOW_HTTP_SUB="${VPN_ALLOW_HTTP_SUB:-0}"
 
-OUT_CHAIN="DEVINFRA_OUT"; OUT6_CHAIN="DEVINFRA_OUT6"; BS_CHAIN="DEVINFRA_BS"
-FWD_CHAIN="DEVINFRA_FWD"; FWD6_CHAIN="DEVINFRA_FWD6"; MSS_CHAIN="DEVINFRA_MSS"
-DNS_NAT_CHAIN="DEVINFRA_DNS_NAT"; MASQ_CHAIN="DEVINFRA_MASQ"; FWMARK="0xff"
+OUT_CHAIN="HOSTVPN_OUT"; OUT6_CHAIN="HOSTVPN_OUT6"; BS_CHAIN="HOSTVPN_BS"
+FWD_CHAIN="HOSTVPN_FWD"; FWD6_CHAIN="HOSTVPN_FWD6"; MSS_CHAIN="HOSTVPN_MSS"
+DNS_NAT_CHAIN="HOSTVPN_DNS_NAT"; MASQ_CHAIN="HOSTVPN_MASQ"; FWMARK="0xff"
 BS_LOCK_FILE="${RUN_VPN_DIR}/bootstrap.lock"
 RP_FILTER_ORIG_FILE="${RUN_VPN_DIR}/orig_all_rp_filter"
 
@@ -122,7 +122,7 @@ _fail_killswitch() {
 }
 
 detect_iptables_backend() {
-    local candidates=() bin rbin probe="DEVINFRA_P_$$" ok base dir
+    local candidates=() bin rbin probe="HOSTVPN_P_$$" ok base dir
     if [[ -n "${VPN_IPTABLES_BIN:-}" ]]; then candidates=("$VPN_IPTABLES_BIN")
     else candidates=(iptables-nft iptables-legacy iptables); fi
     IPT4=""; IPT6=""; IPT4_RESTORE=""; IPT6_RESTORE=""
@@ -375,7 +375,7 @@ apply_strict_rules() {
         for net_cidr in "${BRIDGE_CIDRS[@]}"; do masq_blk+="-A ${MASQ_CHAIN} -s ${net_cidr} -o ${TUN_IFACE} -j MASQUERADE"$'\n'; done
     fi
 
-    # Atomic IPv4 filter + nat commit (ST-G3: DEVINFRA_BS precedes :53/:853 REJECT)
+    # Atomic IPv4 filter + nat commit (ST-G3: HOSTVPN_BS precedes :53/:853 REJECT)
     local v4_rules="*filter
 ${bs_hdr}:${OUT_CHAIN} - [0:0]
 -A ${OUT_CHAIN} -o ${TUN_IFACE} -j ACCEPT
@@ -667,7 +667,7 @@ cmd_restart() {
         _restart_singbox_clean_cache
         # ST-G14: restart dashboard & watchdog under systemd so upgrades reload updated code cleanly
         if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" && "$(detect_init_backend)" == "systemd" ]]; then
-            systemctl restart devinfra-vpn-status.service devinfra-vpn-watchdog.service 2>/dev/null || true
+            systemctl restart host-vpn-status.service host-vpn-watchdog.service 2>/dev/null || true
         fi
     fi
     echo "[vpn-ctl] Restarted sing-box & host-vpn helpers cleanly."
@@ -687,7 +687,7 @@ try:
     with urllib.request.urlopen(req, timeout=3) as resp:
         proxies = json.loads(resp.read().decode("utf-8", errors="ignore")).get("proxies", {})
 except (urllib.error.URLError, OSError, TimeoutError) as exc:
-    sys.stderr.write(f"[vpn-ctl] ERROR: Clash API unreachable at {api_url} ({exc}). Check: sudo journalctl -u devinfra-sing-box -n 20 --no-pager\n")
+    sys.stderr.write(f"[vpn-ctl] ERROR: Clash API unreachable at {api_url} ({exc}). Check: sudo journalctl -u host-vpn-sing-box -n 20 --no-pager\n")
     sys.exit(1)
 sel = proxies.get("proxy-select", {}); now = sel.get("now", ""); auto_now = (proxies.get("auto-proxy") or {}).get("now", "")
 print(f"Active selector: {now}" + (f" -> {auto_now}" if now == "auto-proxy" and auto_now else ""))

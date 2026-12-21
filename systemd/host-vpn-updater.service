@@ -1,17 +1,17 @@
 [Unit]
-Description=devinfra-vpn — Dynamic Subscription Refresher
-After=network-online.target devinfra-sing-box.service
+Description=host-vpn — Dynamic Subscription Refresher
+After=network-online.target host-vpn-sing-box.service
 
 [Service]
 Type=oneshot
-EnvironmentFile=-/etc/devinfra-vpn/vpn.env
+EnvironmentFile=-/etc/host-vpn/vpn.env
 Environment=VPN_NO_BOOTSTRAP=1
-ExecStart=/usr/bin/python3 /usr/local/lib/devinfra-vpn/vpn-sub-updater.py --once
+ExecStart=/usr/bin/python3 /usr/local/lib/host-vpn/vpn-sub-updater.py --once
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/devinfra-vpn /run/devinfra-vpn
+ReadWritePaths=/var/lib/host-vpn /run/host-vpn
 PrivateDevices=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
