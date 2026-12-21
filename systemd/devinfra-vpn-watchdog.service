@@ -1,0 +1,28 @@
+[Unit]
+Description=devinfra-vpn — L7 Tunnel Watchdog & Auto-Failover Daemon
+After=devinfra-sing-box.service
+Wants=devinfra-sing-box.service
+PartOf=devinfra-vpn.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/devinfra-vpn/vpn.env
+ExecStart=/usr/local/lib/devinfra-vpn/vpn-watchdog.sh
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+# Note: keep CAP_SETUID/CAP_SETGID, /run/user access & AF_UNIX for runuser/notify-send desktop alerts.
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+UMask=0077
+
+[Install]
+WantedBy=devinfra-vpn.target multi-user.target

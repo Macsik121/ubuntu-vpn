@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# systemd-sleep hook (/usr/lib/systemd/system-sleep/devinfra-vpn-sleep)
+# Keeps kill-switch armed across sleep, closes stale sockets on pre, and triggers
+# non-blocking recovery on post without blocking resume or wiping cache.db.
+set -euo pipefail
+
+PHASE="${1:-}"
+[[ "$PHASE" == "pre" || "$PHASE" == "post" ]] || exit 0
+
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+RUN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
+ENV_FILE="${HOST_VPN_ENV_FILE:-${ETC_DIR}/vpn.env}"
+VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
+[[ -x "$VPN_CTL_BIN" ]] || VPN_CTL_BIN="${LIB_DIR}/vpn-ctl.sh"
+
+MODE=""
+if [[ -r "${LIB_DIR}/adapters.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${LIB_DIR}/adapters.sh"
+    sanitize_proxy_env
+    load_host_vpn_env "$ENV_FILE" || exit 0
+    MODE="$(read_state_file "${RUN_DIR}/mode" "${VPN_FAIL_MODE:-strict}")"
+elif [[ -r "${RUN_DIR}/mode" ]]; then
+    IFS= read -r MODE < "${RUN_DIR}/mode" || true
+    MODE="${MODE//$'\r'/}"
+fi
+[[ "${MODE,,}" == "direct" ]] && exit 0
+
+CLASH_PORT="${VPN_CLASH_PORT:-9090}"
+SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}"
+
+if [[ "$PHASE" == "pre" ]]; then
+    secret_file="${RUN_DIR}/clash_secret" secret=""
+    [[ -r "$secret_file" && "$CLASH_PORT" =~ ^[0-9]+$ ]] && command -v curl >/dev/null 2>&1 || exit 0
+    IFS= read -r secret < "$secret_file" || true
+    secret="${secret//[[:space:]]/}"
+    [[ -n "$secret" ]] || exit 0
+    secret="${secret//\\/\\\\}"; secret="${secret//\"/\\\"}"
+    printf 'header = "Authorization: Bearer %s"\n' "$secret" \
+        | curl -fsS --max-time 1 -K - -X DELETE "http://127.0.0.1:${CLASH_PORT}/connections" >/dev/null 2>&1 || true
+    exit 0
+fi
+
+# post: detached recovery (atomic init -> close stale sockets -> restart sing-box only)
+WAKE_CMD='
+set -euo pipefail
+self="$1"; lib_dir="$2"; env_file="$3"; run_dir="$4"; ctl_bin="$5"; sb_unit="$6"
+mkdir -p "$run_dir" 2>/dev/null || exit 0
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"${run_dir}/sleep-hook.lock" || exit 0
+    flock -n 9 || exit 0
+fi
+if [[ -r "${lib_dir}/adapters.sh" ]]; then
+    source "${lib_dir}/adapters.sh"
+    sanitize_proxy_env
+    load_host_vpn_env "$env_file" || exit 0
+    mode="$(read_state_file "${run_dir}/mode" "${VPN_FAIL_MODE:-strict}")"
+    [[ "${mode,,}" == "direct" ]] && exit 0
+fi
+[[ -x "$ctl_bin" ]] && VPN_NO_BOOTSTRAP=1 "$ctl_bin" init </dev/null >/dev/null 2>&1 || true
+HOST_VPN_ETC_DIR="$(dirname "$env_file")" HOST_VPN_ENV_FILE="$env_file" HOST_VPN_LIB_DIR="$lib_dir" HOST_VPN_RUN_DIR="$run_dir" \
+    "$self" pre >/dev/null 2>&1 || true
+if declare -F init_restart_singbox >/dev/null 2>&1; then
+    init_restart_singbox >/dev/null 2>&1 || true
+elif command -v systemctl >/dev/null 2>&1; then
+    systemctl restart "$sb_unit" >/dev/null 2>&1 || true
+fi
+'
+
+args=(_ "$SELF_PATH" "$LIB_DIR" "$ENV_FILE" "$RUN_DIR" "$VPN_CTL_BIN" "$SINGBOX_UNIT")
+if command -v systemd-run >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemd-run --no-block --quiet --collect /usr/bin/env bash -c "$WAKE_CMD" "${args[@]}" >/dev/null 2>&1 || true
+elif command -v setsid >/dev/null 2>&1; then
+    setsid bash -c "$WAKE_CMD" "${args[@]}" </dev/null >/dev/null 2>&1 &
+else
+    bash -c "$WAKE_CMD" "${args[@]}" </dev/null >/dev/null 2>&1 &
+fi
+exit 0

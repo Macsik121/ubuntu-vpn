@@ -1,0 +1,7 @@
+Downloads/
+check-logs.txt
+scp-problem-from-host-to-VM-again.txt
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/

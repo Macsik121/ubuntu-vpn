@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# NetworkManager dispatcher hook (/etc/NetworkManager/dispatcher.d/90-devinfra-vpn)
+# Atomically repairs kill-switch/DNS and triggers guarded local refresh on roaming.
+set -euo pipefail
+
+IFACE="${1:-}" ACTION="${2:-}" CONN_STATE="${CONNECTIVITY_STATE:-}"
+ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+RUN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
+VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
+[[ -x "$VPN_CTL_BIN" ]] || VPN_CTL_BIN="${LIB_DIR}/vpn-ctl.sh"
+UPDATER_BIN="${VPN_UPDATER_BIN:-${LIB_DIR}/vpn-sub-updater.py}"
+
+[[ -r "${LIB_DIR}/adapters.sh" ]] || exit 0
+# shellcheck source=/dev/null
+source "${LIB_DIR}/adapters.sh"
+sanitize_proxy_env
+load_host_vpn_env "${HOST_VPN_ENV_FILE:-${ETC_DIR}/vpn.env}" || exit 0
+
+TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
+UPDATER_COOLDOWN="${VPN_NM_UPDATER_COOLDOWN:-300}"
+[[ "$UPDATER_COOLDOWN" =~ ^[0-9]+$ ]] || UPDATER_COOLDOWN=300
+
+case "$IFACE" in "$TUN_IFACE"|lo|veth*|virbr*) exit 0 ;; esac
+
+SHOULD_UPDATE=0
+case "$ACTION" in
+    up|dhcp4-change)
+        [[ -n "$IFACE" && "$IFACE" != "none" ]] || exit 0
+        SHOULD_UPDATE=1 ;;
+    dhcp6-change|vpn-up|vpn-down)
+        [[ -n "$IFACE" && "$IFACE" != "none" ]] || exit 0 ;;
+    connectivity-change)
+        case "$CONN_STATE" in
+            NONE|UNKNOWN) exit 0 ;;
+            PORTAL|LIMITED) SHOULD_UPDATE=0 ;;
+            *) SHOULD_UPDATE=1 ;;
+        esac ;;
+    *) exit 0 ;;
+esac
+
+MODE="$(read_state_file "${RUN_DIR}/mode" "${VPN_FAIL_MODE:-strict}")"
+[[ "${MODE,,}" == "direct" ]] && exit 0
+mkdir -p "$RUN_DIR" 2>/dev/null || exit 0
+
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"${RUN_DIR}/nm-hook.lock" || exit 0
+    flock -n 9 || exit 0
+fi
+
+[[ -x "$VPN_CTL_BIN" ]] && VPN_NO_BOOTSTRAP=1 "$VPN_CTL_BIN" init </dev/null >/dev/null 2>&1 || true
+
+if [[ "$SHOULD_UPDATE" -eq 1 && -f "$UPDATER_BIN" ]] && command -v python3 >/dev/null 2>&1; then
+    stamp="${RUN_DIR}/nm-updater.stamp"
+    printf -v now '%(%s)T' -1
+    last_ts="$(read_state_file "$stamp" "0")"
+    [[ "$last_ts" =~ ^[0-9]+$ ]] || last_ts=0
+    if (( now - last_ts >= UPDATER_COOLDOWN )); then
+        write_file_atomic "$stamp" "$now" 0644 || true
+        (
+            exec 9>&-
+            if command -v flock >/dev/null 2>&1; then
+                exec 8>"${RUN_DIR}/nm-updater.lock" || exit 0
+                flock -n 8 || exit 0
+            fi
+            VPN_NO_BOOTSTRAP=1 exec python3 "$UPDATER_BIN" --once
+        ) </dev/null >/dev/null 2>&1 &
+    fi
+fi
+exit 0
