@@ -127,7 +127,7 @@
   "route": {
     "auto_detect_interface": true,
     "default_mark": 255,
-    "default_domain_resolver": "dns-direct",
+    "default_domain_resolver": "dns-remote",
     "rules": [
       {
         "action": "sniff"

@@ -33,7 +33,9 @@ from ubuntu_vpn.config import (
     get_doh_servers,
     get_ipv6_mode,
     get_probe_urls,
+    get_tun_auto_redirect,
     inspect_host_interfaces,
+    is_ip_literal,
     is_truthy,
     log,
     parse_upstream_proxy,
@@ -48,6 +50,23 @@ from ubuntu_vpn.config import (
 from ubuntu_vpn.catalog import materialize_node_with_detours
 from ubuntu_vpn.parsers.uris import _node_to_singbox_wireguard_endpoint
 from ubuntu_vpn.sources import load_configured_sources
+
+_META_OUTBOUND_TYPES = frozenset({"selector", "urltest", "direct", "block", "dns"})
+
+
+def _enforce_outbound_domain_resolver(ob: Dict[str, Any]) -> None:
+    """Enforce bootstrap-loop invariant: hostname servers use dns-direct; IP literals omit domain_resolver."""
+    ob_type = str(ob.get("type") or "").strip().lower()
+    if ob_type in _META_OUTBOUND_TYPES:
+        return
+    server = str(ob.get("server") or "").strip()
+    if not server:
+        return
+    if is_ip_literal(server):
+        ob.pop("domain_resolver", None)
+    else:
+        ob["domain_resolver"] = "dns-direct"
+
 
 def _build_doh_servers(doh_servers: Optional[Tuple[str, ...]] = None) -> List[Dict[str, Any]]:
     srvs = doh_servers if doh_servers else get_doh_servers()
@@ -99,6 +118,7 @@ def build_singbox_config(
     default_node: str = "auto-proxy",
     allow_lan: bool = True,
     ipv6_mode: Optional[str] = None,
+    auto_redirect: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Build native Linux host sing-box 1.12 configuration preserving all D2-D6 invariants."""
     if not nodes:
@@ -111,11 +131,14 @@ def build_singbox_config(
     eff_ipv6_mode = (ipv6_mode or get_ipv6_mode()).strip().lower()
     if eff_ipv6_mode not in {"block", "tunnel"}:
         eff_ipv6_mode = "block"
+    eff_auto_redirect = get_tun_auto_redirect() if auto_redirect is None else bool(auto_redirect)
     probe_url = get_probe_urls()[0]
 
     # Copy node dicts, strip internal catalog keys, and materialize any Xray dialerProxy
     # detour chains outside proxy-select / auto-proxy before sing-box serialization.
     upstream_ob = parse_upstream_proxy(upstream_proxy_url) if upstream_proxy_url.strip() else None
+    if upstream_ob is not None:
+        _enforce_outbound_domain_resolver(upstream_ob)
     upstream_tag = "upstream-proxy" if upstream_ob is not None else ""
     node_outbounds: List[Dict[str, Any]] = []
     helper_detour_outbounds: List[Dict[str, Any]] = []
@@ -125,6 +148,9 @@ def build_singbox_config(
             detour_prefix=f"__detour_{idx}",
             upstream_tag=upstream_tag,
         )
+        _enforce_outbound_domain_resolver(prim_ob)
+        for det_ob in det_obs:
+            _enforce_outbound_domain_resolver(det_ob)
         node_outbounds.append(prim_ob)
         helper_detour_outbounds.extend(det_obs)
 
@@ -192,6 +218,8 @@ def build_singbox_config(
             "strict_route": True,
             "stack": safe_stack,
         }
+        if eff_auto_redirect:
+            tun_inbound["auto_redirect"] = True
         raw_excludes = (
             list(route_exclude_address)
             if route_exclude_address is not None
@@ -245,7 +273,7 @@ def build_singbox_config(
         "route": {
             "auto_detect_interface": True,
             "default_mark": DEFAULT_FWMARK,
-            "default_domain_resolver": "dns-direct",
+            "default_domain_resolver": "dns-remote",
             "rules": route_rules,
             "final": "proxy-select",
         },
@@ -341,6 +369,7 @@ def harden_static_config(
     allow_domains: str = "",
     allow_lan: bool = True,
     ipv6_mode: Optional[str] = None,
+    auto_redirect: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Fail-closed static config hardener (F-P0-05, SB-01, SB-04, D2, D6):
@@ -356,6 +385,7 @@ def harden_static_config(
     eff_ipv6_mode = (ipv6_mode or get_ipv6_mode()).strip().lower()
     if eff_ipv6_mode not in {"block", "tunnel"}:
         eff_ipv6_mode = "block"
+    eff_auto_redirect = get_tun_auto_redirect() if auto_redirect is None else bool(auto_redirect)
     safe_dns_port = safe_port(str(dns_listen_port), 1053)
 
     inbounds = cfg.get("inbounds", [])
@@ -376,6 +406,10 @@ def harden_static_config(
             if ib_type == "tun":
                 ib["auto_route"] = True
                 ib["strict_route"] = True
+                if eff_auto_redirect:
+                    ib["auto_redirect"] = True
+                else:
+                    ib.pop("auto_redirect", None)
                 addrs = ib.get("address") or (
                     [ib["inet4_address"]] if ib.get("inet4_address") else []
                 )
@@ -450,7 +484,26 @@ def harden_static_config(
                     cur_def = str(ob.get("default") or "")
                     if not cur_def or cur_def in direct_tags or cur_def not in filtered:
                         ob["default"] = "auto-proxy" if "auto-proxy" in filtered else filtered[0]
+            else:
+                _enforce_outbound_domain_resolver(ob)
         cfg["outbounds"] = cleaned
+
+    endpoints = cfg.get("endpoints")
+    if isinstance(endpoints, list):
+        for ep in endpoints:
+            if not isinstance(ep, dict):
+                continue
+            if str(ep.get("type") or "").strip().lower() != "wireguard":
+                continue
+            peers = ep.get("peers")
+            peer0 = peers[0] if (isinstance(peers, list) and peers and isinstance(peers[0], dict)) else {}
+            peer_addr = str(peer0.get("address") or ep.get("server") or "").strip()
+            if not peer_addr:
+                continue
+            if is_ip_literal(peer_addr):
+                ep.pop("domain_resolver", None)
+            else:
+                ep["domain_resolver"] = "dns-direct"
 
     dns_cfg = cfg.setdefault("dns", {})
     dns_servers = dns_cfg.setdefault("servers", [])
@@ -468,12 +521,40 @@ def harden_static_config(
                 "detour": "proxy-select",
             },
         )
+    needs_dns_direct = any(
+        isinstance(item, dict) and item.get("domain_resolver") == "dns-direct"
+        for item in [*(cfg.get("outbounds") or []), *(cfg.get("endpoints") or [])]
+    )
+    if (
+        needs_dns_direct
+        and isinstance(dns_servers, list)
+        and not any(isinstance(s, dict) and s.get("tag") == "dns-direct" for s in dns_servers)
+    ):
+        dns_servers.append(
+            {
+                "tag": "dns-direct",
+                "type": "https",
+                "server": get_doh_servers()[0],
+                "server_port": 443,
+                "path": "/dns-query",
+            }
+        )
+    if isinstance(dns_cfg.get("rules"), list):
+        dns_cfg["rules"] = [
+            r
+            for r in dns_cfg["rules"]
+            if not (
+                isinstance(r, dict)
+                and str(r.get("server") or "").strip().lower().startswith("dns-direct")
+            )
+        ]
     dns_cfg["final"] = "dns-remote"
     dns_cfg["strategy"] = "ipv4_only" if eff_ipv6_mode == "block" else "prefer_ipv4"
 
     route = cfg.setdefault("route", {})
     route["auto_detect_interface"] = True
     route["default_mark"] = DEFAULT_FWMARK
+    route["default_domain_resolver"] = "dns-remote"
     route["final"] = "proxy-select"
     raw_rules = route.get("rules")
     rules: List[Dict[str, Any]] = list(raw_rules) if isinstance(raw_rules, list) else []
@@ -841,6 +922,7 @@ def _load_runtime_build_settings() -> Dict[str, Any]:
     tun_iface = os.environ.get("VPN_TUN_IFACE", DEFAULT_TUN_IFACE).strip() or DEFAULT_TUN_IFACE
     tun_stack = os.environ.get("VPN_TUN_STACK", DEFAULT_TUN_STACK).strip().lower() or DEFAULT_TUN_STACK
     preferred_tun = os.environ.get("VPN_TUN_ADDRESS", DEFAULT_TUN_ADDRESS).strip() or DEFAULT_TUN_ADDRESS
+    tun_auto_redirect = get_tun_auto_redirect()
 
     clash_port = safe_port(os.environ.get("VPN_CLASH_PORT"), 9090)
     mixed_port = safe_port(os.environ.get("VPN_MIXED_PORT"), 2080)
@@ -912,6 +994,7 @@ def _load_runtime_build_settings() -> Dict[str, Any]:
         "node_exclude": node_exclude,
         "tun_iface": tun_iface,
         "tun_stack": tun_stack,
+        "tun_auto_redirect": tun_auto_redirect,
         "host_info": host_info,
         "safe_tun_addr": safe_tun_addr,
         "route_excludes": route_excludes,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Optional
 
-from ubuntu_vpn.config import is_ssrf_host, safe_port, sanitize_tag
+from ubuntu_vpn.config import is_ip_literal, is_ssrf_host, safe_port, sanitize_tag
 
 _UNTRUSTED_OUTBOUND_FIELDS = (
     "detour",
@@ -54,8 +54,9 @@ def _normalize_singbox_outbound(
             "peer_public_key": pub_key,
             "local_address": addrs or ["10.7.0.2/32"],
             "mtu": max(1200, min(1420, safe_port(str(ob.get("mtu") or "1280"), 1280))),
-            "domain_resolver": "dns-direct",
         }
+        if not is_ip_literal(host):
+            wg_node["domain_resolver"] = "dns-direct"
         psk = str(peer0.get("pre_shared_key") or ob.get("pre_shared_key") or "").strip()
         if psk:
             wg_node["pre_shared_key"] = psk
@@ -100,7 +101,10 @@ def _normalize_singbox_outbound(
     cleaned["tag"] = sanitize_tag(str(ob.get("tag") or ""), f"{ptype}-{host}-{port}")
     cleaned["server"] = host
     cleaned["server_port"] = port
-    cleaned["domain_resolver"] = "dns-direct"
+    if is_ip_literal(host):
+        cleaned.pop("domain_resolver", None)
+    else:
+        cleaned["domain_resolver"] = "dns-direct"
     # V3-NEW-21: strip untrusted routing/binding fields from external sing-box subscriptions
     for field in _UNTRUSTED_OUTBOUND_FIELDS:
         cleaned.pop(field, None)

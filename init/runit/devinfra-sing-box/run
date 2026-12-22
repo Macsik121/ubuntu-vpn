@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 027
+ulimit -n 65536 2>/dev/null || true
+
+mkdir -p /run/devinfra-vpn /var/lib/devinfra-vpn /var/log/devinfra-vpn
+chmod 0755 /run/devinfra-vpn
+chmod 0700 /var/lib/devinfra-vpn
+chmod 0750 /var/log/devinfra-vpn
+
+if [ -L /var/log/devinfra-vpn/sing-box.log ]; then
+    echo "[devinfra-sing-box] ERROR: Refusing symlink at /var/log/devinfra-vpn/sing-box.log" >&2
+    exit 1
+fi
+if [ ! -e /var/log/devinfra-vpn/sing-box.log ]; then
+    : > /var/log/devinfra-vpn/sing-box.log
+fi
+if [ "$(id -u)" -eq 0 ] && getent group vpnstatus >/dev/null 2>&1; then
+    chown root:vpnstatus /var/log/devinfra-vpn /var/log/devinfra-vpn/sing-box.log
+fi
+chmod 0640 /var/log/devinfra-vpn/sing-box.log
+
+if [ ! -s /var/lib/devinfra-vpn/config.active.json ]; then
+    /usr/bin/python3 -E -s /usr/local/lib/devinfra-vpn/vpn-sub-updater.py --once --cold-start
+fi
+/usr/local/bin/vpn-ctl sync-config || true
+rm -f /var/lib/devinfra-vpn/cache.db /var/lib/devinfra-vpn/cache.db-wal /var/lib/devinfra-vpn/cache.db-shm
+( sleep 1; /usr/local/bin/vpn-ctl post-start ) >/dev/null 2>&1 &
+exec /usr/local/lib/devinfra-vpn/sing-box run -c /var/lib/devinfra-vpn/config.active.json >> /var/log/devinfra-vpn/sing-box.log 2>&1

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from ubuntu_vpn.config import (
+    is_ip_literal,
     is_ssrf_host,
     is_truthy,
     safe_port,
@@ -127,7 +128,6 @@ def _convert_xray_outbound_to_singbox(
             "server": host,
             "server_port": port,
             "uuid": uuid,
-            "domain_resolver": "dns-direct",
         }
         flow = _normalize_vless_flow(str(usr.get("flow") or ""))
         net = str(stream.get("network") or "tcp").strip().lower()
@@ -154,7 +154,6 @@ def _convert_xray_outbound_to_singbox(
             "server": host,
             "server_port": port,
             "password": pwd,
-            "domain_resolver": "dns-direct",
         }
     elif proto == "shadowsocks":
         srvs = settings.get("servers")
@@ -179,7 +178,6 @@ def _convert_xray_outbound_to_singbox(
             "server_port": port,
             "method": method,
             "password": pwd,
-            "domain_resolver": "dns-direct",
         }
     elif proto == "vmess":
         vnext = settings.get("vnext")
@@ -214,11 +212,13 @@ def _convert_xray_outbound_to_singbox(
             "uuid": uuid,
             "security": str(usr.get("security") or "auto"),
             "alter_id": int(usr.get("alterId") or 0),
-            "domain_resolver": "dns-direct",
         }
     else:
         stats["skipped_unsupported"] += 1
         return None
+
+    if not is_ip_literal(host):
+        outbound["domain_resolver"] = "dns-direct"
 
     # Stream security (TLS / Reality)
     sec = str(stream.get("security") or "").strip().lower()

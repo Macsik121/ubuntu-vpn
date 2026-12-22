@@ -1774,7 +1774,7 @@ class TestHostVpnFullStack(unittest.TestCase):
         self.assertEqual(sb_fmt, "singbox-json")
         self.assertEqual(len(sb_nodes), 1)
         self.assertEqual(sb_nodes[0]["tag"], "NL-SB-01")
-        self.assertEqual(sb_nodes[0]["domain_resolver"], "dns-direct")
+        self.assertNotIn("domain_resolver", sb_nodes[0])
 
         # 3. Comment-prefixed base64 payload + trojan / ss / vmess URI schemes
         import base64

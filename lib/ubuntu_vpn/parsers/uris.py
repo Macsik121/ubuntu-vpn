@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import base64
-import ipaddress
 import json
 import re
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 from ubuntu_vpn.config import (
+    is_ip_literal,
     is_ssrf_host,
     is_truthy,
     safe_port,
@@ -106,15 +106,15 @@ def _normalize_utls_fingerprint(fp: str, *, for_reality: bool = False) -> str:
     return resolved
 
 
-def _is_ip_literal(host: str) -> bool:
-    cand = (host or "").strip().strip("[]")
-    if not cand:
-        return False
-    try:
-        ipaddress.ip_address(cand)
-        return True
-    except ValueError:
-        return False
+_is_ip_literal = is_ip_literal
+
+
+def _set_domain_resolver(outbound: Dict[str, Any], host: str) -> None:
+    """Attach domain_resolver='dns-direct' strictly for hostname servers (never IP literals)."""
+    if is_ip_literal(host):
+        outbound.pop("domain_resolver", None)
+    else:
+        outbound["domain_resolver"] = "dns-direct"
 
 
 def _resolve_tls_sni(explicit_sni: str, fallback_host: str, *, for_reality: bool = False) -> str:
@@ -256,8 +256,8 @@ def parse_vless_uri(
         "server": host,
         "server_port": port,
         "uuid": uuid,
-        "domain_resolver": "dns-direct",
     }
+    _set_domain_resolver(outbound, host)
 
     if flow and net_type in {"tcp", "raw", ""}:
         outbound["flow"] = flow
@@ -384,9 +384,9 @@ def parse_hysteria2_uri(
         "server": host,
         "server_port": port,
         "password": password,
-        "domain_resolver": "dns-direct",
         "tls": tls_cfg,
     }
+    _set_domain_resolver(outbound, host)
     if obfs_type:
         outbound["obfs"] = {"type": obfs_type, "password": obfs_pass}
     return outbound
@@ -466,9 +466,9 @@ def parse_trojan_uri(
         "server": host,
         "server_port": port,
         "password": password,
-        "domain_resolver": "dns-direct",
         "tls": tls_cfg,
     }
+    _set_domain_resolver(outbound, host)
     if net_type == "ws":
         transport: Dict[str, Any] = {"type": "ws"}
         _apply_ws_early_data(transport, q.get("path") or "", explicit_ed=safe_port(q.get("ed"), 0))
@@ -558,15 +558,16 @@ def parse_shadowsocks_uri(
         stats["skipped_ssrf"] += 1
         return None
 
-    return {
+    outbound: Dict[str, Any] = {
         "type": "shadowsocks",
         "tag": tag or f"ss-{host}-{port}",
         "server": host,
         "server_port": port,
         "method": method.strip(),
         "password": password,
-        "domain_resolver": "dns-direct",
     }
+    _set_domain_resolver(outbound, host)
+    return outbound
 
 
 def parse_vmess_uri(
@@ -614,8 +615,8 @@ def parse_vmess_uri(
         "uuid": uuid,
         "security": str(data.get("scy") or "auto").strip() or "auto",
         "alter_id": int(data.get("aid") or 0),
-        "domain_resolver": "dns-direct",
     }
+    _set_domain_resolver(outbound, host)
     if tls_val in {"tls", "1", "true"}:
         tls_cfg: Dict[str, Any] = {"enabled": True}
         if sni:
@@ -717,9 +718,9 @@ def parse_tuic_uri(
         "uuid": uuid_part,
         "password": pwd_part,
         "congestion_control": cc,
-        "domain_resolver": "dns-direct",
         "tls": tls_cfg,
     }
+    _set_domain_resolver(outbound, host)
     if udp_mode in {"native", "quic"}:
         outbound["udp_relay_mode"] = udp_mode
     return outbound
@@ -776,8 +777,8 @@ def parse_wireguard_uri(
         "peer_public_key": pub_key,
         "local_address": addrs,
         "mtu": wg_mtu,
-        "domain_resolver": "dns-direct",
     }
+    _set_domain_resolver(node, host)
     if psk:
         node["pre_shared_key"] = psk
     if reserved_vals is not None:
@@ -805,9 +806,10 @@ def _node_to_singbox_wireguard_endpoint(node: Dict[str, Any]) -> Dict[str, Any]:
         "mtu": max(1200, min(1500, int(node.get("mtu") or 1280))),
         "address": list(node.get("local_address") or ["10.7.0.2/32"]),
         "private_key": str(node["private_key"]),
-        "domain_resolver": str(node.get("domain_resolver") or "dns-direct"),
         "peers": [peer],
     }
+    if not is_ip_literal(str(node["server"])):
+        ep["domain_resolver"] = str(node.get("domain_resolver") or "dns-direct")
     if node.get("detour"):
         ep["detour"] = str(node["detour"])
     return ep

@@ -43,10 +43,15 @@ BYPASS_HELPER="${HOST_VPN_LIB_DIR}/vpn-emergency-bypass.sh"
 OUT_CHAIN="DEVINFRA_OUT"
 OUT6_CHAIN="DEVINFRA_OUT6"
 BS_CHAIN="DEVINFRA_BS"
+CP_CHAIN="DEVINFRA_CP"
 FWD_CHAIN="DEVINFRA_FWD"
 FWD6_CHAIN="DEVINFRA_FWD6"
 DNS_NAT_CHAIN="DEVINFRA_DNS_NAT"
+NFT_TABLE="devinfra_vpn"
 FWMARK="0xff"
+CAPTIVE_PORTAL_MAX_TTL=600
+FW_MODE=""
+NFT_BIN=""
 
 FAIL_STREAK=0
 LAST_ALERT_TS=0
@@ -202,12 +207,32 @@ read_pinned_node() {
     fi
 }
 
+_fw_backend_is_nftables() {
+    local b="${1:-}"
+    case "$b" in
+        nftables|nftables-only|nft|*/nft) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 _resolve_ipt_bins() {
     IPT4=""
     IPT6=""
+    NFT_BIN=""
+    FW_MODE=""
     local fw_b
     fw_b="$(detect_fw_backend || echo none)"
-    if [[ "$fw_b" == "nftables" || "$fw_b" == "nftables-only" || "$fw_b" == "none" ]]; then
+    if _fw_backend_is_nftables "$fw_b" || { [[ -n "${VPN_NFT_BIN:-}" && -z "${VPN_IPTABLES_BIN:-}" && "$fw_b" == "auto" ]]; }; then
+        local nft_cand="${VPN_NFT_BIN:-nft}"
+        [[ "$fw_b" == */nft && -z "${VPN_NFT_BIN:-}" ]] && nft_cand="$fw_b"
+        if command -v "$nft_cand" >/dev/null 2>&1; then
+            NFT_BIN="$nft_cand"
+            FW_MODE="nftables"
+            return 0
+        fi
+        return 1
+    fi
+    if [[ "$fw_b" == "none" ]]; then
         return 1
     fi
     local cand
@@ -218,7 +243,15 @@ _resolve_ipt_bins() {
             command -v "$cand" >/dev/null 2>&1 && { IPT4="$cand"; break; }
         done
     fi
-    [[ -n "$IPT4" ]] && command -v "$IPT4" >/dev/null 2>&1 || return 1
+    if [[ -z "$IPT4" ]] || ! command -v "$IPT4" >/dev/null 2>&1; then
+        local nft_fb="${VPN_NFT_BIN:-nft}"
+        if [[ "${VPN_FW_BACKEND:-auto}" == "auto" && -z "${VPN_IPTABLES_BIN:-}" ]] && command -v "$nft_fb" >/dev/null 2>&1; then
+            NFT_BIN="$nft_fb"
+            FW_MODE="nftables"
+            return 0
+        fi
+        return 1
+    fi
 
     if [[ -n "${VPN_IP6TABLES_BIN:-}" ]]; then
         IPT6="$VPN_IP6TABLES_BIN"
@@ -230,7 +263,207 @@ _resolve_ipt_bins() {
         esac
     fi
     command -v "$IPT6" >/dev/null 2>&1 || IPT6=""
+    FW_MODE="iptables"
     return 0
+}
+
+_nft_extract_chain() {
+    local dump="$1"
+    local chain="$2"
+    printf '%s\n' "$dump" | awk -v target="$chain" '
+        function delta_braces(s,   tmp, o, c) {
+            tmp = s; o = gsub(/\{/, "{", tmp)
+            tmp = s; c = gsub(/\}/, "}", tmp)
+            return o - c
+        }
+        function emit_inline(s,   n, i, part, bdepth, ch, buf) {
+            bdepth = 0
+            buf = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                ch = substr(s, i, 1)
+                if (ch == "{") bdepth++
+                else if (ch == "}" && bdepth > 0) bdepth--
+                if (ch == ";" && bdepth == 0) {
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", buf)
+                    if (buf != "") print buf
+                    buf = ""
+                } else {
+                    buf = buf ch
+                }
+            }
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", buf)
+            if (buf != "") print buf
+        }
+        !in_chain && $0 ~ ("^[[:space:]]*chain[[:space:]]+" target "[[:space:]]*\\{") {
+            pos = index($0, "{")
+            rest = substr($0, pos + 1)
+            d = delta_braces($0)
+            if (d <= 0) {
+                # Single-line chain: strip final closing brace and emit any inline statements
+                sub(/\}[[:space:]]*$/, "", rest)
+                emit_inline(rest)
+                next
+            }
+            in_chain = 1
+            depth = d
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
+            if (rest != "") emit_inline(rest)
+            next
+        }
+        in_chain {
+            d = delta_braces($0)
+            if (depth + d <= 0) {
+                line = $0
+                sub(/\}[[:space:]]*$/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if (line != "") emit_inline(line)
+                in_chain = 0
+                next
+            }
+            depth += d
+            print
+        }
+    '
+}
+
+# Collapse multiline `{ ... }` nft sets into single logical lines and split top-level `;`
+_nft_flatten_rules() {
+    local rules="$1"
+    printf '%s\n' "$rules" | awk '
+        function delta_braces(s,   tmp, o, c) {
+            tmp = s; o = gsub(/\{/, "{", tmp)
+            tmp = s; c = gsub(/\}/, "}", tmp)
+            return o - c
+        }
+        function emit_stmt(s,   n, i, ch, bdepth, out) {
+            bdepth = 0; out = ""; n = length(s)
+            for (i = 1; i <= n; i++) {
+                ch = substr(s, i, 1)
+                if (ch == "{") bdepth++
+                else if (ch == "}" && bdepth > 0) bdepth--
+                if (ch == ";" && bdepth == 0) {
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", out)
+                    if (out != "") print out
+                    out = ""
+                } else {
+                    out = out ch
+                }
+            }
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", out)
+            if (out != "") print out
+        }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "" || line ~ /^#/) next
+            if (buf == "") {
+                buf = line
+            } else {
+                buf = buf " " line
+            }
+            depth += delta_braces(line)
+            if (depth <= 0) {
+                emit_stmt(buf)
+                buf = ""
+                depth = 0
+            }
+        }
+        END {
+            if (buf != "") emit_stmt(buf)
+        }
+    '
+}
+
+_nft_chain_has_rules() {
+    local dump="$1"
+    local chain="$2"
+    local extracted flat
+    extracted="$(_nft_extract_chain "$dump" "$chain")"
+    [[ -n "$extracted" ]] || return 1
+    flat="$(_nft_flatten_rules "$extracted")"
+    printf '%s\n' "$flat" | grep -vqE '^[[:space:]]*(#.*)?$|^[[:space:]]*(type|policy)[[:space:]]+'
+}
+
+_nft_verify_imds_before_allows() {
+    local rules
+    rules="$(_nft_flatten_rules "$1")"
+    local first_allow_line=0
+    local lineno=0
+    local line cidr
+    local -a v4_imds=("169.254.169.254" "169.254.170.2" "169.254.169.250" "169.254.169.253" "100.100.100.200")
+    local -a v6_imds=("fd00:ec2::254")
+    declare -A imds_line=()
+
+    while IFS= read -r line; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$line" || "$line" == \#* || "$line" == type\ * || "$line" == policy\ * ]] && continue
+        lineno=$((lineno + 1))
+
+        if [[ "$line" =~ (reject|drop) ]]; then
+            if [[ "$line" =~ (^|[[:space:]])ip[[:space:]]+daddr[[:space:]] ]]; then
+                for cidr in "${v4_imds[@]}"; do
+                    if [[ "$line" =~ (^|[^0-9.])${cidr//./\\.}(/32)?([^0-9.]|$) ]]; then
+                        [[ -z "${imds_line[$cidr]+x}" ]] && imds_line["$cidr"]="$lineno"
+                    fi
+                done
+            fi
+            if [[ "$line" =~ (^|[[:space:]])ip6[[:space:]]+daddr[[:space:]] ]]; then
+                for cidr in "${v6_imds[@]}"; do
+                    if [[ "$line" =~ (^|[^0-9a-fA-F:])${cidr}(/128)?([^0-9a-fA-F:]|$) ]]; then
+                        [[ -z "${imds_line[$cidr]+x}" ]] && imds_line["$cidr"]="$lineno"
+                    fi
+                done
+            fi
+        fi
+
+        if [[ "$first_allow_line" -eq 0 ]]; then
+            if [[ "$line" =~ (^|[[:space:]])(accept|jump[[:space:]]+bootstrap|jump[[:space:]]+captive_portal)([[:space:]]|$) ]] \
+                || [[ "$line" == *"meta mark "* ]] \
+                || [[ "$line" == *"10.0.0.0/8"* || "$line" == *"172.16.0.0/12"* || "$line" == *"192.168.0.0/16"* || "$line" == *"169.254.0.0/16"* || "$line" == *"100.64.0.0/10"* || "$line" == *"fe80::/10"* || "$line" == *"fc00::/7"* || "$line" == *"fd7a:115c:a1e0::/48"* ]]; then
+                first_allow_line="$lineno"
+            fi
+        fi
+    done <<< "$rules"
+
+    for cidr in "${v4_imds[@]}" "${v6_imds[@]}"; do
+        local pos="${imds_line[$cidr]:-0}"
+        [[ "$pos" -gt 0 ]] || return 1
+        if [[ "$first_allow_line" -gt 0 && "$pos" -gt "$first_allow_line" ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+_nft_last_rule_is_catchall_block() {
+    local rules
+    rules="$(_nft_flatten_rules "$1")"
+    local last=""
+    last="$(printf '%s\n' "$rules" | awk '
+        /^[[:space:]]*(#|$)/ { next }
+        /^[[:space:]]*(type|policy)[[:space:]]+/ { next }
+        { r = $0 }
+        END { print r }
+    ')"
+    [[ "$last" =~ ^[[:space:]]*(counter([[:space:]]+packets[[:space:]]+[0-9]+[[:space:]]+bytes[[:space:]]+[0-9]+)?[[:space:]]+)?(reject|drop)([[:space:]]|$) ]]
+}
+
+_nft_has_proto_port_block() {
+    local rules
+    rules="$(_nft_flatten_rules "$1")"
+    local proto="$2" port="$3"
+    local line
+    while IFS= read -r line; do
+        [[ "$line" =~ (^|[[:space:]])${proto}[[:space:]]+dport[[:space:]]+ ]] || continue
+        [[ "$line" =~ (reject|drop) ]] || continue
+        if [[ "$line" =~ dport[[:space:]]+${port}([[:space:]]|$) ]] \
+            || [[ "$line" =~ dport[[:space:]]+\{([^}]*[^0-9])?${port}([^0-9][^}]*)?\} ]]; then
+            return 0
+        fi
+    done <<< "$rules"
+    return 1
 }
 
 _first_rule_is_unconditional_jump() {
@@ -285,7 +518,7 @@ _verify_imds_before_allows() {
     return 0
 }
 
-# F-P0-03: active reaper for 3-field bootstrap.lock (PID ts ttl), clock-skew safe, plus orphaned DEVINFRA_BS rules
+# F-P0-03: active reaper for 3-field bootstrap.lock (PID ts ttl), clock-skew safe, plus orphaned bootstrap rules
 reap_bootstrap_chain() {
     local ipt4="${1:-}"
     local bs_lock="${RUN_VPN_DIR}/bootstrap.lock"
@@ -313,6 +546,13 @@ reap_bootstrap_chain() {
             need_reap=1
             reason="bootstrap owner PID=${pid} no longer running"
         fi
+    elif [[ "$FW_MODE" == "nftables" && -n "$NFT_BIN" ]]; then
+        local nft_bs
+        nft_bs="$("$NFT_BIN" list table inet "$NFT_TABLE" 2>/dev/null || true)"
+        if [[ -n "$nft_bs" ]] && _nft_chain_has_rules "$nft_bs" "bootstrap"; then
+            need_reap=1
+            reason="orphaned inet ${NFT_TABLE} bootstrap rules without bootstrap.lock"
+        fi
     elif [[ -n "$ipt4" ]]; then
         if "$ipt4" -w 5 -t filter -S "$BS_CHAIN" 2>/dev/null | grep -q "^-A ${BS_CHAIN} "; then
             need_reap=1
@@ -325,10 +565,65 @@ reap_bootstrap_chain() {
         if [[ -x "$VPN_CTL_BIN" ]]; then
             "$VPN_CTL_BIN" bootstrap-revoke >/dev/null 2>&1 || true
         fi
-        if [[ -n "$ipt4" ]]; then
+        if [[ "$FW_MODE" == "nftables" && -n "$NFT_BIN" ]]; then
+            "$NFT_BIN" flush chain inet "$NFT_TABLE" bootstrap >/dev/null 2>&1 || true
+        elif [[ -n "$ipt4" ]]; then
             "$ipt4" -w 5 -t filter -F "$BS_CHAIN" >/dev/null 2>&1 || true
         fi
         rm -f "$bs_lock" 2>/dev/null || true
+    fi
+}
+
+# Active reaper for bounded captive_portal.lock (3-field PID ts ttl, max 600s, clock-skew safe) and orphaned rules
+reap_captive_portal_chain() {
+    local ipt4="${1:-}"
+    local cp_lock="${RUN_VPN_DIR}/captive_portal.lock"
+    local need_reap=0
+    local reason=""
+
+    if [[ -L "$cp_lock" ]]; then
+        need_reap=1
+        reason="symlink captive_portal.lock"
+    elif [[ -f "$cp_lock" ]]; then
+        local content pid ts ttl now
+        content="$(tr -d '\r\n' < "$cp_lock" 2>/dev/null || true)"
+        read -r pid ts ttl _extra <<< "$content"
+        now="$(date +%s)"
+        if [[ ! "${pid:-}" =~ ^[0-9]+$ || ! "${ts:-}" =~ ^[0-9]+$ || ! "${ttl:-}" =~ ^[0-9]+$ || "${pid:-0}" -le 0 || "${ttl:-0}" -le 0 || "${ttl:-0}" -gt "$CAPTIVE_PORTAL_MAX_TTL" ]]; then
+            need_reap=1
+            reason="malformed captive_portal.lock"
+        elif (( now < ts )); then
+            need_reap=1
+            reason="clock skew detected (now=${now} < ts=${ts})"
+        elif (( now - ts >= ttl )); then
+            need_reap=1
+            reason="captive-portal TTL expired (age=$((now - ts))s >= ${ttl}s)"
+        fi
+    elif [[ "$FW_MODE" == "nftables" && -n "$NFT_BIN" ]]; then
+        local nft_cp
+        nft_cp="$("$NFT_BIN" list table inet "$NFT_TABLE" 2>/dev/null || true)"
+        if [[ -n "$nft_cp" ]] && _nft_chain_has_rules "$nft_cp" "captive_portal"; then
+            need_reap=1
+            reason="orphaned inet ${NFT_TABLE} captive_portal rules without captive_portal.lock"
+        fi
+    elif [[ -n "$ipt4" ]]; then
+        if "$ipt4" -w 5 -t filter -S "$CP_CHAIN" 2>/dev/null | grep -q "^-A ${CP_CHAIN} "; then
+            need_reap=1
+            reason="orphaned ${CP_CHAIN} rules without captive_portal.lock"
+        fi
+    fi
+
+    if [[ "$need_reap" -eq 1 ]]; then
+        log "Reaping stale captive-portal state: ${reason}"
+        if [[ -x "$VPN_CTL_BIN" ]]; then
+            "$VPN_CTL_BIN" captive-portal off >/dev/null 2>&1 || true
+        fi
+        if [[ "$FW_MODE" == "nftables" && -n "$NFT_BIN" ]]; then
+            "$NFT_BIN" flush chain inet "$NFT_TABLE" captive_portal >/dev/null 2>&1 || true
+        elif [[ -n "$ipt4" ]]; then
+            "$ipt4" -w 5 -t filter -F "$CP_CHAIN" >/dev/null 2>&1 || true
+        fi
+        rm -f "$cp_lock" 2>/dev/null || true
     fi
 }
 
@@ -337,7 +632,7 @@ KS_ERROR_REASON=""
 verify_strict_firewall() {
     KS_ERROR_REASON=""
     if ! _resolve_ipt_bins; then
-        KS_ERROR_REASON="no working iptables backend (nftables-only unsupported until Stage 3)"
+        KS_ERROR_REASON="no working iptables or nftables backend"
         return 1
     fi
 
@@ -347,6 +642,76 @@ verify_strict_firewall() {
             KS_ERROR_REASON="missing ip rule fwmark ${FWMARK} lookup main"
             return 1
         fi
+    fi
+
+    if [[ "$FW_MODE" == "nftables" ]]; then
+        local nft_dump
+        nft_dump="$("$NFT_BIN" list table inet "$NFT_TABLE" 2>/dev/null || true)"
+        if [[ -z "$nft_dump" ]]; then
+            KS_ERROR_REASON="nftables table inet ${NFT_TABLE} missing"
+            return 1
+        fi
+
+        local out_body fwd_body dnat_body
+        out_body="$(_nft_extract_chain "$nft_dump" "output")"
+        if [[ -z "$out_body" ]] || ! printf '%s\n' "$out_body" | grep -qE 'hook[[:space:]]+output'; then
+            KS_ERROR_REASON="inet ${NFT_TABLE} missing output chain hook"
+            return 1
+        fi
+        if ! _nft_last_rule_is_catchall_block "$out_body"; then
+            KS_ERROR_REASON="inet ${NFT_TABLE} output missing unconditional catch-all reject/drop"
+            return 1
+        fi
+        if ! _nft_verify_imds_before_allows "$out_body"; then
+            KS_ERROR_REASON="inet ${NFT_TABLE} output missing all 6 IMDS rejects ahead of allows"
+            return 1
+        fi
+        if ! _nft_flatten_rules "$out_body" | grep -qE 'meta[[:space:]]+mark[[:space:]]+(0x0*ff|255)([[:space:]]|$).*accept'; then
+            KS_ERROR_REASON="inet ${NFT_TABLE} output missing meta mark ${FWMARK} accept"
+            return 1
+        fi
+        local p proto
+        for p in 53 853; do
+            for proto in udp tcp; do
+                if ! _nft_has_proto_port_block "$out_body" "$proto" "$p"; then
+                    KS_ERROR_REASON="inet ${NFT_TABLE} output missing ${proto}/${p} DNS/DoT reject"
+                    return 1
+                fi
+            done
+        done
+
+        dnat_body="$(_nft_extract_chain "$nft_dump" "dns_nat")"
+        if [[ -z "$dnat_body" ]] || ! printf '%s\n' "$dnat_body" | grep -qE 'type[[:space:]]+nat[[:space:]]+hook[[:space:]]+output'; then
+            KS_ERROR_REASON="inet ${NFT_TABLE} missing dns_nat output hook"
+            return 1
+        fi
+        if ! _nft_flatten_rules "$dnat_body" | grep -qE 'meta[[:space:]]+mark[[:space:]]+(0x0*ff|255)([[:space:]]|$).*return'; then
+            KS_ERROR_REASON="inet ${NFT_TABLE} dns_nat missing meta mark ${FWMARK} return"
+            return 1
+        fi
+        for proto in udp tcp; do
+            if ! printf '%s\n' "$dnat_body" | grep -qE "${proto}[[:space:]]+dport[[:space:]]+53[[:space:]].*redirect[[:space:]]+to[[:space:]]+:${DNS_LISTEN_PORT}([^0-9]|$)"; then
+                KS_ERROR_REASON="inet ${NFT_TABLE} dns_nat missing ${proto}/53 redirect to :${DNS_LISTEN_PORT}"
+                return 1
+            fi
+        done
+
+        if [[ "${DOCKER_MODE,,}" != "off" ]]; then
+            fwd_body="$(_nft_extract_chain "$nft_dump" "forward")"
+            if [[ -z "$fwd_body" ]] || ! printf '%s\n' "$fwd_body" | grep -qE 'hook[[:space:]]+forward'; then
+                KS_ERROR_REASON="inet ${NFT_TABLE} missing forward chain hook"
+                return 1
+            fi
+            if ! _nft_verify_imds_before_allows "$fwd_body"; then
+                KS_ERROR_REASON="inet ${NFT_TABLE} forward missing IMDS rejects ahead of allows"
+                return 1
+            fi
+            if ! _nft_last_rule_is_catchall_block "$fwd_body"; then
+                KS_ERROR_REASON="inet ${NFT_TABLE} forward missing unconditional catch-all reject/drop"
+                return 1
+            fi
+        fi
+        return 0
     fi
 
     # 2. IPv4 filter OUTPUT pos-1 unconditional jump + body checks
@@ -568,9 +933,10 @@ run_once() {
             ;;
     esac
 
-    # Active DEVINFRA_BS reaper (even before L7 probes)
+    # Active bootstrap & captive-portal reapers (even before L7 probes)
     _resolve_ipt_bins || true
     reap_bootstrap_chain "${IPT4:-}"
+    reap_captive_portal_chain "${IPT4:-}"
 
     local ks_ok=1
     if [[ "$mode" == "strict" ]]; then

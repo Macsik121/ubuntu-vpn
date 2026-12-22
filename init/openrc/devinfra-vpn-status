@@ -1,0 +1,34 @@
+#!/sbin/openrc-run
+
+name="devinfra-vpn-status"
+description="devinfra-vpn — Read-Only Loopback VPN Status Dashboard (127.0.0.1:9099)"
+
+command="/usr/bin/python3"
+command_args="-E -s /usr/local/lib/devinfra-vpn/vpn-status-server.py"
+command_user="vpnstatus:vpnstatus"
+command_background=true
+pidfile="/run/devinfra-vpn/status.pid"
+
+depend() {
+    need devinfra-vpn-killswitch
+}
+
+start_pre() {
+    checkpath -d -m 0755 /run/devinfra-vpn
+    export HOST_VPN_RUN_DIR="/run/devinfra-vpn"
+    export HOST_VPN_STATE_DIR="/var/lib/devinfra-vpn"
+    export HOST_VPN_LOG_DIR="/var/log/devinfra-vpn"
+
+    _status_env="/run/devinfra-vpn/status.env"
+    if [ -r "$_status_env" ] && [ ! -L "$_status_env" ]; then
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            _line="${_line%$(printf '\r')}"
+            case "$_line" in
+                ''|'#'*) continue ;;
+                VPN_STATUS_BIND=*|VPN_STATUS_PORT=*|VPN_CLASH_PORT=*|VPN_TUN_IFACE=*|HOST_VPN_SINGBOX_UNIT=*)
+                    export "$_line"
+                    ;;
+            esac
+        done < "$_status_env"
+    fi
+}

@@ -691,13 +691,38 @@ detect_fw_backend() {
     return 1
 }
 
+# Returns the first valid non-loopback IPv4 from VPN_DOH_SERVERS (default 1.1.1.1).
+detect_primary_doh_ip() {
+    local raw="${VPN_DOH_SERVERS:-}"
+    local normalized="${raw//,/ }"
+    local tok cand oct1
+    for tok in $normalized; do
+        cand="$tok"
+        cand="${cand#https://}"
+        cand="${cand#http://}"
+        cand="${cand%%/*}"
+        cand="${cand%%:*}"
+        if _is_valid_ipv4 "$cand"; then
+            oct1="${cand%%.*}"
+            if (( 10#$oct1 >= 1 && 10#$oct1 <= 223 && 10#$oct1 != 127 )); then
+                printf '%s\n' "$cand"
+                return 0
+            fi
+        fi
+    done
+    printf '1.1.1.1\n'
+}
+
 fw_backend_is_supported() {
-    local backend="${1:-$(detect_fw_backend 2>/dev/null || printf 'none')}"
+    local backend="${1-$(detect_fw_backend 2>/dev/null || printf 'none')}"
     case "$backend" in
         iptables-nft|iptables-legacy|iptables|*/iptables-nft|*/iptables-legacy|*/iptables)
             return 0
             ;;
-        nftables|nftables-only|nft|none|"")
+        nftables|nftables-only|nft|*/nft)
+            return 0
+            ;;
+        none|"")
             return 1
             ;;
         *)

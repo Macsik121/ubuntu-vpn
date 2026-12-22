@@ -1133,6 +1133,16 @@ def cmd_resolve_marked(args: List[str]) -> int:
     return 0
 
 
+def cmd_locale_sync(args: List[str]) -> int:
+    """Lazy-load ubuntu_vpn.locale_sync (compatible with python3 -E -s -S invocation)."""
+    pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if pkg_root not in sys.path:
+        sys.path.insert(0, pkg_root)
+    from ubuntu_vpn import locale_sync
+
+    return int(locale_sync.main(args) or 0)
+
+
 COMMANDS: Dict[str, Callable[[List[str]], int]] = {
     "probe-egress": cmd_probe_egress,
     "set-default-node": cmd_set_default_node,
@@ -1146,6 +1156,7 @@ COMMANDS: Dict[str, Callable[[List[str]], int]] = {
     "status": cmd_status,
     "status-card": cmd_status_card,
     "resolve-marked": cmd_resolve_marked,
+    "locale-sync": cmd_locale_sync,
 }
 
 

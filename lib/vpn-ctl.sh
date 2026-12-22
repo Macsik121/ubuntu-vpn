@@ -192,6 +192,7 @@ fi
 OUT_CHAIN="DEVINFRA_OUT"
 OUT6_CHAIN="DEVINFRA_OUT6"
 BS_CHAIN="DEVINFRA_BS"
+CP_CHAIN="DEVINFRA_CP"
 FWD_CHAIN="DEVINFRA_FWD"
 FWD6_CHAIN="DEVINFRA_FWD6"
 MSS_CHAIN="DEVINFRA_MSS"
@@ -199,9 +200,12 @@ MSS6_CHAIN="DEVINFRA_MSS6"
 DNS_NAT_CHAIN="DEVINFRA_DNS_NAT"
 MASQ_CHAIN="DEVINFRA_MASQ"
 PROBE_CHAIN="DEVINFRA_PROBE"
+NFT_TABLE="devinfra_vpn"
 FWMARK="0xff"
+CAPTIVE_PORTAL_DEFAULT_TTL=180
+CAPTIVE_PORTAL_MAX_TTL=600
 
-# F-P0-01 / CTL-10: ALL 6 cloud metadata CIDRs blocked strictly ABOVE fwmark 0xff, BS, LAN, Tailscale
+# F-P0-01 / CTL-10: ALL 6 cloud metadata CIDRs blocked strictly ABOVE fwmark 0xff, BS, CP, LAN, Tailscale
 METADATA_V4_CIDRS=(
     "169.254.169.254/32"
     "169.254.170.2/32"
@@ -213,12 +217,15 @@ METADATA_V6_CIDRS=(
     "fd00:ec2::254/128"
 )
 
+FW_MODE=""
+NFT_BIN=""
 IPT4=""
 IPT6=""
 IPT4_RESTORE=""
 IPT6_RESTORE=""
 
 BOOTSTRAP_LOCK_FILE="${RUN_VPN_DIR}/bootstrap.lock"
+CAPTIVE_PORTAL_LOCK_FILE="${RUN_VPN_DIR}/captive_portal.lock"
 
 require_root() {
     if [[ "${VPN_CTL_ALLOW_NONROOT_TEST:-0}" == "1" ]]; then
@@ -617,8 +624,50 @@ _is_bootstrap_lock_active() {
 _reap_stale_bootstrap_lock() {
     if [[ -e "$BOOTSTRAP_LOCK_FILE" ]] && ! _is_bootstrap_lock_active; then
         rm -f -- "$BOOTSTRAP_LOCK_FILE" 2>/dev/null || true
-        if [[ -n "$IPT4" ]]; then
+        if [[ "$FW_MODE" == "nftables" && -n "$NFT_BIN" ]]; then
+            "$NFT_BIN" flush chain inet "$NFT_TABLE" bootstrap 2>/dev/null || true
+        elif [[ -n "$IPT4" ]]; then
             "$IPT4" -w 5 -t filter -F "$BS_CHAIN" 2>/dev/null || true
+        fi
+    fi
+}
+
+# Captive-portal lock: 3-field "${PID} ${epoch} ${ttl}" (0600), clock-skew safe, bounded <= 600s.
+# Owner PID is recorded for auditability; NOT liveness-checked because vpn-ctl exits after arming.
+_write_captive_portal_lock() {
+    local owner_pid="${1:-${PPID:-$$}}"
+    local ttl="${2:-$CAPTIVE_PORTAL_DEFAULT_TTL}"
+    _ensure_run_dir
+    local now
+    now="$(date +%s)"
+    [[ "$owner_pid" =~ ^[0-9]+$ ]] || owner_pid="$$"
+    [[ "$ttl" =~ ^[0-9]+$ ]] || ttl="$CAPTIVE_PORTAL_DEFAULT_TTL"
+    write_file_atomic "$CAPTIVE_PORTAL_LOCK_FILE" "${owner_pid} ${now} ${ttl}" "600"
+}
+
+_is_captive_portal_lock_active() {
+    [[ -r "$CAPTIVE_PORTAL_LOCK_FILE" && ! -L "$CAPTIVE_PORTAL_LOCK_FILE" ]] || return 1
+    local raw="" pid="" ts="" ttl="" now=""
+    raw="$(tr -d '\r\n' < "$CAPTIVE_PORTAL_LOCK_FILE" 2>/dev/null || true)"
+    read -r pid ts ttl <<< "$raw"
+    if [[ ! "$pid" =~ ^[0-9]+$ || ! "$ts" =~ ^[0-9]+$ || ! "$ttl" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    (( pid > 0 && ttl > 0 && ttl <= CAPTIVE_PORTAL_MAX_TTL )) || return 1
+    now="$(date +%s)"
+    if (( now < ts || now - ts >= ttl )); then
+        return 1
+    fi
+    return 0
+}
+
+_reap_stale_captive_portal_lock() {
+    if [[ -e "$CAPTIVE_PORTAL_LOCK_FILE" || -L "$CAPTIVE_PORTAL_LOCK_FILE" ]] && ! _is_captive_portal_lock_active; then
+        rm -f -- "$CAPTIVE_PORTAL_LOCK_FILE" 2>/dev/null || true
+        if [[ "$FW_MODE" == "nftables" && -n "$NFT_BIN" ]]; then
+            "$NFT_BIN" flush chain inet "$NFT_TABLE" captive_portal 2>/dev/null || true
+        elif [[ -n "$IPT4" ]]; then
+            "$IPT4" -w 5 -t filter -F "$CP_CHAIN" 2>/dev/null || true
         fi
     fi
 }
@@ -768,27 +817,85 @@ detect_iptables_backend() {
     return 1
 }
 
+detect_nft_backend() {
+    local cand=""
+    if [[ -n "${VPN_NFT_BIN:-}" ]]; then
+        cand="$VPN_NFT_BIN"
+    else
+        local req="${VPN_FW_BACKEND:-auto}"
+        if [[ "$req" == */nft ]]; then
+            cand="$req"
+        else
+            cand="nft"
+        fi
+    fi
+    if command -v "$cand" >/dev/null 2>&1; then
+        NFT_BIN="$cand"
+        return 0
+    fi
+    NFT_BIN=""
+    return 1
+}
+
+_fw_backend_is_nftables() {
+    local b="${1:-}"
+    case "$b" in
+        nftables|nftables-only|nft|*/nft) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 ensure_backend_or_fail() {
-    if ! fw_backend_is_supported "$(detect_fw_backend 2>/dev/null || printf 'none')" && [[ -z "${VPN_IPTABLES_BIN:-}" ]]; then
-        echo "[vpn-ctl] CRITICAL: Firewall backend '$(detect_fw_backend 2>/dev/null || printf 'none')' is not supported by this iptables control plane." >&2
+    local fw_b
+    fw_b="$(detect_fw_backend 2>/dev/null || printf 'none')"
+    FW_MODE=""
+    NFT_BIN=""
+    IPT4=""
+    IPT6=""
+    IPT4_RESTORE=""
+    IPT6_RESTORE=""
+
+    if _fw_backend_is_nftables "$fw_b" || { [[ -n "${VPN_NFT_BIN:-}" && -z "${VPN_IPTABLES_BIN:-}" && "$fw_b" == "auto" ]]; }; then
+        if ! detect_nft_backend; then
+            echo "[vpn-ctl] CRITICAL: nftables backend requested ('${fw_b}') but 'nft' binary not found." >&2
+            write_file_atomic "${RUN_VPN_DIR}/state" "KILLSWITCH_ERROR" || true
+            write_status_snapshot "" "KILLSWITCH_ERROR" "" "false" || true
+            notify_desktop_user \
+                "host-vpn: Kill-Switch Error" \
+                "nftables backend unavailable; inspect 'sudo vpn-ctl diag'." \
+                "critical" 15000 || true
+            exit 1
+        fi
+        FW_MODE="nftables"
+        return 0
+    fi
+
+    if ! fw_backend_is_supported "$fw_b" && [[ -z "${VPN_IPTABLES_BIN:-}" ]]; then
+        echo "[vpn-ctl] CRITICAL: Firewall backend '${fw_b}' is not supported." >&2
         write_file_atomic "${RUN_VPN_DIR}/state" "KILLSWITCH_ERROR" || true
         write_status_snapshot "" "KILLSWITCH_ERROR" "" "false" || true
         notify_desktop_user \
             "host-vpn: Kill-Switch Error" \
-            "Unsupported firewall backend (nftables-only/none); inspect 'sudo vpn-ctl diag'." \
+            "Unsupported firewall backend (${fw_b}); inspect 'sudo vpn-ctl diag'." \
             "critical" 15000 || true
         exit 1
     fi
     if ! detect_iptables_backend; then
-        echo "[vpn-ctl] CRITICAL: No working iptables backend with xt_mark support found." >&2
+        # Auto-fallback to native nftables when iptables* lacks xt_mark support and backend is auto
+        if [[ "${VPN_FW_BACKEND:-auto}" == "auto" && -z "${VPN_IPTABLES_BIN:-}" ]] && detect_nft_backend; then
+            FW_MODE="nftables"
+            return 0
+        fi
+        echo "[vpn-ctl] CRITICAL: No working iptables or nftables backend found." >&2
         write_file_atomic "${RUN_VPN_DIR}/state" "KILLSWITCH_ERROR" || true
         write_status_snapshot "" "KILLSWITCH_ERROR" "" "false" || true
         notify_desktop_user \
             "host-vpn: Kill-Switch Error" \
-            "iptables/xt_mark backend unavailable; inspect 'sudo vpn-ctl diag'." \
+            "iptables/xt_mark and nftables backends unavailable; inspect 'sudo vpn-ctl diag'." \
             "critical" 15000 || true
         exit 1
     fi
+    FW_MODE="iptables"
 }
 
 _unlink_jump() {
@@ -847,13 +954,23 @@ _delete_chain() {
 clear_killswitch_rules() {
     ensure_backend_or_fail
 
-    # IPv4 filter OUTPUT, FORWARD, BS
+    if [[ "$FW_MODE" == "nftables" ]]; then
+        "$NFT_BIN" delete table inet "$NFT_TABLE" 2>/dev/null || true
+        rm -f -- "$BOOTSTRAP_LOCK_FILE" "$CAPTIVE_PORTAL_LOCK_FILE" 2>/dev/null || true
+        clear_fwmark_routing
+        _restore_rp_filter
+        dns_revert_tun "$TUN_IFACE" || true
+        return 0
+    fi
+
+    # IPv4 filter OUTPUT, FORWARD, BS, CP
     _unlink_jump "$IPT4" filter OUTPUT "$OUT_CHAIN"
     _unlink_jump "$IPT4" filter FORWARD "$FWD_CHAIN"
     _delete_chain "$IPT4" filter "$OUT_CHAIN"
     _delete_chain "$IPT4" filter "$BS_CHAIN"
+    _delete_chain "$IPT4" filter "$CP_CHAIN"
     _delete_chain "$IPT4" filter "$FWD_CHAIN"
-    rm -f -- "$BOOTSTRAP_LOCK_FILE" 2>/dev/null || true
+    rm -f -- "$BOOTSTRAP_LOCK_FILE" "$CAPTIVE_PORTAL_LOCK_FILE" 2>/dev/null || true
 
     # IPv4 mangle FORWARD (MSS clamp)
     _unlink_jump "$IPT4" mangle FORWARD "$MSS_CHAIN"
@@ -909,9 +1026,9 @@ _parse_validated_lan_cidrs() {
     local family="$1" # v4 | v6
     if [[ -z "$LAN_ALLOW_CIDRS_RAW" ]]; then
         if [[ "$family" == "v4" ]]; then
-            printf '%s\n' "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "169.254.0.0/16"
+            printf '%s\n' "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16"
         else
-            printf '%s\n' "fe80::/10" "fc00::/7"
+            printf '%s\n' "fe80::/10"
         fi
         return 0
     fi
@@ -1037,9 +1154,189 @@ _on_killswitch_err() {
         "critical" 15000 || true
 }
 
+_nft_join_set() {
+    if [[ $# -eq 1 ]]; then
+        printf '%s' "$1"
+        return 0
+    fi
+    local out="{"
+    local first=1 elem
+    for elem in "$@"; do
+        if [[ "$first" -eq 1 ]]; then
+            out+=" ${elem}"
+            first=0
+        else
+            out+=", ${elem}"
+        fi
+    done
+    out+=" }"
+    printf '%s' "$out"
+}
+
+_nft_preserve_bootstrap_rules() {
+    [[ -n "$NFT_BIN" ]] || return 0
+    "$NFT_BIN" list chain inet "$NFT_TABLE" bootstrap 2>/dev/null | awk '
+        /meta skuid 0 ip daddr [0-9.]+ tcp dport (443|80) accept/ {
+            gsub(/^[[:space:]]+/, "")
+            print "        " $0
+        }
+    ' || true
+}
+
+_build_strict_nft_rules() {
+    local flush_bs="$1"
+    local flush_cp="$2"
+    local has_tailscale="$3"
+    local br_v4_ifaces=() br_v4_cidrs=() br_v6_ifaces=() lan_v4_cidrs=() lan_v6_cidrs=()
+    local iface cidr i
+
+    while read -r iface cidr; do
+        [[ -n "$iface" && -n "$cidr" ]] || continue
+        _is_valid_iface "$iface" || continue
+        if [[ "$cidr" == *:* ]]; then
+            br_v6_ifaces+=("$iface")
+        else
+            br_v4_ifaces+=("$iface")
+            br_v4_cidrs+=("$(_normalize_ipv4_cidr "$cidr")")
+        fi
+    done < <(detect_docker_bridges)
+
+    if [[ "$ALLOW_LAN_BOOL" -eq 1 ]]; then
+        while read -r cidr; do
+            [[ -n "$cidr" ]] && lan_v4_cidrs+=("$cidr")
+        done < <(_parse_validated_lan_cidrs v4)
+        while read -r cidr; do
+            [[ -n "$cidr" ]] && lan_v6_cidrs+=("$cidr")
+        done < <(_parse_validated_lan_cidrs v6)
+    fi
+
+    printf 'add table inet %s\n' "$NFT_TABLE"
+    printf 'flush table inet %s\n' "$NFT_TABLE"
+    printf 'table inet %s {\n' "$NFT_TABLE"
+
+    printf '    chain bootstrap {\n'
+    if [[ "$flush_bs" -eq 0 ]]; then
+        _nft_preserve_bootstrap_rules
+    fi
+    printf '    }\n\n'
+
+    printf '    chain captive_portal {\n'
+    if [[ "$flush_cp" -eq 0 ]]; then
+        printf '        udp dport 53 accept\n'
+        printf '        tcp dport { 53, 80, 443 } accept\n'
+    fi
+    printf '    }\n\n'
+
+    cat <<EOF
+    chain output {
+        type filter hook output priority filter - 10; policy accept;
+        ip daddr { 169.254.169.254, 169.254.170.2, 169.254.169.250, 169.254.169.253, 100.100.100.200 } reject with icmpx admin-prohibited
+        ip6 daddr fd00:ec2::254 reject with icmpx admin-prohibited
+        meta nfproto ipv4 oifname "${TUN_IFACE}" accept
+EOF
+    if [[ "$IPV6_MODE" == "tunnel" ]]; then
+        printf '        meta nfproto ipv6 oifname "%s" accept\n' "$TUN_IFACE"
+    fi
+    printf '        meta nfproto ipv4 meta mark %s accept\n' "$FWMARK"
+    if [[ "$IPV6_MODE" == "tunnel" ]]; then
+        printf '        meta nfproto ipv6 meta mark %s accept\n' "$FWMARK"
+    fi
+    printf '        oifname "lo" accept\n'
+    printf '        udp sport 68 udp dport 67 accept\n'
+    if [[ "$IPV6_MODE" == "tunnel" ]]; then
+        printf '        icmpv6 type { 133, 134, 135, 136 } accept\n'
+        printf '        udp sport 546 udp dport 547 accept\n'
+    fi
+    printf '        jump bootstrap\n'
+    printf '        jump captive_portal\n'
+    printf '        udp dport { 53, 853 } reject with icmpx admin-prohibited\n'
+    printf '        tcp dport { 53, 853 } reject with tcp reset\n'
+    if [[ "$ALLOW_LAN_BOOL" -eq 1 ]]; then
+        if [[ ${#lan_v4_cidrs[@]} -gt 0 ]]; then
+            printf '        ip daddr %s accept\n' "$(_nft_join_set "${lan_v4_cidrs[@]}")"
+        fi
+        if [[ ${#lan_v6_cidrs[@]} -gt 0 ]]; then
+            printf '        ip6 daddr %s accept\n' "$(_nft_join_set "${lan_v6_cidrs[@]}")"
+        fi
+    fi
+    if [[ "$has_tailscale" -eq 1 ]]; then
+        printf '        oifname "tailscale*" ip daddr 100.64.0.0/10 accept\n'
+        printf '        oifname "tailscale*" ip6 daddr fd7a:115c:a1e0::/48 accept\n'
+    fi
+    printf '        meta l4proto tcp reject with tcp reset\n'
+    printf '        reject with icmpx admin-prohibited\n'
+    printf '    }\n\n'
+
+    cat <<EOF
+    chain forward {
+        type filter hook forward priority filter - 10; policy accept;
+        ip daddr { 169.254.169.254, 169.254.170.2, 169.254.169.250, 169.254.169.253, 100.100.100.200 } reject with icmpx admin-prohibited
+        ip6 daddr fd00:ec2::254 reject with icmpx admin-prohibited
+EOF
+    if [[ "${DOCKER_MODE,,}" != "off" ]]; then
+        for ((i = 0; i < ${#br_v4_ifaces[@]}; i++)); do
+            printf '        meta nfproto ipv4 iifname "%s" oifname "%s" accept\n' "${br_v4_ifaces[$i]}" "$TUN_IFACE"
+            printf '        meta nfproto ipv4 iifname "%s" oifname "%s" ct state established,related accept\n' "$TUN_IFACE" "${br_v4_ifaces[$i]}"
+        done
+        if [[ ${#br_v4_ifaces[@]} -eq 0 && "${DOCKER_MODE,,}" == "tunnel" ]]; then
+            for iface in docker0 "br-*" "podman*" "cni*" "virbr*" "lxdbr*" "incusbr*" "lxcbr*" "vboxnet*" "vmnet*" "mpqemubr*"; do
+                printf '        meta nfproto ipv4 iifname "%s" oifname "%s" accept\n' "$iface" "$TUN_IFACE"
+                printf '        meta nfproto ipv4 iifname "%s" oifname "%s" ct state established,related accept\n' "$TUN_IFACE" "$iface"
+            done
+        fi
+        if [[ "$IPV6_MODE" == "tunnel" ]]; then
+            for iface in "${br_v6_ifaces[@]}"; do
+                printf '        meta nfproto ipv6 iifname "%s" oifname "%s" accept\n' "$iface" "$TUN_IFACE"
+                printf '        meta nfproto ipv6 iifname "%s" oifname "%s" ct state established,related accept\n' "$TUN_IFACE" "$iface"
+            done
+        fi
+    fi
+    printf '        meta l4proto tcp reject with tcp reset\n'
+    printf '        reject with icmpx admin-prohibited\n'
+    printf '    }\n\n'
+
+    cat <<EOF
+    chain dns_nat {
+        type nat hook output priority dstnat - 10; policy accept;
+        meta mark ${FWMARK} return
+        oifname "${TUN_IFACE}" return
+        ip daddr 127.0.0.1 return
+EOF
+    if [[ "$flush_cp" -eq 0 ]]; then
+        printf '        meta nfproto ipv4 udp dport 53 return\n'
+        printf '        meta nfproto ipv4 tcp dport 53 return\n'
+    fi
+    cat <<EOF
+        meta nfproto ipv4 udp dport 53 counter redirect to :${DNS_LISTEN_PORT}
+        meta nfproto ipv4 tcp dport 53 counter redirect to :${DNS_LISTEN_PORT}
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority srcnat - 10; policy accept;
+EOF
+    if [[ "${DOCKER_MODE,,}" != "off" ]]; then
+        for ((i = 0; i < ${#br_v4_cidrs[@]}; i++)); do
+            printf '        ip saddr %s oifname "%s" masquerade\n' "${br_v4_cidrs[$i]}" "$TUN_IFACE"
+        done
+        if [[ ${#br_v4_ifaces[@]} -eq 0 && "${DOCKER_MODE,,}" == "tunnel" ]]; then
+            printf '        ip saddr 172.16.0.0/12 oifname "%s" masquerade\n' "$TUN_IFACE"
+        fi
+    fi
+    cat <<EOF
+    }
+
+    chain mss_clamp {
+        type filter hook forward priority mangle - 10; policy accept;
+        oifname "${TUN_IFACE}" tcp flags syn tcp option maxseg size set rt mtu
+    }
+}
+EOF
+}
+
 _build_strict_v4_rules() {
     local flush_bs="$1"
     local has_tailscale="$2"
+    local flush_cp="${3:-1}"
     local br_v4_ifaces=() br_v4_cidrs=() lan_v4_cidrs=()
     local iface cidr meta
 
@@ -1060,14 +1357,24 @@ _build_strict_v4_rules() {
 *filter
 :${OUT_CHAIN} - [0:0]
 :${BS_CHAIN} - [0:0]
+:${CP_CHAIN} - [0:0]
 :${FWD_CHAIN} - [0:0]
 -F ${OUT_CHAIN}
 EOF
     if [[ "$flush_bs" -eq 1 ]]; then
         printf -- '-F %s\n' "$BS_CHAIN"
     fi
+    if [[ "$flush_cp" -eq 1 ]]; then
+        printf -- '-F %s\n' "$CP_CHAIN"
+    else
+        printf -- '-F %s\n' "$CP_CHAIN"
+        printf -- '-A %s -p udp --dport 53 -j ACCEPT\n' "$CP_CHAIN"
+        printf -- '-A %s -p tcp --dport 53 -j ACCEPT\n' "$CP_CHAIN"
+        printf -- '-A %s -p tcp --dport 80 -j ACCEPT\n' "$CP_CHAIN"
+        printf -- '-A %s -p tcp --dport 443 -j ACCEPT\n' "$CP_CHAIN"
+    fi
 
-    # 1. ALL IPv4 metadata REJECT rules strictly ABOVE fwmark 0xff, BS, LAN, and Tailscale
+    # 1. ALL IPv4 metadata REJECT rules strictly ABOVE fwmark 0xff, BS, CP, LAN, and Tailscale
     for meta in "${METADATA_V4_CIDRS[@]}"; do
         printf -- '-A %s -d %s -j REJECT --reject-with icmp-admin-prohibited\n' "$OUT_CHAIN" "$meta"
     done
@@ -1082,8 +1389,9 @@ EOF
     # 4. DHCP client renewal
     printf -- '-A %s -p udp --sport 68 --dport 67 -j ACCEPT\n' "$OUT_CHAIN"
 
-    # 5. Temporary cold-start bootstrap chain (MUST precede :53/:853 REJECT; flushed unless live lock)
+    # 5. Temporary cold-start bootstrap & captive-portal chains (precede :53/:853 REJECT; flushed unless live lock)
     printf -- '-A %s -j %s\n' "$OUT_CHAIN" "$BS_CHAIN"
+    printf -- '-A %s -j %s\n' "$OUT_CHAIN" "$CP_CHAIN"
 
     # 6. Block direct ISP/LAN cleartext DNS (:53) and DoT (:853) BEFORE LAN allow rules
     printf -- '-A %s -p udp --dport 53 -j REJECT --reject-with icmp-admin-prohibited\n' "$OUT_CHAIN"
@@ -1136,6 +1444,12 @@ EOF
 -A ${DNS_NAT_CHAIN} -m mark --mark ${FWMARK} -j RETURN
 -A ${DNS_NAT_CHAIN} -o ${TUN_IFACE} -j RETURN
 -A ${DNS_NAT_CHAIN} -d 127.0.0.1 -j RETURN
+EOF
+    if [[ "$flush_cp" -eq 0 ]]; then
+        printf -- '-A %s -p udp --dport 53 -j RETURN\n' "$DNS_NAT_CHAIN"
+        printf -- '-A %s -p tcp --dport 53 -j RETURN\n' "$DNS_NAT_CHAIN"
+    fi
+    cat <<EOF
 -A ${DNS_NAT_CHAIN} -p udp --dport 53 -j REDIRECT --to-ports ${DNS_LISTEN_PORT}
 -A ${DNS_NAT_CHAIN} -p tcp --dport 53 -j REDIRECT --to-ports ${DNS_LISTEN_PORT}
 -F ${MASQ_CHAIN}
@@ -1252,6 +1566,7 @@ EOF
 _apply_v4_rules_fallback() {
     local flush_bs="$1"
     local has_tailscale="$2"
+    local flush_cp="${3:-1}"
     local br_v4_ifaces=() br_v4_cidrs=() lan_v4_cidrs=()
     local iface cidr meta i
 
@@ -1270,6 +1585,14 @@ _apply_v4_rules_fallback() {
 
     "$IPT4" -w 5 -t filter -N "$BS_CHAIN" 2>/dev/null || true
     [[ "$flush_bs" -eq 1 ]] && "$IPT4" -w 5 -t filter -F "$BS_CHAIN"
+    "$IPT4" -w 5 -t filter -N "$CP_CHAIN" 2>/dev/null || true
+    "$IPT4" -w 5 -t filter -F "$CP_CHAIN"
+    if [[ "$flush_cp" -eq 0 ]]; then
+        "$IPT4" -w 5 -t filter -A "$CP_CHAIN" -p udp --dport 53 -j ACCEPT
+        "$IPT4" -w 5 -t filter -A "$CP_CHAIN" -p tcp --dport 53 -j ACCEPT
+        "$IPT4" -w 5 -t filter -A "$CP_CHAIN" -p tcp --dport 80 -j ACCEPT
+        "$IPT4" -w 5 -t filter -A "$CP_CHAIN" -p tcp --dport 443 -j ACCEPT
+    fi
     "$IPT4" -w 5 -t filter -N "$OUT_CHAIN" 2>/dev/null || true
     "$IPT4" -w 5 -t filter -F "$OUT_CHAIN"
 
@@ -1281,6 +1604,7 @@ _apply_v4_rules_fallback() {
     "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -o lo -j ACCEPT
     "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -p udp --sport 68 --dport 67 -j ACCEPT
     "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -j "$BS_CHAIN"
+    "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -j "$CP_CHAIN"
     "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -p udp --dport 53 -j REJECT --reject-with icmp-admin-prohibited
     "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -p tcp --dport 53 -j REJECT --reject-with icmp-admin-prohibited
     "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -p tcp --dport 853 -j REJECT --reject-with icmp-admin-prohibited
@@ -1321,6 +1645,10 @@ _apply_v4_rules_fallback() {
     "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -m mark --mark "$FWMARK" -j RETURN
     "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -o "$TUN_IFACE" -j RETURN
     "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -d 127.0.0.1 -j RETURN
+    if [[ "$flush_cp" -eq 0 ]]; then
+        "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -p udp --dport 53 -j RETURN
+        "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -p tcp --dport 53 -j RETURN
+    fi
     "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_LISTEN_PORT"
     "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_LISTEN_PORT"
 
@@ -1414,8 +1742,8 @@ _apply_v6_rules_fallback() {
 apply_strict_rules() {
     ensure_backend_or_fail
 
-    # D2: Fail loudly if IPv6 is active on the host (or tunnel mode requested) and ip6tables is unavailable
-    if [[ -z "$IPT6" ]] && { [[ "$IPV6_MODE" == "tunnel" ]] || [[ -s /proc/net/if_inet6 && "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]]; }; then
+    # D2: Fail loudly if IPv6 is active on the host (or tunnel mode requested) and ip6tables is unavailable (iptables mode only)
+    if [[ "$FW_MODE" != "nftables" && -z "$IPT6" ]] && { [[ "$IPV6_MODE" == "tunnel" ]] || [[ -s /proc/net/if_inet6 && "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]]; }; then
         echo "[vpn-ctl] CRITICAL: ip6tables backend unavailable while IPv6 is enabled/requested (VPN_IPV6_MODE=${IPV6_MODE})." >&2
         write_file_atomic "${RUN_VPN_DIR}/state" "KILLSWITCH_ERROR" || true
         write_status_snapshot "" "KILLSWITCH_ERROR" "" "false" || true
@@ -1431,12 +1759,19 @@ apply_strict_rules() {
 
     ensure_fwmark_routing
 
-    # V3-NEW-03: Flush stale DEVINFRA_BS unless a valid non-expired bootstrap.lock is active
+    # V3-NEW-03: Flush stale bootstrap / captive_portal unless valid non-expired lock is active
     local flush_bs=1
     if _is_bootstrap_lock_active; then
         flush_bs=0
-    elif [[ -e "$BOOTSTRAP_LOCK_FILE" ]]; then
+    elif [[ -e "$BOOTSTRAP_LOCK_FILE" || -L "$BOOTSTRAP_LOCK_FILE" ]]; then
         rm -f -- "$BOOTSTRAP_LOCK_FILE" 2>/dev/null || true
+    fi
+
+    local flush_cp=1
+    if _is_captive_portal_lock_active; then
+        flush_cp=0
+    elif [[ -e "$CAPTIVE_PORTAL_LOCK_FILE" || -L "$CAPTIVE_PORTAL_LOCK_FILE" ]]; then
+        rm -f -- "$CAPTIVE_PORTAL_LOCK_FILE" 2>/dev/null || true
     fi
 
     local has_tailscale=0
@@ -1446,54 +1781,64 @@ apply_strict_rules() {
         fi
     fi
 
-    # CTL-05: Prefer atomic iptables-restore / ip6tables-restore --noflush -w 5.
-    # Explicit failure checks are mandatory because callers under `with_ctl_lock`
-    # invoke functions on the left side of `||`, which disables Bash `set -e`/ERR traps.
     local ks_rc=0
-    if [[ -n "$IPT4_RESTORE" ]]; then
-        _build_strict_v4_rules "$flush_bs" "$has_tailscale" | "$IPT4_RESTORE" --noflush -w 5 || ks_rc=$?
-    else
-        _apply_v4_rules_fallback "$flush_bs" "$has_tailscale" || ks_rc=$?
-    fi
-    if [[ "$ks_rc" -ne 0 ]]; then
-        trap - ERR
-        set +E
-        _on_killswitch_err "$LINENO" "$ks_rc"
-        exit 1
-    fi
-
-    # Insert-before-delete jumps at pos 1 (zero fail-open window)
-    _ensure_jump_pos1 "$IPT4" filter OUTPUT "$OUT_CHAIN" || ks_rc=$?
-    [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT4" filter FORWARD "$FWD_CHAIN" || ks_rc=$?; }
-    [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT4" nat OUTPUT "$DNS_NAT_CHAIN" || ks_rc=$?; }
-    [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT4" mangle FORWARD "$MSS_CHAIN" || ks_rc=$?; }
-    if [[ "$ks_rc" -eq 0 && "${DOCKER_MODE,,}" != "off" ]]; then
-        _ensure_jump_pos1 "$IPT4" nat POSTROUTING "$MASQ_CHAIN" || ks_rc=$?
-    fi
-    if [[ "$ks_rc" -ne 0 ]]; then
-        trap - ERR
-        set +E
-        _on_killswitch_err "$LINENO" "$ks_rc"
-        exit 1
-    fi
-
-    # IPv6 fail-closed mirror (atomic restore when available)
-    if [[ -n "$IPT6" ]]; then
-        if [[ -n "$IPT6_RESTORE" ]]; then
-            _build_strict_v6_rules "$has_tailscale" | "$IPT6_RESTORE" --noflush -w 5 || ks_rc=$?
-        else
-            _apply_v6_rules_fallback "$has_tailscale" || ks_rc=$?
+    if [[ "$FW_MODE" == "nftables" ]]; then
+        _build_strict_nft_rules "$flush_bs" "$flush_cp" "$has_tailscale" | "$NFT_BIN" -f - || ks_rc=$?
+        if [[ "$ks_rc" -ne 0 ]]; then
+            trap - ERR
+            set +E
+            _on_killswitch_err "$LINENO" "$ks_rc"
+            exit 1
         fi
-        [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT6" filter OUTPUT "$OUT6_CHAIN" || ks_rc=$?; }
-        [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT6" filter FORWARD "$FWD6_CHAIN" || ks_rc=$?; }
-        if [[ "$ks_rc" -eq 0 && "$IPV6_MODE" == "tunnel" ]]; then
-            _ensure_jump_pos1 "$IPT6" mangle FORWARD "$MSS6_CHAIN" || ks_rc=$?
+    else
+        # CTL-05: Prefer atomic iptables-restore / ip6tables-restore --noflush -w 5.
+        # Explicit failure checks are mandatory because callers under `with_ctl_lock`
+        # invoke functions on the left side of `||`, which disables Bash `set -e`/ERR traps.
+        if [[ -n "$IPT4_RESTORE" ]]; then
+            _build_strict_v4_rules "$flush_bs" "$has_tailscale" "$flush_cp" | "$IPT4_RESTORE" --noflush -w 5 || ks_rc=$?
+        else
+            _apply_v4_rules_fallback "$flush_bs" "$has_tailscale" "$flush_cp" || ks_rc=$?
         fi
         if [[ "$ks_rc" -ne 0 ]]; then
             trap - ERR
             set +E
             _on_killswitch_err "$LINENO" "$ks_rc"
             exit 1
+        fi
+
+        # Insert-before-delete jumps at pos 1 (zero fail-open window)
+        _ensure_jump_pos1 "$IPT4" filter OUTPUT "$OUT_CHAIN" || ks_rc=$?
+        [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT4" filter FORWARD "$FWD_CHAIN" || ks_rc=$?; }
+        [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT4" nat OUTPUT "$DNS_NAT_CHAIN" || ks_rc=$?; }
+        [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT4" mangle FORWARD "$MSS_CHAIN" || ks_rc=$?; }
+        if [[ "$ks_rc" -eq 0 && "${DOCKER_MODE,,}" != "off" ]]; then
+            _ensure_jump_pos1 "$IPT4" nat POSTROUTING "$MASQ_CHAIN" || ks_rc=$?
+        fi
+        if [[ "$ks_rc" -ne 0 ]]; then
+            trap - ERR
+            set +E
+            _on_killswitch_err "$LINENO" "$ks_rc"
+            exit 1
+        fi
+
+        # IPv6 fail-closed mirror (atomic restore when available)
+        if [[ -n "$IPT6" ]]; then
+            if [[ -n "$IPT6_RESTORE" ]]; then
+                _build_strict_v6_rules "$has_tailscale" | "$IPT6_RESTORE" --noflush -w 5 || ks_rc=$?
+            else
+                _apply_v6_rules_fallback "$has_tailscale" || ks_rc=$?
+            fi
+            [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT6" filter OUTPUT "$OUT6_CHAIN" || ks_rc=$?; }
+            [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT6" filter FORWARD "$FWD6_CHAIN" || ks_rc=$?; }
+            if [[ "$ks_rc" -eq 0 && "$IPV6_MODE" == "tunnel" ]]; then
+                _ensure_jump_pos1 "$IPT6" mangle FORWARD "$MSS6_CHAIN" || ks_rc=$?
+            fi
+            if [[ "$ks_rc" -ne 0 ]]; then
+                trap - ERR
+                set +E
+                _on_killswitch_err "$LINENO" "$ks_rc"
+                exit 1
+            fi
         fi
     fi
 
@@ -1515,7 +1860,7 @@ apply_strict_rules() {
         done
     fi
 
-    dns_activate_tun "$TUN_IFACE" "1.1.1.1" || echo "[vpn-ctl] WARNING: dns_activate_tun returned non-zero for ${TUN_IFACE}." >&2
+    dns_activate_tun "$TUN_IFACE" "$(detect_primary_doh_ip)" || echo "[vpn-ctl] WARNING: dns_activate_tun returned non-zero for ${TUN_IFACE}." >&2
 
     trap - ERR
     set +E
@@ -1651,7 +1996,7 @@ cmd_init() {
                 write_file_atomic "${RUN_VPN_DIR}/state" "STARTING"
                 write_status_snapshot "strict" "STARTING" "" "false"
             fi
-            echo "[vpn-ctl] Host kill-switch initialized in STRICT mode (backend: ${IPT4})"
+            echo "[vpn-ctl] Host kill-switch initialized in STRICT mode (backend: $([[ "$FW_MODE" == "nftables" ]] && printf 'nftables (%s)' "$NFT_BIN" || printf '%s' "$IPT4"))"
             ;;
         fallback)
             clear_killswitch_rules
@@ -1714,7 +2059,10 @@ cmd_post_start() {
         _save_rp_filter_once
         sysctl -w "net.ipv4.conf.${TUN_IFACE}.rp_filter=2" >/dev/null 2>&1 || true
     fi
-    dns_activate_tun "$TUN_IFACE" "1.1.1.1" || true
+    dns_activate_tun "$TUN_IFACE" "$(detect_primary_doh_ip)" || true
+    if [[ "${VPN_SKIP_LOCALE_SYNC:-0}" != "1" ]]; then
+        uvpn_ctl locale-sync apply || true
+    fi
 }
 
 _stop_updater_timer() {
@@ -1731,6 +2079,7 @@ cmd_teardown() {
     write_status_snapshot "direct" "TEARDOWN" "" "false"
     _flush_conntrack
     clear_killswitch_rules
+    uvpn_ctl locale-sync revert || true
     echo "[vpn-ctl] Dedicated host-vpn firewall chains & DNS rules removed cleanly."
 }
 
@@ -1765,7 +2114,7 @@ cmd_strict() {
     if [[ "$(detect_init_backend)" != "systemd" ]]; then
         cmd_post_start || true
     fi
-    dns_activate_tun "$TUN_IFACE" "1.1.1.1" || true
+    dns_activate_tun "$TUN_IFACE" "$(detect_primary_doh_ip)" || true
     write_file_atomic "${RUN_VPN_DIR}/state" "UP"
     write_status_snapshot "strict" "UP" "" "true"
     notify_desktop_user "host-vpn: STRICT Mode Active" "Kill-switch armed; all host traffic routed via VPN." "normal" 6000
@@ -1845,6 +2194,7 @@ cmd_direct() {
     init_stop_singbox || true
     _flush_conntrack
     clear_killswitch_rules
+    uvpn_ctl locale-sync revert || true
     write_file_atomic "${RUN_VPN_DIR}/state" "DIRECT"
     write_status_snapshot "direct" "DIRECT" "" "false"
     notify_desktop_user \
@@ -1878,6 +2228,7 @@ cmd_stop() {
     init_stop_stack || init_stop_singbox || true
     _flush_conntrack
     clear_killswitch_rules
+    uvpn_ctl locale-sync revert || true
     write_file_atomic "${RUN_VPN_DIR}/mode" "direct"
     write_file_atomic "${RUN_VPN_DIR}/state" "DIRECT"
     write_status_snapshot "direct" "DIRECT" "" "false"
@@ -1915,7 +2266,7 @@ cmd_restart() {
         write_status_snapshot "strict" "UP" "" "true"
     elif [[ "$cur_mode" == "fallback" ]]; then
         ensure_fwmark_routing
-        dns_activate_tun "$TUN_IFACE" "1.1.1.1" || true
+        dns_activate_tun "$TUN_IFACE" "$(detect_primary_doh_ip)" || true
         write_status_snapshot "fallback" "FALLBACK" "" "true"
     else
         write_status_snapshot "$cur_mode" "PROXY_ONLY" "" "true"
@@ -2115,7 +2466,7 @@ _rollback_select_node() {
         flush_host_dns_cache
         init_restart_singbox || restart_rc=$?
         if [[ "$restart_rc" -eq 0 && "$(detect_init_backend)" != "systemd" ]]; then
-            cmd_post_start || true
+            VPN_SKIP_LOCALE_SYNC=1 cmd_post_start || true
         fi
     fi
 
@@ -2313,7 +2664,7 @@ cmd_select() {
         exit 1
     fi
     if [[ "$(detect_init_backend)" != "systemd" ]]; then
-        cmd_post_start || true
+        VPN_SKIP_LOCALE_SYNC=1 cmd_post_start || true
     fi
 
     if [[ "${VPN_CTL_SKIP_VERIFY:-0}" != "1" ]]; then
@@ -2344,6 +2695,7 @@ cmd_select() {
         fi
     fi
 
+    uvpn_ctl locale-sync apply || true
     local cur_mode_after
     cur_mode_after="$(read_state_file "${RUN_VPN_DIR}/mode" "strict")"
     local final_state="UP"
@@ -2409,8 +2761,19 @@ cmd_status() {
 
 _cleanup_bootstrap_on_error() {
     rm -f -- "$BOOTSTRAP_LOCK_FILE" 2>/dev/null || true
-    if [[ -n "$IPT4" ]]; then
+    if [[ "$FW_MODE" == "nftables" && -n "$NFT_BIN" ]]; then
+        "$NFT_BIN" flush chain inet "$NFT_TABLE" bootstrap 2>/dev/null || true
+    elif [[ -n "$IPT4" ]]; then
         "$IPT4" -w 5 -t filter -F "$BS_CHAIN" 2>/dev/null || true
+    fi
+}
+
+_cleanup_captive_portal_on_error() {
+    rm -f -- "$CAPTIVE_PORTAL_LOCK_FILE" 2>/dev/null || true
+    if [[ "$FW_MODE" == "nftables" && -n "$NFT_BIN" ]]; then
+        "$NFT_BIN" flush chain inet "$NFT_TABLE" captive_portal 2>/dev/null || true
+    elif [[ -n "$IPT4" ]]; then
+        "$IPT4" -w 5 -t filter -F "$CP_CHAIN" 2>/dev/null || true
     fi
 }
 
@@ -2488,7 +2851,17 @@ cmd_bootstrap_allow() {
     # NO hardcoded 1.1.1.1:53 / 8.8.8.8:53 / 1.1.1.1:443!
     # Strictly UID 0 -> resolved public IPs tcp/443 (plus tcp/80 ONLY when VPN_ALLOW_HTTP_SUB is truthy).
     local bs_rc=0
-    if [[ -n "$IPT4_RESTORE" ]]; then
+    if [[ "$FW_MODE" == "nftables" ]]; then
+        {
+            printf 'flush chain inet %s bootstrap\n' "$NFT_TABLE"
+            for ip_addr in "${valid_ips[@]}"; do
+                printf 'add rule inet %s bootstrap meta skuid 0 ip daddr %s tcp dport 443 accept\n' "$NFT_TABLE" "$ip_addr"
+                if [[ "$ALLOW_HTTP_SUB_BOOL" -eq 1 ]]; then
+                    printf 'add rule inet %s bootstrap meta skuid 0 ip daddr %s tcp dport 80 accept\n' "$NFT_TABLE" "$ip_addr"
+                fi
+            done
+        } | "$NFT_BIN" -f - || bs_rc=$?
+    elif [[ -n "$IPT4_RESTORE" ]]; then
         {
             printf '*filter\n:%s - [0:0]\n-F %s\n' "$BS_CHAIN" "$BS_CHAIN"
             for ip_addr in "${valid_ips[@]}"; do
@@ -2524,9 +2897,211 @@ cmd_bootstrap_allow() {
 cmd_bootstrap_revoke() {
     require_root "bootstrap-revoke"
     ensure_backend_or_fail
-    "$IPT4" -w 5 -t filter -F "$BS_CHAIN" 2>/dev/null || true
+    if [[ "$FW_MODE" == "nftables" ]]; then
+        "$NFT_BIN" flush chain inet "$NFT_TABLE" bootstrap 2>/dev/null || true
+    else
+        "$IPT4" -w 5 -t filter -F "$BS_CHAIN" 2>/dev/null || true
+    fi
     rm -f -- "$BOOTSTRAP_LOCK_FILE" 2>/dev/null || true
     echo "[vpn-ctl] Scoped bootstrap-allow revoked."
+}
+
+_nft_table_has_captive_portal() {
+    [[ -n "$NFT_BIN" ]] || return 1
+    "$NFT_BIN" list chain inet "$NFT_TABLE" captive_portal >/dev/null 2>&1 || return 1
+    local out_dump=""
+    out_dump="$("$NFT_BIN" list chain inet "$NFT_TABLE" output 2>/dev/null || true)"
+    [[ -n "$out_dump" ]] || return 1
+    # Verify all 6 IMDS REJECTs precede jump captive_portal, and jump captive_portal precedes :53 REJECT
+    awk '
+        function delta_braces(s,   tmp, o, c) {
+            tmp = s; o = gsub(/\{/, "{", tmp)
+            tmp = s; c = gsub(/\}/, "}", tmp)
+            return o - c
+        }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "" || line ~ /^#/) next
+            buf = (buf == "") ? line : (buf " " line)
+            depth += delta_braces(line)
+            if (depth <= 0) {
+                ln++
+                if (buf ~ /(reject|drop)/ && buf ~ /(^|[[:space:]])ip[[:space:]]+daddr[[:space:]]/) {
+                    for (i = 1; i <= 5; i++) {
+                        if (buf ~ ("(^|[^0-9.])" v4[i] "(/32)?([^0-9.]|$)")) {
+                            if (!(i in seen4)) seen4[i] = ln
+                        }
+                    }
+                }
+                if (buf ~ /(reject|drop)/ && buf ~ /(^|[[:space:]])ip6[[:space:]]+daddr[[:space:]]/ && buf ~ /(^|[^0-9a-fA-F:])fd00:ec2::254(\/128)?([^0-9a-fA-F:]|$)/) {
+                    if (!seen6) seen6 = ln
+                }
+                if (!cp_ln && buf ~ /jump[[:space:]]+captive_portal([[:space:]]|$|;)/) cp_ln = ln
+                if (!dns_ln && buf ~ /(reject|drop)/ && buf ~ /dport[[:space:]]+(\{[^}]*53[^}]*\}|53([[:space:]]|$|;))/) dns_ln = ln
+                buf = ""
+                depth = 0
+            }
+        }
+        BEGIN {
+            v4[1] = "169\\.254\\.169\\.254"
+            v4[2] = "169\\.254\\.170\\.2"
+            v4[3] = "169\\.254\\.169\\.250"
+            v4[4] = "169\\.254\\.169\\.253"
+            v4[5] = "100\\.100\\.100\\.200"
+        }
+        END {
+            if (!cp_ln || !dns_ln || cp_ln >= dns_ln || !seen6 || seen6 >= cp_ln) exit 1
+            for (i = 1; i <= 5; i++) {
+                if (!(i in seen4) || seen4[i] >= cp_ln) exit 1
+            }
+            exit 0
+        }
+    ' <<< "$out_dump"
+}
+
+_ipt_out_has_cp_jump_safe() {
+    [[ -n "$IPT4" ]] || return 1
+    local out_rules="" cp_line=0 dns_line=0 ln=0 line
+    out_rules="$("$IPT4" -w 5 -t filter -S "$OUT_CHAIN" 2>/dev/null || true)"
+    [[ -n "$out_rules" ]] || return 1
+    while IFS= read -r line; do
+        [[ "$line" == "-A ${OUT_CHAIN} "* ]] || continue
+        ln=$((ln + 1))
+        if [[ "$cp_line" -eq 0 && "$line" == *"-j ${CP_CHAIN}"* ]]; then
+            cp_line="$ln"
+        fi
+        if [[ "$dns_line" -eq 0 && "$line" == *"--dport 53"* && "$line" == *"-j REJECT"* ]]; then
+            dns_line="$ln"
+        fi
+    done <<< "$out_rules"
+    (( cp_line > 0 && dns_line > 0 && cp_line < dns_line ))
+}
+
+cmd_captive_portal() {
+    local raw_arg="${1:-$CAPTIVE_PORTAL_DEFAULT_TTL}"
+    if (( $# > 1 )); then
+        echo "[vpn-ctl] ERROR: Usage: vpn-ctl captive-portal [seconds|off|status]" >&2
+        exit 1
+    fi
+
+    if [[ "$raw_arg" == "status" ]]; then
+        if _is_captive_portal_lock_active; then
+            local raw="" pid="" ts="" ttl="" now="" rem=0
+            raw="$(tr -d '\r\n' < "$CAPTIVE_PORTAL_LOCK_FILE" 2>/dev/null || true)"
+            read -r pid ts ttl <<< "$raw"
+            now="$(date +%s)"
+            rem=$(( ttl - (now - ts) ))
+            echo "captive-portal: ACTIVE (remaining=${rem}s, ttl=${ttl}s, pid=${pid})"
+        else
+            echo "captive-portal: INACTIVE"
+        fi
+        return 0
+    fi
+
+    require_root "captive-portal"
+    ensure_backend_or_fail
+
+    if [[ "$raw_arg" == "off" ]]; then
+        if [[ "$FW_MODE" == "nftables" ]]; then
+            "$NFT_BIN" flush chain inet "$NFT_TABLE" captive_portal 2>/dev/null || true
+        else
+            "$IPT4" -w 5 -t filter -F "$CP_CHAIN" 2>/dev/null || true
+        fi
+        rm -f -- "$CAPTIVE_PORTAL_LOCK_FILE" 2>/dev/null || true
+        local cur_mode
+        cur_mode="$(read_state_file "${RUN_VPN_DIR}/mode" "strict")"
+        if [[ "$cur_mode" == "strict" ]]; then
+            apply_strict_rules
+            if is_truthy "${VPN_ADAPTER_DRY_RUN:-0}" || ( init_is_singbox_running && command -v ip >/dev/null 2>&1 && ip link show -- "$TUN_IFACE" >/dev/null 2>&1 ); then
+                write_file_atomic "${RUN_VPN_DIR}/state" "UP"
+                write_status_snapshot "strict" "UP" "" "true"
+            else
+                write_file_atomic "${RUN_VPN_DIR}/state" "DOWN_STRICT"
+                write_status_snapshot "strict" "DOWN_STRICT" "" "false"
+            fi
+        fi
+        notify_desktop_user \
+            "host-vpn: Captive Portal Window Closed" \
+            "Strict kill-switch rules restored; DNS and HTTP/HTTPS bypass revoked." \
+            "normal" 6000 || true
+        echo "[vpn-ctl] Captive portal window closed; strict kill-switch rules restored."
+        return 0
+    fi
+
+    if [[ ! "$raw_arg" =~ ^[0-9]+$ ]]; then
+        echo "[vpn-ctl] ERROR: Invalid captive-portal TTL '${raw_arg}' (expected 1..${CAPTIVE_PORTAL_MAX_TTL}, off, or status)." >&2
+        exit 1
+    fi
+    local ttl=$(( 10#$raw_arg ))
+    if (( ttl < 1 || ttl > CAPTIVE_PORTAL_MAX_TTL )); then
+        echo "[vpn-ctl] ERROR: Captive-portal TTL '${ttl}' out of range (must be 1..${CAPTIVE_PORTAL_MAX_TTL} seconds)." >&2
+        exit 1
+    fi
+
+    local cur_mode
+    cur_mode="$(read_state_file "${RUN_VPN_DIR}/mode" "strict")"
+    if [[ "$cur_mode" != "strict" ]]; then
+        echo "[vpn-ctl] NOTE: Captive portal helper is only needed in STRICT mode (current mode: ${cur_mode})."
+        return 0
+    fi
+
+    _reap_stale_captive_portal_lock
+
+    local _cp_armed=0
+    trap 'if [[ "$_cp_armed" -eq 0 ]]; then _cleanup_captive_portal_on_error; fi' EXIT
+    trap 'if [[ "$_cp_armed" -eq 0 ]]; then _cleanup_captive_portal_on_error; fi; exit 130' INT
+    trap 'if [[ "$_cp_armed" -eq 0 ]]; then _cleanup_captive_portal_on_error; fi; exit 143' TERM
+
+    _write_captive_portal_lock "${PPID:-$$}" "$ttl" || {
+        echo "[vpn-ctl] ERROR: Failed to write ${CAPTIVE_PORTAL_LOCK_FILE}." >&2
+        exit 1
+    }
+
+    local cp_rc=0
+    # Always re-apply the full atomic ruleset so IMDS ordering, captive_portal chain rules,
+    # and the temporary dns_nat/DEVINFRA_DNS_NAT :53 RETURN bypass stay strictly in sync.
+    if [[ "$FW_MODE" == "nftables" ]] && _nft_table_has_captive_portal; then
+        apply_strict_rules || cp_rc=$?
+    elif [[ "$FW_MODE" == "nftables" ]]; then
+        apply_strict_rules || cp_rc=$?
+    elif _ipt_out_has_cp_jump_safe; then
+        apply_strict_rules || cp_rc=$?
+    else
+        apply_strict_rules || cp_rc=$?
+    fi
+
+    if [[ "$cp_rc" -ne 0 ]]; then
+        echo "[vpn-ctl] ERROR: Failed to arm captive-portal rules (rc=${cp_rc})." >&2
+        exit 1
+    fi
+
+    _cp_armed=1
+    trap - EXIT INT TERM
+    write_file_atomic "${RUN_VPN_DIR}/state" "CAPTIVE_PORTAL"
+    write_status_snapshot "strict" "CAPTIVE_PORTAL" "" "false"
+    notify_desktop_user \
+        "host-vpn: Captive Portal Window Open (${ttl}s)" \
+        "Temporary DNS/HTTP/HTTPS Wi-Fi login allowed (IMDS stays blocked). Close early: sudo vpn-ctl captive-portal off" \
+        "normal" 12000 || true
+    echo "[vpn-ctl] Captive portal window armed for ${ttl}s (UDP/TCP 53, TCP 80/443; all 6 IMDS CIDRs remain blocked)."
+}
+
+cmd_locale_sync() {
+    local action="${1:-status}"
+    case "$action" in
+        apply|revert)
+            require_root "locale-sync"
+            ;;
+        status)
+            ;;
+        *)
+            echo "[vpn-ctl] ERROR: Usage: vpn-ctl locale-sync [apply|revert|status]" >&2
+            exit 1
+            ;;
+    esac
+    uvpn_ctl locale-sync "$@"
 }
 
 cmd_diag() {
@@ -2780,6 +3355,10 @@ Administrative commands (sudo):
   export-sfa <path.json>      Export Android sing-box (SFA) compatible config
   bootstrap-allow <host>      Temporarily allow UID 0 HTTPS to subscription host
   bootstrap-revoke            Revoke temporary bootstrap rule
+  captive-portal [sec|off|status]
+                              Temporarily allow Wi-Fi captive-portal auth (default 180s, max 600s)
+  locale-sync [apply|revert|status]
+                              Sync/revert host timezone (and optional locale) to tunnel exit GeoIP
 EOF
 }
 
@@ -2863,6 +3442,14 @@ case "$CMD" in
     export-uris)      cmd_export_uris "$@" ;;
     bootstrap-allow)  with_fw_bootstrap_lock cmd_bootstrap_allow "$@" ;;
     bootstrap-revoke) with_fw_bootstrap_lock cmd_bootstrap_revoke "$@" ;;
+    captive-portal)
+        if [[ "${1:-}" == "status" ]]; then
+            cmd_captive_portal "$@"
+        else
+            with_ctl_lock cmd_captive_portal "$@"
+        fi
+        ;;
+    locale-sync)      cmd_locale_sync "$@" ;;
     diag)             cmd_diag "$@" ;;
     logs)             cmd_logs "$@" ;;
     export-sfa)       cmd_export_sfa "$@" ;;

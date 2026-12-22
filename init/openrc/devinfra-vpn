@@ -1,0 +1,22 @@
+#!/sbin/openrc-run
+
+name="devinfra-vpn"
+description="devinfra-vpn — Native Linux Host VPN Stack"
+
+depend() {
+    need devinfra-vpn-killswitch devinfra-sing-box devinfra-vpn-watchdog devinfra-vpn-status
+}
+
+start() {
+    return 0
+}
+
+stop() {
+    # Stop runtime daemons while keeping devinfra-vpn-killswitch armed (fail-closed).
+    if command -v rc-service >/dev/null 2>&1; then
+        for _svc in devinfra-vpn-watchdog devinfra-vpn-status devinfra-sing-box; do
+            rc-service --ifstarted --nodeps "$_svc" stop >/dev/null 2>&1 || true
+        done
+    fi
+    return 0
+}

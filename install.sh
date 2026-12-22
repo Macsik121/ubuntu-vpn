@@ -32,9 +32,23 @@ STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
 RUN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
 LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
 SYSTEMD_DIR="${HOST_VPN_SYSTEMD_DIR:-/etc/systemd/system}"
+OPENRC_DIR="${HOST_VPN_OPENRC_DIR:-/etc/init.d}"
+RUNIT_DIR="${HOST_VPN_RUNIT_DIR:-/etc/sv}"
+if [[ -z "${HOST_VPN_RUNIT_SV_DIR:-}" && ! -d /var/service && -d /etc/service ]]; then
+    RUNIT_SV_DIR="/etc/service"
+else
+    RUNIT_SV_DIR="${HOST_VPN_RUNIT_SV_DIR:-/var/service}"
+fi
+RUNIT_BOOT_DIR="${HOST_VPN_RUNIT_BOOT_DIR:-/etc/runit/core-services}"
+SUPERVISOR_DIR="${HOST_VPN_SUPERVISOR_DIR:-/etc/supervisor/conf.d}"
 POLKIT_DIR="${HOST_VPN_POLKIT_DIR:-/usr/share/polkit-1/actions}"
 NM_HOOK_DIR="${HOST_VPN_NM_HOOK_DIR:-/etc/NetworkManager/dispatcher.d}"
 SLEEP_HOOK_DIR="${HOST_VPN_SLEEP_HOOK_DIR:-/usr/lib/systemd/system-sleep}"
+if [[ -z "${HOST_VPN_ELOGIND_HOOK_DIR:-}" && ! -d /usr/lib/elogind/system-sleep && -d /lib/elogind/system-sleep ]]; then
+    ELOGIND_HOOK_DIR="/lib/elogind/system-sleep"
+else
+    ELOGIND_HOOK_DIR="${HOST_VPN_ELOGIND_HOOK_DIR:-/usr/lib/elogind/system-sleep}"
+fi
 
 SYSTEMD_UNITS=(
     devinfra-vpn.target
@@ -45,6 +59,18 @@ SYSTEMD_UNITS=(
     devinfra-vpn-updater.timer
     devinfra-vpn-watchdog.service
     devinfra-vpn-status.service
+)
+OPENRC_SERVICES=(
+    devinfra-vpn-killswitch
+    devinfra-sing-box
+    devinfra-vpn-watchdog
+    devinfra-vpn-status
+    devinfra-vpn
+)
+RUNIT_SERVICES=(
+    devinfra-sing-box
+    devinfra-vpn-watchdog
+    devinfra-vpn-status
 )
 
 DRY_RUN=0
@@ -83,9 +109,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Validate path overrides contain no newlines or control characters (safe templating)
-for _p in "$ETC_DIR" "$LIB_DIR" "$BIN_DIR" "$STATE_DIR" "$RUN_DIR" "$LOG_DIR" "$SYSTEMD_DIR" "$POLKIT_DIR" "$NM_HOOK_DIR" "$SLEEP_HOOK_DIR"; do
-    if [[ "$_p" != /* || "$_p" == *$'\n'* || "$_p" == *$'\r'* ]]; then
-        echo "[install] ERROR: Invalid installation path override (must be single-line absolute path)." >&2
+for _p in "$ETC_DIR" "$LIB_DIR" "$BIN_DIR" "$STATE_DIR" "$RUN_DIR" "$LOG_DIR" \
+    "$SYSTEMD_DIR" "$OPENRC_DIR" "$RUNIT_DIR" "$RUNIT_SV_DIR" "$RUNIT_BOOT_DIR" \
+    "$SUPERVISOR_DIR" "$POLKIT_DIR" "$NM_HOOK_DIR" "$SLEEP_HOOK_DIR" "$ELOGIND_HOOK_DIR"; do
+    if [[ "$_p" != /* || "$_p" == "/" || "$_p" == *$'\n'* || "$_p" == *$'\r'* ]]; then
+        echo "[install] ERROR: Invalid installation path override (must be single-line absolute non-root path)." >&2
         exit 1
     fi
 done
@@ -136,14 +164,16 @@ if [[ ! -c /dev/net/tun ]]; then
     echo "[preflight] WARNING: /dev/net/tun device not found; kernel TUN module (modprobe tun) is required." >&2
 fi
 
-# D3 honest preflight guards: reject unsupported nftables-only, missing matching ip6tables*, and non-systemd hosts
+# Stage 3 preflight guards: support iptables-nft/iptables-legacy/iptables + native nftables, and systemd/openrc/runit/supervisor
 case "$FW_BACKEND" in
-    nftables|nftables-only)
-        echo "[preflight] ERROR: nftables-only backend is not yet supported (planned for Stage 3). Install iptables-nft or iptables-legacy with matching ip6tables*." >&2
-        [[ "$DRY_RUN" -eq 0 ]] && exit 1
+    nftables|nftables-only|nft)
+        if ! command -v "${VPN_NFT_BIN:-nft}" >/dev/null 2>&1; then
+            echo "[preflight] ERROR: Firewall backend '${FW_BACKEND}' selected, but 'nft' binary not found." >&2
+            [[ "$DRY_RUN" -eq 0 ]] && exit 1
+        fi
         ;;
     none)
-        echo "[preflight] ERROR: Neither iptables-nft nor iptables-legacy found." >&2
+        echo "[preflight] ERROR: Neither iptables-nft, iptables-legacy, nor nft found." >&2
         [[ "$DRY_RUN" -eq 0 ]] && exit 1
         ;;
     *iptables-nft|*iptables-legacy|*iptables)
@@ -159,19 +189,23 @@ case "$FW_BACKEND" in
         fi
         ;;
     *)
-        echo "[preflight] ERROR: Unsupported firewall backend '${FW_BACKEND}' (Stage 2 supports iptables-nft/iptables-legacy/iptables; nftables planned for Stage 3)." >&2
+        echo "[preflight] ERROR: Unsupported firewall backend '${FW_BACKEND}' (supported: iptables-nft, iptables-legacy, iptables, nftables, nftables-only, nft)." >&2
         [[ "$DRY_RUN" -eq 0 ]] && exit 1
         ;;
 esac
 
-if [[ "$INIT_BACKEND" != "systemd" ]]; then
-    if [[ "$DRY_RUN" -eq 0 && "$ALLOW_STAGE_NONROOT" -ne 1 ]]; then
-        echo "[preflight] ERROR: Init backend '${INIT_BACKEND}' is not yet supported (non-systemd templates planned for Stage 3; systemd is currently required)." >&2
-        exit 1
-    elif [[ "$ALLOW_STAGE_NONROOT" -ne 1 ]]; then
-        echo "[preflight] WARNING: Non-systemd init ('${INIT_BACKEND}') is not yet supported until Stage 3." >&2
-    fi
-fi
+case "$INIT_BACKEND" in
+    systemd|openrc|runit|supervisor)
+        ;;
+    *)
+        if [[ "$DRY_RUN" -eq 0 && "$ALLOW_STAGE_NONROOT" -ne 1 ]]; then
+            echo "[preflight] ERROR: Init backend '${INIT_BACKEND}' is not supported (supported: systemd, openrc, runit, supervisor)." >&2
+            exit 1
+        elif [[ "$ALLOW_STAGE_NONROOT" -ne 1 ]]; then
+            echo "[preflight] WARNING: Init backend '${INIT_BACKEND}' is not supported (supported: systemd, openrc, runit, supervisor)." >&2
+        fi
+        ;;
+esac
 
 for cmd in python3 curl ip sha256sum; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -202,8 +236,14 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  - config template    -> ${ETC_DIR}/vpn.env (0600 root:root)"
     echo "  - log isolation      -> ${LOG_DIR}/sing-box.log (0640 root:vpnstatus, no systemd-journal)"
     echo "  - Polkit policy      -> ${POLKIT_DIR}/io.devinfra.vpn.policy (templated exec.path)"
-    echo "  - systemd units      -> ${SYSTEMD_DIR}/devinfra-vpn* (init=${INIT_BACKEND})"
-    echo "  - roaming/sleep hooks-> ${NM_HOOK_DIR} & ${SLEEP_HOOK_DIR}"
+    case "$INIT_BACKEND" in
+        systemd)    echo "  - systemd units      -> ${SYSTEMD_DIR}/devinfra-vpn* (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
+        openrc)     echo "  - OpenRC services    -> ${OPENRC_DIR}/devinfra-* (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
+        runit)      echo "  - runit services     -> ${RUNIT_DIR}/devinfra-* + ${RUNIT_BOOT_DIR}/devinfra-vpn-killswitch.sh (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
+        supervisor) echo "  - supervisor config  -> ${SUPERVISOR_DIR}/devinfra-vpn.conf (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
+        *)          echo "  - init templates     -> none (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
+    esac
+    echo "  - roaming/sleep hooks-> ${NM_HOOK_DIR} & ${SLEEP_HOOK_DIR}$([[ -d "$ELOGIND_HOOK_DIR" ]] && printf ' & %s' "$ELOGIND_HOOK_DIR")"
     exit 0
 fi
 
@@ -291,6 +331,7 @@ STATE_BACKUP_FILES=(
     ip_reputation_cache.json
     hwid
     nodes.uris.txt
+    locale_sync.orig.json
 )
 ETC_BACKUP_FILES=(
     vpn.env
@@ -358,6 +399,15 @@ fi
 for _u in "${SYSTEMD_UNITS[@]}"; do
     [[ -e "${SYSTEMD_DIR}/${_u}" ]] && _NEED_BACKUP=1
 done
+for _svc in "${OPENRC_SERVICES[@]}"; do
+    [[ -e "${OPENRC_DIR}/${_svc}" ]] && _NEED_BACKUP=1
+done
+for _svc in "${RUNIT_SERVICES[@]}"; do
+    [[ -e "${RUNIT_DIR}/${_svc}/run" || -e "${RUNIT_SV_DIR}/${_svc}" || -L "${RUNIT_SV_DIR}/${_svc}" ]] && _NEED_BACKUP=1
+done
+[[ -e "${RUNIT_BOOT_DIR}/devinfra-vpn-killswitch.sh" ]] && _NEED_BACKUP=1
+[[ -e "${SUPERVISOR_DIR}/devinfra-vpn.conf" ]] && _NEED_BACKUP=1
+[[ -e "${ELOGIND_HOOK_DIR}/devinfra-vpn-sleep" ]] && _NEED_BACKUP=1
 
 if [[ "$_NEED_BACKUP" -eq 1 ]]; then
     UPGRADE_BACKUP_DIR="$(mktemp -d "${STATE_DIR}/.upgrade-backup.XXXXXX")"
@@ -381,9 +431,19 @@ if [[ "$_NEED_BACKUP" -eq 1 ]]; then
     _backup_one_file "${POLKIT_DIR}/io.devinfra.vpn.policy" "polkit/io.devinfra.vpn.policy"
     _backup_one_file "${NM_HOOK_DIR}/90-devinfra-vpn" "hooks/90-devinfra-vpn"
     _backup_one_file "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep" "hooks/devinfra-vpn-sleep"
+    _backup_one_file "${ELOGIND_HOOK_DIR}/devinfra-vpn-sleep" "hooks/elogind-devinfra-vpn-sleep"
     for _u in "${SYSTEMD_UNITS[@]}"; do
         _backup_one_file "${SYSTEMD_DIR}/${_u}" "systemd/${_u}"
     done
+    for _svc in "${OPENRC_SERVICES[@]}"; do
+        _backup_one_file "${OPENRC_DIR}/${_svc}" "openrc/${_svc}"
+    done
+    for _svc in "${RUNIT_SERVICES[@]}"; do
+        _backup_one_file "${RUNIT_DIR}/${_svc}/run" "runit/${_svc}/run"
+        _backup_one_file "${RUNIT_SV_DIR}/${_svc}" "runit-sv/${_svc}"
+    done
+    _backup_one_file "${RUNIT_BOOT_DIR}/devinfra-vpn-killswitch.sh" "runit-boot/devinfra-vpn-killswitch.sh"
+    _backup_one_file "${SUPERVISOR_DIR}/devinfra-vpn.conf" "supervisor/devinfra-vpn.conf"
 fi
 
 # Helper: atomic XML/path-templated file installation via Python literal replacement (no sed injection)
@@ -611,6 +671,9 @@ if [[ -d "$(dirname "$SLEEP_HOOK_DIR")" ]]; then
     install -d -m 0755 "$SLEEP_HOOK_DIR"
     install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/hooks/devinfra-vpn-sleep" "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep"
 fi
+if [[ -d "$ELOGIND_HOOK_DIR" ]]; then
+    install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/hooks/devinfra-vpn-sleep" "${ELOGIND_HOOK_DIR}/devinfra-vpn-sleep"
+fi
 
 # 9. Post-upgrade validation gate (`vpn-ctl sync-config` / `init` + `sing-box check -c`) before committing upgrade
 VPN_CTL_ALLOW_NONROOT_TEST="${ALLOW_STAGE_NONROOT}" \
@@ -640,19 +703,66 @@ if [[ "${VPN_INSTALL_VERIFY_INIT:-0}" == "1" ]] || [[ "$(id -u)" -eq 0 && "$NO_E
         "${LIB_DIR}/vpn-ctl.sh" init
 fi
 
-# 10. Install (with atomically templated FHS paths) & optionally enable systemd units (OPS-15)
-if [[ "$INIT_BACKEND" == "systemd" && -d "$SYSTEMD_DIR" ]]; then
-    for unit in "${SYSTEMD_UNITS[@]}"; do
-        install_templated_file "${SCRIPT_DIR}/systemd/${unit}" "${SYSTEMD_DIR}/${unit}" 0644 0
-    done
-    systemctl daemon-reload
-    if [[ "$NO_ENABLE" -eq 0 ]]; then
-        systemctl enable devinfra-vpn.target devinfra-vpn-killswitch.service devinfra-vpn-updater.timer
-        echo "[install] Enabled systemd autostart (devinfra-vpn.target + Before=network-pre.target kill-switch)."
-    fi
-else
-    echo "[install] Staging/non-systemd mode (${INIT_BACKEND}); systemd unit templates left in ${SCRIPT_DIR}/systemd/."
-fi
+# 10. Install (with atomically templated FHS paths) & optionally enable init templates (systemd/openrc/runit/supervisor)
+case "$INIT_BACKEND" in
+    systemd)
+        if [[ -d "$SYSTEMD_DIR" ]]; then
+            for unit in "${SYSTEMD_UNITS[@]}"; do
+                install_templated_file "${SCRIPT_DIR}/systemd/${unit}" "${SYSTEMD_DIR}/${unit}" 0644 0
+            done
+            systemctl daemon-reload
+            if [[ "$NO_ENABLE" -eq 0 ]]; then
+                systemctl enable devinfra-vpn.target devinfra-vpn-killswitch.service devinfra-vpn-updater.timer
+                echo "[install] Enabled systemd autostart (devinfra-vpn.target + Before=network-pre.target kill-switch)."
+            fi
+        fi
+        ;;
+    openrc)
+        if [[ -d "$OPENRC_DIR" ]]; then
+            for svc in "${OPENRC_SERVICES[@]}"; do
+                install_templated_file "${SCRIPT_DIR}/init/openrc/${svc}" "${OPENRC_DIR}/${svc}" 0755 0
+            done
+            if [[ "$NO_ENABLE" -eq 0 && "$(id -u)" -eq 0 ]] && command -v rc-update >/dev/null 2>&1; then
+                rc-update add devinfra-vpn-killswitch boot || true
+                rc-update add devinfra-sing-box default || true
+                rc-update add devinfra-vpn-watchdog default || true
+                rc-update add devinfra-vpn-status default || true
+                rc-update add devinfra-vpn default || true
+                echo "[install] Enabled OpenRC autostart (devinfra-vpn-killswitch in boot; VPN stack in default)."
+            fi
+        fi
+        ;;
+    runit)
+        if [[ -d "$RUNIT_DIR" ]]; then
+            for svc in "${RUNIT_SERVICES[@]}"; do
+                install -d -m 0755 "${OWNER_ARGS[@]}" "${RUNIT_DIR}/${svc}"
+                install_templated_file "${SCRIPT_DIR}/init/runit/${svc}/run" "${RUNIT_DIR}/${svc}/run" 0755 0
+            done
+        fi
+        if [[ -d "$RUNIT_BOOT_DIR" ]]; then
+            install_templated_file "${SCRIPT_DIR}/init/runit/devinfra-vpn-killswitch.sh" "${RUNIT_BOOT_DIR}/devinfra-vpn-killswitch.sh" 0755 0
+        fi
+        if [[ "$NO_ENABLE" -eq 0 && -d "$RUNIT_DIR" && -d "$RUNIT_SV_DIR" ]]; then
+            for svc in "${RUNIT_SERVICES[@]}"; do
+                ln -sfn "${RUNIT_DIR}/${svc}" "${RUNIT_SV_DIR}/${svc}"
+            done
+            echo "[install] Enabled runit services in ${RUNIT_SV_DIR}."
+        fi
+        ;;
+    supervisor)
+        if [[ -d "$SUPERVISOR_DIR" ]]; then
+            install_templated_file "${SCRIPT_DIR}/init/supervisor/devinfra-vpn.conf" "${SUPERVISOR_DIR}/devinfra-vpn.conf" 0644 0
+            if [[ "$NO_ENABLE" -eq 0 && "$(id -u)" -eq 0 ]] && command -v supervisorctl >/dev/null 2>&1; then
+                supervisorctl reread || true
+                supervisorctl update || true
+                echo "[install] Reloaded Supervisor configuration (devinfra-vpn group)."
+            fi
+        fi
+        ;;
+    *)
+        echo "[install] Staging/no-init mode (${INIT_BACKEND}); init templates left in ${SCRIPT_DIR}/systemd/ and ${SCRIPT_DIR}/init/."
+        ;;
+esac
 
 UPGRADE_COMMITTED=1
 

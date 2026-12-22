@@ -76,6 +76,11 @@ DEFAULT_PROBE_URLS: Tuple[str, ...] = (
     "https://www.gstatic.com/generate_204",
     "https://cp.cloudflare.com/generate_204",
 )
+DEFAULT_GEOIP_API_URL = "https://ipinfo.io/json"
+FALLBACK_GEOIP_API_URL = "https://api.ipapi.is/"
+DEFAULT_SYNC_TIMEZONE = "1"
+DEFAULT_SYNC_LOCALE = "0"
+DEFAULT_TUN_AUTO_REDIRECT = "0"
 DEFAULT_DEVICE_MODEL = "Linux-Desktop"
 
 # Strict env allowlist matching adapters.sh `_is_allowed_vpn_env_key` (OPS-04, CTL-12, ADP-11)
@@ -94,6 +99,7 @@ ALLOWED_VPN_ENV_KEYS = frozenset(
         "VPN_TUN_STACK",
         "VPN_TUN_IFACE",
         "VPN_TUN_ADDRESS",
+        "VPN_TUN_AUTO_REDIRECT",
         "VPN_MTU",
         "VPN_ALLOW_LAN",
         "VPN_LAN_ALLOW_CIDRS",
@@ -138,6 +144,9 @@ ALLOWED_VPN_ENV_KEYS = frozenset(
         "VPN_WATCHDOG_NOTIFY_INTERVAL",
         "VPN_MAX_CACHE_DB_BYTES",
         "VPN_CTL_LOCK_TIMEOUT",
+        "VPN_SYNC_TIMEZONE",
+        "VPN_SYNC_LOCALE",
+        "VPN_GEOIP_API_URL",
     }
 )
 _DISALLOWED_ENV_SUFFIXES = ("_TEST", "_SKIP_VERIFY", "_DRY_RUN")
@@ -391,6 +400,56 @@ def is_truthy(val: Any) -> bool:
     if isinstance(val, (int, float)):
         return val != 0
     return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def is_ip_literal(host: str) -> bool:
+    """Return True if host is a literal IPv4 or IPv6 address (including bracketed IPv6)."""
+    cand = (host or "").strip()
+    if not cand:
+        return False
+    if cand.startswith("[") and cand.endswith("]"):
+        cand = cand[1:-1]
+    if not cand:
+        return False
+    try:
+        ipaddress.ip_address(cand)
+        return True
+    except ValueError:
+        return False
+
+
+def get_sync_timezone(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return whether GeoIP timezone synchronization is enabled (default True)."""
+    env_map = os.environ if env is None else env
+    raw = env_map.get("VPN_SYNC_TIMEZONE")
+    if raw is None or str(raw).strip() == "":
+        return is_truthy(DEFAULT_SYNC_TIMEZONE)
+    return is_truthy(raw)
+
+
+def get_sync_locale(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return whether GeoIP locale synchronization is enabled (default False)."""
+    env_map = os.environ if env is None else env
+    raw = env_map.get("VPN_SYNC_LOCALE")
+    if raw is None or str(raw).strip() == "":
+        return is_truthy(DEFAULT_SYNC_LOCALE)
+    return is_truthy(raw)
+
+
+def get_tun_auto_redirect(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return whether opt-in sing-box tun-in.auto_redirect is enabled (default False)."""
+    env_map = os.environ if env is None else env
+    raw = env_map.get("VPN_TUN_AUTO_REDIRECT")
+    if raw is None or str(raw).strip() == "":
+        return is_truthy(DEFAULT_TUN_AUTO_REDIRECT)
+    return is_truthy(raw)
+
+
+def get_geoip_api_url(env: Optional[Mapping[str, str]] = None) -> str:
+    """Return configured VPN_GEOIP_API_URL or DEFAULT_GEOIP_API_URL when unset/empty."""
+    env_map = os.environ if env is None else env
+    raw = str(env_map.get("VPN_GEOIP_API_URL") or "").strip()
+    return raw or DEFAULT_GEOIP_API_URL
 
 
 def safe_port(raw: Optional[str], default: int) -> int:
@@ -767,9 +826,7 @@ def parse_upstream_proxy(raw_url: str) -> Optional[Dict[str, Any]]:
         "routing_mark": DEFAULT_FWMARK,
     }
     # ST-4: attach domain_resolver when upstream proxy server is a hostname (e.g. proxy.corp.local)
-    try:
-        ipaddress.ip_address(host.strip("[]"))
-    except ValueError:
+    if not is_ip_literal(host):
         ob["domain_resolver"] = "dns-direct"
     if parsed.username:
         ob["username"] = urllib.parse.unquote(parsed.username)
