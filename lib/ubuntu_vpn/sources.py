@@ -38,7 +38,7 @@ from ubuntu_vpn.fetcher import (
     normalize_subscription_url,
 )
 from ubuntu_vpn.catalog import compute_node_id
-from ubuntu_vpn.locking import LockTimeoutError, acquire_metrics_lock
+from ubuntu_vpn.locking import LockTimeoutError, acquire_metrics_lock, normalize_bootstrap_hosts
 from ubuntu_vpn.parsers import _assign_unique_tags, parse_subscription_payload
 from ubuntu_vpn.redaction import redact_url
 
@@ -71,14 +71,17 @@ def sanitize_source_name(raw: str, fallback: str) -> str:
 
 
 def _check_secure_conf_file(path: str) -> bool:
-    """Reject group/world-writable or non-root-owned subscriptions.conf files."""
+    """Reject symlinks, non-regular files, non-0600 permissions, or non-root-owned subscriptions.conf (V3-NEW-12)."""
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
     except OSError:
         return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        log(f"Refusing to load {path}: must be a regular non-symlink file")
+        return False
     mode = stat.S_IMODE(st.st_mode)
-    if (mode & 0o022) != 0:
-        log(f"Refusing to load {path}: insecure permissions {oct(mode)} (must not be group/world writable)")
+    if (mode & 0o077) != 0:
+        log(f"Refusing to load {path}: insecure permissions {oct(mode)} (must be 0600)")
         return False
     if os.geteuid() == 0 and st.st_uid != 0:
         log(f"Refusing to load {path}: owner UID={st.st_uid} (must be root/0)")
@@ -88,6 +91,11 @@ def _check_secure_conf_file(path: str) -> bool:
 
 def _normalize_hwid_option(raw_val: str, profile: str) -> str:
     low = (raw_val or "").strip().lower()
+    # Red Line #5 / V3-NEW-01: NEVER allow HWID on nekobox profile even when hwid=on is requested
+    if profile == "nekobox":
+        if low in {"on", "1", "true", "yes"}:
+            log("WARNING: Ignoring hwid=on for profile=nekobox (HWID isolation Red Line #5)")
+        return "off"
     if low in {"on", "1", "true", "yes"}:
         return "on"
     if low in {"off", "0", "false", "no"}:
@@ -96,7 +104,7 @@ def _normalize_hwid_option(raw_val: str, profile: str) -> str:
         return "auto"
     if profile == "happ":
         return "on"
-    if profile in {"nekobox", "singbox", "xray"}:
+    if profile in {"singbox", "xray"}:
         return "off"
     return "auto"
 
@@ -174,7 +182,7 @@ def load_configured_sources(
 
     global_allow_insecure = is_truthy(env_map.get("VPN_ALLOW_INSECURE", "0"))
     global_pinned_compat = is_truthy(env_map.get("VPN_ALLOW_PINNED_TLS_COMPAT", "1"))
-    global_send_hwid = is_truthy(env_map.get("VPN_SUB_SEND_HWID", "1"))
+    raw_hwid_env = str(env_map.get("VPN_SUB_SEND_HWID") or "auto").strip().lower()
     global_ua = str(env_map.get("VPN_SUB_USER_AGENT") or "").strip()
 
     collected: List[SubscriptionSource] = []
@@ -184,7 +192,7 @@ def load_configured_sources(
 
     # 1. /etc/devinfra-vpn/subscriptions.conf
     conf_path = os.path.join(base_etc, SOURCES_CONF_FILENAME)
-    if os.path.isfile(conf_path):
+    if os.path.lexists(conf_path):
         has_multi_registry = True
         if _check_secure_conf_file(conf_path):
             try:
@@ -294,8 +302,17 @@ def load_configured_sources(
             norm_legacy = ""
         if norm_legacy and norm_legacy not in seen_urls:
             is_only_legacy = not has_multi_registry and len(collected) == 0
+            # V3-NEW-01: happ:// goes straight to hwid=on; plain https:// uses 2-step hwid=auto
             prof = "happ" if is_happ_link else "auto"
-            hwid_mode = ("on" if global_send_hwid else "off") if is_only_legacy else _normalize_hwid_option("", prof)
+            if is_only_legacy:
+                if raw_hwid_env in {"0", "off", "false", "no"}:
+                    hwid_mode = "off"
+                elif is_happ_link:
+                    hwid_mode = "on"
+                else:
+                    hwid_mode = "auto"
+            else:
+                hwid_mode = _normalize_hwid_option("", prof)
             name = _dedup_name("happ" if is_happ_link else "default", used_names)
             seen_urls.add(norm_legacy)
             collected.append(
@@ -330,25 +347,29 @@ def load_sources_state(state_dir: Optional[str] = None) -> Dict[str, Dict[str, A
     return {}
 
 
+def _save_sources_state_unlocked(
+    sources_meta: Dict[str, Dict[str, Any]],
+    state_dir: Optional[str] = None,
+) -> None:
+    base_state = state_dir or STATE_DIR
+    os.makedirs(base_state, exist_ok=True)
+    path = os.path.join(base_state, SOURCES_STATE_FILENAME)
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        "sources": sources_meta,
+    }
+    write_secure_json(path, payload)
+
+
 def save_sources_state(
     sources_meta: Dict[str, Dict[str, Any]],
     state_dir: Optional[str] = None,
 ) -> None:
     """Atomically persist per-source (UA, format) cache (0600, schema_version=1)."""
-    base_state = state_dir or STATE_DIR
     try:
         with acquire_metrics_lock(run_dir=RUN_VPN_DIR, timeout=10.0):
-            os.makedirs(base_state, exist_ok=True)
-            path = os.path.join(base_state, SOURCES_STATE_FILENAME)
-            tmp = f"{path}.tmp.{os.getpid()}"
-            payload = {
-                "schema_version": SCHEMA_VERSION,
-                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
-                "sources": sources_meta,
-            }
-            write_secure_json(tmp, payload)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
+            _save_sources_state_unlocked(sources_meta, state_dir=state_dir)
     except (OSError, LockTimeoutError):
         pass
 
@@ -369,25 +390,29 @@ def load_sources_cache(state_dir: Optional[str] = None) -> Dict[str, Dict[str, A
     return {}
 
 
+def _save_sources_cache_unlocked(
+    cache_by_source: Dict[str, Dict[str, Any]],
+    state_dir: Optional[str] = None,
+) -> None:
+    base_state = state_dir or STATE_DIR
+    os.makedirs(base_state, exist_ok=True)
+    path = os.path.join(base_state, SOURCES_CACHE_FILENAME)
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        "sources": cache_by_source,
+    }
+    write_secure_json(path, payload)
+
+
 def save_sources_cache(
     cache_by_source: Dict[str, Dict[str, Any]],
     state_dir: Optional[str] = None,
 ) -> None:
     """Atomically persist per-source last-good nodes fallback cache (0600, schema_version=1)."""
-    base_state = state_dir or STATE_DIR
     try:
         with acquire_metrics_lock(run_dir=RUN_VPN_DIR, timeout=10.0):
-            os.makedirs(base_state, exist_ok=True)
-            path = os.path.join(base_state, SOURCES_CACHE_FILENAME)
-            tmp = f"{path}.tmp.{os.getpid()}"
-            payload = {
-                "schema_version": SCHEMA_VERSION,
-                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
-                "sources": cache_by_source,
-            }
-            write_secure_json(tmp, payload)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
+            _save_sources_cache_unlocked(cache_by_source, state_dir=state_dir)
     except (OSError, LockTimeoutError):
         pass
 
@@ -404,11 +429,11 @@ PROFILE_USER_AGENTS: Dict[str, Tuple[str, ...]] = {
 
 def source_sends_hwid_initially(source: SubscriptionSource) -> bool:
     """
-    Red Line #5: x-hwid / x-device-* headers are sent initially ONLY when `hwid == "on"`
-    or `profile == "happ"`. NEVER sent to `nekobox`, `singbox`, `xray` (with `hwid != "on"`),
-    or untrusted `auto` sources on first contact.
+    Red Line #5 / V3-NEW-01: x-hwid / x-device-* headers are sent initially ONLY when
+    `profile == "happ"` or (`hwid == "on"` and `profile != "nekobox"`). NEVER sent to
+    `nekobox` (even if hwid=on), `singbox`/`xray` (with hwid!=on), or `auto` on step 1.
     """
-    if source.hwid == "off":
+    if source.profile == "nekobox" or source.hwid == "off":
         return False
     if source.hwid == "on" or source.profile == "happ":
         return True
@@ -416,7 +441,9 @@ def source_sends_hwid_initially(source: SubscriptionSource) -> bool:
 
 
 def source_allows_hwid_upgrade(source: SubscriptionSource) -> bool:
-    """Allow HWID retry ONLY for `profile=auto` with `hwid=auto` after an explicit Happ challenge."""
+    """Allow 2-step HWID retry ONLY for `profile=auto` with `hwid=auto` (never `nekobox`)."""
+    if source.profile == "nekobox":
+        return False
     return source.profile == "auto" and source.hwid == "auto"
 
 
@@ -468,6 +495,9 @@ def _response_signals_happ_hwid_challenge(
     return False
 
 
+_ORIG_FETCH_SUBSCRIPTION_WITH_META = fetch_subscription_with_meta
+
+
 def _default_fetch_adapter(
     url: str,
     *,
@@ -475,6 +505,7 @@ def _default_fetch_adapter(
     upstream_proxy_url: str = "",
     user_agent_override: Optional[str] = None,
     send_hwid: Optional[bool] = None,
+    pin_redirects: bool = False,
 ) -> Tuple[bytes, Dict[str, str]]:
     if fetch_subscription_bytes is not _ORIG_FETCH_SUBSCRIPTION_BYTES:
         raw = fetch_subscription_bytes(
@@ -484,12 +515,21 @@ def _default_fetch_adapter(
             user_agent_override=user_agent_override,
         )
         return raw, {}
+    if fetch_subscription_with_meta is not _ORIG_FETCH_SUBSCRIPTION_WITH_META:
+        return fetch_subscription_with_meta(
+            url,
+            use_fwmark=use_fwmark,
+            upstream_proxy_url=upstream_proxy_url,
+            user_agent_override=user_agent_override,
+            send_hwid=send_hwid,
+        )
     return fetch_subscription_with_meta(
         url,
         use_fwmark=use_fwmark,
         upstream_proxy_url=upstream_proxy_url,
         user_agent_override=user_agent_override,
         send_hwid=send_hwid,
+        pin_redirects=pin_redirects,
     )
 
 
@@ -504,10 +544,12 @@ def fetch_and_parse_source(
     cached_ua: str = "",
     state_dir: Optional[str] = None,
     fetch_fn: Optional[Callable[..., Tuple[bytes, Dict[str, str]]]] = None,
+    pin_redirects: bool = False,
 ) -> Dict[str, Any]:
     """
     Fetch and parse a single SubscriptionSource enforcing its per-source profile,
-    strict HWID isolation, pinned-TLS compatibility, and User-Agent fallback matrix.
+    strict HWID isolation (2-step hwid=auto for plain https://), pinned-TLS compatibility,
+    and User-Agent fallback matrix.
     """
     _ = state_dir
     do_fetch = fetch_fn or _default_fetch_adapter
@@ -522,20 +564,71 @@ def fetch_and_parse_source(
     last_fmt = "empty"
     winning_ua = (ua_candidates[0] if ua_candidates and ua_candidates[0] else DEFAULT_SUB_USER_AGENT)
     first_exc: Optional[Exception] = None
+    step2_triggered = False
 
-    for idx, ua in enumerate(ua_candidates):
-        ua_arg = ua if ua else None
-        try:
-            raw_bytes, resp_hdrs = do_fetch(
+    def _invoke_fetch(ua_arg: Optional[str], hw_flag: bool) -> Tuple[bytes, Dict[str, str]]:
+        if fetch_fn is None:
+            return _default_fetch_adapter(
                 source.url,
                 use_fwmark=use_fwmark,
                 upstream_proxy_url=upstream_proxy_url,
                 user_agent_override=ua_arg,
-                send_hwid=send_hwid,
+                send_hwid=hw_flag,
+                pin_redirects=pin_redirects,
             )
+        return do_fetch(
+            source.url,
+            use_fwmark=use_fwmark,
+            upstream_proxy_url=upstream_proxy_url,
+            user_agent_override=ua_arg,
+            send_hwid=hw_flag,
+        )
+
+    def _try_hwid_step2() -> bool:
+        nonlocal step2_triggered, send_hwid
+        nonlocal last_raw, last_headers, last_nodes, last_stats, last_uris, last_fmt, winning_ua
+        if step2_triggered or send_hwid or not source_allows_hwid_upgrade(source):
+            return False
+        step2_triggered = True
+        for happ_ua in ("Happ/2.4.0", "Happ/3.7.0"):
+            try:
+                hw_bytes, hw_hdrs = _invoke_fetch(happ_ua, True)
+            except Exception:
+                continue
+            hw_nodes, hw_stats, hw_uris, hw_fmt = parse_subscription_payload(
+                hw_bytes,
+                allow_insecure=source.allow_insecure,
+                node_filter=node_filter,
+                node_exclude=node_exclude,
+                protocol_order=protocol_order,
+                max_nodes=0,
+                allow_pinned_tls_compat=source.pinned_tls_compat,
+            )
+            last_raw, last_headers, last_nodes, last_stats, last_uris, last_fmt, winning_ua = (
+                hw_bytes,
+                hw_hdrs,
+                hw_nodes,
+                hw_stats,
+                hw_uris,
+                hw_fmt,
+                happ_ua,
+            )
+            if hw_nodes:
+                send_hwid = True
+                return True
+        return False
+
+    for idx, ua in enumerate(ua_candidates):
+        ua_arg = ua if ua else None
+        try:
+            raw_bytes, resp_hdrs = _invoke_fetch(ua_arg, send_hwid)
         except Exception as exc:
             if idx == 0:
                 first_exc = exc
+                is_ua_reject = isinstance(exc, urllib.error.HTTPError) and exc.code in {400, 401, 403, 404, 406, 415, 422}
+                if is_ua_reject and _try_hwid_step2():
+                    first_exc = None
+                    break
                 # Retry alternate UAs only on client UA rejection (400/403/406) when cached_ua was tried;
                 # fail fast on transport/5xx errors so bootstrap retry or fallback cache triggers without 4x delay.
                 if (
@@ -545,7 +638,8 @@ def fetch_and_parse_source(
                     and exc.code in {400, 403, 406}
                 ):
                     continue
-                raise
+                if not last_raw:
+                    raise
             continue
 
         nodes, stats, uris, fmt = parse_subscription_payload(
@@ -575,42 +669,10 @@ def fetch_and_parse_source(
                 )
             break
 
-        # Auto profile HWID challenge upgrade: ONLY if initial non-HWID response explicitly signals Happ HWID
+        # 2-step hwid=auto: retry with Happ UA + x-hwid + Linux-Desktop if server signals Happ/encrypted/placeholder/0 nodes
         if idx == 0 and not send_hwid and source_allows_hwid_upgrade(source):
-            if _response_signals_happ_hwid_challenge(resp_hdrs, uris, fmt):
-                for happ_ua in ("Happ/2.4.0", "Happ/3.7.0"):
-                    try:
-                        hw_bytes, hw_hdrs = do_fetch(
-                            source.url,
-                            use_fwmark=use_fwmark,
-                            upstream_proxy_url=upstream_proxy_url,
-                            user_agent_override=happ_ua,
-                            send_hwid=True,
-                        )
-                    except Exception:
-                        continue
-                    hw_nodes, hw_stats, hw_uris, hw_fmt = parse_subscription_payload(
-                        hw_bytes,
-                        allow_insecure=source.allow_insecure,
-                        node_filter=node_filter,
-                        node_exclude=node_exclude,
-                        protocol_order=protocol_order,
-                        max_nodes=0,
-                        allow_pinned_tls_compat=source.pinned_tls_compat,
-                    )
-                    last_raw, last_headers, last_nodes, last_stats, last_uris, last_fmt, winning_ua = (
-                        hw_bytes,
-                        hw_hdrs,
-                        hw_nodes,
-                        hw_stats,
-                        hw_uris,
-                        hw_fmt,
-                        happ_ua,
-                    )
-                    if hw_nodes:
-                        send_hwid = True
-                        break
-                if last_nodes:
+            if _response_signals_happ_hwid_challenge(resp_hdrs, uris, fmt) or not nodes:
+                if _try_hwid_step2():
                     break
 
     if first_exc is not None and not last_raw:
@@ -703,16 +765,15 @@ def fetch_all_configured_sources(
     sources_cache = load_sources_cache(base_state)
 
     all_hosts = list(
-        dict.fromkeys(
-            h
-            for h in ((urllib.parse.urlsplit(s.url).hostname or "").strip() for s in sources)
-            if h
+        normalize_bootstrap_hosts(
+            (urllib.parse.urlsplit(s.url).hostname or "").strip() for s in sources
         )
     )
 
     def _run_pool(
         batch: List[SubscriptionSource],
-        use_fw: bool,
+        *,
+        pin_redirects: bool,
     ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Exception]]:
         res_map: Dict[str, Dict[str, Any]] = {}
         err_map: Dict[str, Exception] = {}
@@ -720,9 +781,10 @@ def fetch_all_configured_sources(
             src = batch[0]
             cached_ua = str((sources_state.get(source_state_key(src)) or {}).get("ua") or "")
             try:
+                # F-P0-03: NEVER bypass DEVINFRA_BS with use_fwmark=True during bootstrap window
                 res_map[src.name] = fetch_and_parse_source(
                     src,
-                    use_fwmark=use_fw,
+                    use_fwmark=False,
                     upstream_proxy_url=upstream_proxy_url,
                     node_filter=node_filter,
                     node_exclude=node_exclude,
@@ -730,6 +792,7 @@ def fetch_all_configured_sources(
                     cached_ua=cached_ua,
                     state_dir=base_state,
                     fetch_fn=fetch_fn,
+                    pin_redirects=pin_redirects,
                 )
             except Exception as exc:
                 err_map[src.name] = exc
@@ -741,7 +804,7 @@ def fetch_all_configured_sources(
                 pool.submit(
                     fetch_and_parse_source,
                     src,
-                    use_fwmark=use_fw,
+                    use_fwmark=False,
                     upstream_proxy_url=upstream_proxy_url,
                     node_filter=node_filter,
                     node_exclude=node_exclude,
@@ -749,6 +812,7 @@ def fetch_all_configured_sources(
                     cached_ua=str((sources_state.get(source_state_key(src)) or {}).get("ua") or ""),
                     state_dir=base_state,
                     fetch_fn=fetch_fn,
+                    pin_redirects=pin_redirects,
                 ): src
                 for src in batch
             }
@@ -760,6 +824,19 @@ def fetch_all_configured_sources(
                     err_map[src.name] = exc
         return res_map, err_map
 
+    def _call_bootstrap(action: str, *hosts: str) -> bool:
+        if bootstrap_fn is None:
+            return False
+        try:
+            rc = bootstrap_fn(action, *hosts)
+            if rc is False:
+                log(f"ERROR: {action} failed for {', '.join(hosts) if hosts else 'DEVINFRA_BS'}")
+                return False
+            return True
+        except Exception as exc:
+            log(f"ERROR: {action} raised exception: {exc}")
+            return False
+
     bootstrap_opened = False
     results_by_name: Dict[str, Dict[str, Any]] = {}
     errors_by_name: Dict[str, Exception] = {}
@@ -767,8 +844,7 @@ def fetch_all_configured_sources(
     try:
         if cold_start and all_hosts and not had_existing_active and bootstrap_fn is not None:
             log(f"Cold-start bootstrap: temporarily allowing HTTPS to {', '.join(all_hosts)}")
-            bootstrap_fn("bootstrap-allow", *all_hosts)
-            bootstrap_opened = True
+            bootstrap_opened = _call_bootstrap("bootstrap-allow", *all_hosts)
 
         if len(sources) == 1:
             log(f"Fetching subscription from {redact_url(sources[0].url)}")
@@ -776,7 +852,7 @@ def fetch_all_configured_sources(
             summary_list = ", ".join(f"{s.name}={redact_url(s.url)}" for s in sources)
             log(f"Fetching {len(sources)} subscriptions in parallel ({summary_list})")
 
-        results_by_name, errors_by_name = _run_pool(sources, bootstrap_opened)
+        results_by_name, errors_by_name = _run_pool(sources, pin_redirects=bootstrap_opened)
 
         if errors_by_name and not bootstrap_opened and bootstrap_fn is not None:
             retry_sources = [
@@ -785,26 +861,26 @@ def fetch_all_configured_sources(
                 if s.name in errors_by_name and (urllib.parse.urlsplit(s.url).hostname or "").strip()
             ]
             retry_hosts = list(
-                dict.fromkeys((urllib.parse.urlsplit(s.url).hostname or "").strip() for s in retry_sources)
+                normalize_bootstrap_hosts((urllib.parse.urlsplit(s.url).hostname or "").strip() for s in retry_sources)
             )
             if retry_hosts:
                 first_err = next(iter(errors_by_name.values()))
                 log(
                     f"Tunnel fetch failed ({first_err}); retrying once via scoped "
-                    f"bootstrap-allow + fwmark 0xff for {', '.join(retry_hosts)}"
+                    f"bootstrap-allow (DEVINFRA_BS) for {', '.join(retry_hosts)}"
                 )
-                bootstrap_fn("bootstrap-allow", *retry_hosts)
-                bootstrap_opened = True
-                retry_res, retry_errs = _run_pool(retry_sources, True)
-                for s in retry_sources:
-                    if s.name in retry_res:
-                        results_by_name[s.name] = retry_res[s.name]
-                        errors_by_name.pop(s.name, None)
-                    elif s.name in retry_errs:
-                        errors_by_name[s.name] = retry_errs[s.name]
+                if _call_bootstrap("bootstrap-allow", *retry_hosts):
+                    bootstrap_opened = True
+                    retry_res, retry_errs = _run_pool(retry_sources, pin_redirects=True)
+                    for s in retry_sources:
+                        if s.name in retry_res:
+                            results_by_name[s.name] = retry_res[s.name]
+                            errors_by_name.pop(s.name, None)
+                        elif s.name in retry_errs:
+                            errors_by_name[s.name] = retry_errs[s.name]
     finally:
         if bootstrap_opened and bootstrap_fn is not None:
-            bootstrap_fn("bootstrap-revoke")
+            _call_bootstrap("bootstrap-revoke")
             bootstrap_opened = False
 
     now_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
@@ -813,8 +889,8 @@ def fetch_all_configured_sources(
     agg_stats = _empty_agg_stats()
     formats: List[str] = []
     unusable_results: List[Dict[str, Any]] = []
-    state_dirty = False
-    cache_dirty = False
+    state_updates: Dict[str, Dict[str, Any]] = {}
+    cache_updates: Dict[str, Dict[str, Any]] = {}
     used_fallback_sources: List[str] = []
 
     for src in sources:
@@ -839,16 +915,14 @@ def fetch_all_configured_sources(
                 "updated_at": now_str,
             }
             if sources_state.get(st_key) != new_st:
-                sources_state[st_key] = new_st
-                state_dirty = True
+                state_updates[st_key] = new_st
 
-            sources_cache[src.name] = {
+            cache_updates[src.name] = {
                 "nodes": src_nodes,
                 "uris": src_uris,
                 "format": res["format"],
                 "updated_at": now_str,
             }
-            cache_dirty = True
             continue
 
         # Live fetch failed or yielded 0 usable nodes -> check last-good per-source cache
@@ -876,7 +950,7 @@ def fetch_all_configured_sources(
                 formats.append(str(res.get("format") or "empty"))
                 unusable_results.append(res)
                 st_key = source_state_key(src)
-                sources_state[st_key] = {
+                state_updates[st_key] = {
                     "ua": res.get("winning_ua") or "",
                     "format": res.get("format") or "empty",
                     "source": src.name,
@@ -884,15 +958,23 @@ def fetch_all_configured_sources(
                     "stats": dict(res.get("stats") or {}),
                     "updated_at": now_str,
                 }
-                state_dirty = True
 
     merged_nodes = disambiguate_merged_node_tags(merged_nodes, multi_source=len(sources) > 1)
 
-    if persist_caches:
-        if state_dirty:
-            save_sources_state(sources_state, state_dir=base_state)
-        if cache_dirty:
-            save_sources_cache(sources_cache, state_dir=base_state)
+    # V3-NEW-14: perform full load-merge-save RMW under metrics.lock
+    if persist_caches and (state_updates or cache_updates):
+        try:
+            with acquire_metrics_lock(run_dir=RUN_VPN_DIR, timeout=10.0):
+                if state_updates:
+                    cur_state = load_sources_state(base_state)
+                    cur_state.update(state_updates)
+                    _save_sources_state_unlocked(cur_state, state_dir=base_state)
+                if cache_updates:
+                    cur_cache = load_sources_cache(base_state)
+                    cur_cache.update(cache_updates)
+                    _save_sources_cache_unlocked(cur_cache, state_dir=base_state)
+        except (OSError, LockTimeoutError):
+            pass
 
     fmt_label = "+".join(dict.fromkeys(formats)) if formats else "empty"
     return {

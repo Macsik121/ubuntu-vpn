@@ -1,26 +1,113 @@
 #!/usr/bin/env bash
 # NetworkManager dispatcher hook (/etc/NetworkManager/dispatcher.d/90-devinfra-vpn)
-# Re-arms host-safe DEVINFRA_* chains, fwmark 0xff, rp_filter=2 (for new Docker/Podman bridges),
+# Re-arms host-safe DEVINFRA_* chains, fwmark 0xff, rp_filter=2 (including virbr* / Docker / Podman bridges),
 # and TUN DNS on Wi-Fi/Ethernet roaming or DHCP renewal without altering selected_node.
 set -euo pipefail
+
+export HOST_VPN_SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}"
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+if [[ ! -r "${LIB_DIR}/adapters.sh" && -r "${SCRIPT_DIR}/../lib/adapters.sh" ]]; then
+    LIB_DIR="$(cd "${SCRIPT_DIR}/../lib" && pwd)"
+fi
+
+log_err() {
+    local msg="$*"
+    printf '[90-devinfra-vpn] %s\n' "$msg" >&2
+    if command -v logger >/dev/null 2>&1; then
+        logger -t devinfra-vpn -p daemon.err "[nm-hook] ${msg}" || true
+    fi
+}
+
+if [[ -r "${LIB_DIR}/adapters.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${LIB_DIR}/adapters.sh"
+    sanitize_proxy_env
+    load_host_vpn_env "${HOST_VPN_ENV_FILE:-${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}/vpn.env}" \
+        || log_err "Warning: failed to load vpn.env safely; continuing with existing env."
+fi
 
 IFACE="${1:-}"
 ACTION="${2:-}"
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
 RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
 VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
+CLASH_PORT="${VPN_CLASH_PORT:-9090}"
+CLASH_API_URL="${CLASH_API_URL:-http://127.0.0.1:${CLASH_PORT}}"
 
-[[ "$IFACE" != "$TUN_IFACE" && "$IFACE" != "lo" ]] || exit 0
+# Never skip virbr*, docker*, podman*, cni*, br-*, lxdbr*, incusbr*, etc.; ignore only TUN and loopback.
+[[ "$IFACE" != "$TUN_IFACE" && "$IFACE" != "lo" && -n "$IFACE" ]] || exit 0
+
+read_mode() {
+    if [[ -r "${RUN_VPN_DIR}/mode" ]]; then
+        tr -d '\r\n' < "${RUN_VPN_DIR}/mode"
+    else
+        printf '%s' "${VPN_FAIL_MODE:-strict}"
+    fi
+}
+
+flush_roam_connections() {
+    [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] || return 0
+    if command -v conntrack >/dev/null 2>&1; then
+        conntrack -F >/dev/null 2>&1 || log_err "Warning: conntrack -F failed on ${IFACE} (${ACTION})"
+    fi
+    local secret_file="${RUN_VPN_DIR}/clash_secret"
+    if [[ -r "$secret_file" && ! -L "$secret_file" ]] && command -v curl >/dev/null 2>&1; then
+        local secret
+        secret="$(tr -d '[:space:]' < "$secret_file")"
+        if [[ -n "$secret" ]]; then
+            printf 'Authorization: Bearer %s\n' "$secret" | curl -fsS --max-time 2 -X DELETE \
+                -H @- "${CLASH_API_URL}/connections" >/dev/null 2>&1 \
+                || log_err "Warning: Clash connection flush failed on ${IFACE} (${ACTION})"
+        fi
+    fi
+}
 
 case "$ACTION" in
     up|dhcp4-change|dhcp6-change|connectivity-change)
-        if [[ -r "${RUN_VPN_DIR}/mode" ]]; then
-            MODE="$(tr -d '\r\n' < "${RUN_VPN_DIR}/mode")"
-            [[ "$MODE" == "direct" ]] && exit 0
+        MODE="$(read_mode)"
+        [[ "$MODE" == "direct" ]] && exit 0
+
+        if [[ ! -x "$VPN_CTL_BIN" ]]; then
+            log_err "ERROR: vpn-ctl binary not executable at ${VPN_CTL_BIN}"
+            exit 1
         fi
-        # Re-arm host-safe firewall chains & TUN DNS under ctl.lock without switching the user's pinned server
-        if [[ -x "$VPN_CTL_BIN" ]]; then
-            VPN_CTL_LOCK_TIMEOUT="${VPN_CTL_LOCK_TIMEOUT:-10}" "$VPN_CTL_BIN" init >/dev/null 2>&1 || true
+
+        mkdir -p "$RUN_VPN_DIR" 2>/dev/null || true
+        LOCK_FILE="${RUN_VPN_DIR}/hook-roam.lock"
+        PENDING_FILE="${RUN_VPN_DIR}/hook-roam.pending"
+
+        # Coalesce rapid roaming event bursts without dropping the trailing event
+        if command -v flock >/dev/null 2>&1; then
+            exec 8>>"$LOCK_FILE"
+            if ! flock -n 8; then
+                : > "$PENDING_FILE" 2>/dev/null || true
+                exit 0
+            fi
         fi
+
+        rc=0
+        while true; do
+            rm -f "$PENDING_FILE" 2>/dev/null || true
+            MODE="$(read_mode)"
+            if [[ "$MODE" == "direct" ]]; then
+                break
+            fi
+
+            # Re-arm host-safe firewall chains & TUN DNS under ctl.lock without switching pinned server
+            init_rc=0
+            VPN_CTL_LOCK_TIMEOUT="${VPN_CTL_LOCK_TIMEOUT:-15}" HOST_VPN_SINGBOX_UNIT="$HOST_VPN_SINGBOX_UNIT" "$VPN_CTL_BIN" init || init_rc=$?
+            if (( init_rc != 0 )); then
+                rc="$init_rc"
+                log_err "ERROR: vpn-ctl init failed (rc=${init_rc}) during ${IFACE} ${ACTION}"
+            fi
+
+            flush_roam_connections
+
+            [[ -f "$PENDING_FILE" ]] || break
+        done
+        exit "$rc"
         ;;
 esac

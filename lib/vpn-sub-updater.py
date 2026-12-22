@@ -73,60 +73,11 @@ def _fast_cli_entry() -> int:
             state_dir = os.environ.get("HOST_VPN_STATE_DIR", "/var/lib/devinfra-vpn")
             run_dir = os.environ.get("HOST_VPN_RUN_DIR", "/run/devinfra-vpn")
             env_file_p = os.environ.get("HOST_VPN_ENV_FILE") or os.path.join(etc_dir, "vpn.env")
-            subs_file_p = os.path.join(etc_dir, "subscriptions.conf")
-            active_cfg_p = os.path.join(state_dir, "config.active.json")
-            active_meta_p = os.path.join(run_dir, "active_node.json")
 
             raw_diag = sys.stdin.read()
             if "[Appendix A]" in raw_diag and "[Appendix B]" not in raw_diag:
-                app_b = [
-                    "",
-                    "==================================================================",
-                    " [Appendix B] Redacted Config & State Snapshots",
-                    "==================================================================",
-                    f"\n--- vpn.env ({env_file_p}) ---",
-                ]
-                if os.path.isfile(env_file_p) and os.access(env_file_p, os.R_OK):
-                    try:
-                        with open(env_file_p, "r", encoding="utf-8", errors="ignore") as f:
-                            app_b.append(_red.redact_env_content(f.read()).rstrip("\n"))
-                    except OSError:
-                        app_b.append("  (failed to read vpn.env)")
-                else:
-                    app_b.append("  (not readable without sudo or not present)")
-
-                if os.path.exists(subs_file_p):
-                    app_b.append(f"\n--- subscriptions.conf ({subs_file_p}) ---")
-                    if os.access(subs_file_p, os.R_OK):
-                        try:
-                            with open(subs_file_p, "r", encoding="utf-8", errors="ignore") as f:
-                                app_b.append(_red.redact_env_content(f.read()).rstrip("\n"))
-                        except OSError:
-                            app_b.append("  (failed to read subscriptions.conf)")
-                    else:
-                        app_b.append("  (not readable without sudo)")
-
-                app_b.append(f"\n--- config.active.json ({active_cfg_p}) ---")
-                if os.path.isfile(active_cfg_p) and os.access(active_cfg_p, os.R_OK):
-                    try:
-                        with open(active_cfg_p, "r", encoding="utf-8", errors="ignore") as f:
-                            app_b.append(_red.redact_json_content(f.read()).rstrip("\n"))
-                    except OSError:
-                        app_b.append("  (failed to read config.active.json)")
-                else:
-                    app_b.append("  (not readable without sudo or not present)")
-
-                app_b.append(f"\n--- active_node.json ({active_meta_p}) ---")
-                if os.path.isfile(active_meta_p) and os.access(active_meta_p, os.R_OK):
-                    try:
-                        with open(active_meta_p, "r", encoding="utf-8", errors="ignore") as f:
-                            app_b.append(_red.redact_json_content(f.read()).rstrip("\n"))
-                    except OSError:
-                        app_b.append("  (failed to read active_node.json)")
-                else:
-                    app_b.append("  (not present)")
-
-                raw_diag = raw_diag.rstrip("\n") + "\n" + "\n".join(app_b) + "\n"
+                app_b = _red.build_diag_appendix_b(etc_dir, state_dir, run_dir, env_file_p)
+                raw_diag = _red.insert_diag_appendix_b(raw_diag, app_b)
 
             try:
                 redacted_out, saved_path = _red.save_diag_report_secure(

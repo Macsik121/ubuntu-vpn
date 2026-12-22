@@ -23,6 +23,7 @@ from ubuntu_vpn.config import (
     is_lte_node,
     is_truthy,
     read_text_file,
+    write_atomic_bytes,
     write_secure_json,
 )
 from ubuntu_vpn.reputation import (
@@ -415,14 +416,9 @@ def extract_node_metadata(
 def write_active_node_metadata(meta: Dict[str, Any], run_vpn_dir: Optional[str] = None) -> None:
     base_run = run_vpn_dir or RUN_VPN_DIR
     try:
-        os.makedirs(base_run, exist_ok=True)
         path = os.path.join(base_run, ACTIVE_NODE_META_FILENAME)
-        tmp = f"{path}.tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
+        raw = (json.dumps(meta, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        write_atomic_bytes(path, raw, mode=0o644)
     except OSError:
         pass
 
@@ -440,14 +436,8 @@ def persist_selected_node(
     base_run = run_vpn_dir or RUN_VPN_DIR
     for directory, mode in ((base_state, 0o600), (base_run, 0o644)):
         try:
-            os.makedirs(directory, exist_ok=True)
             path = os.path.join(directory, "selected_node")
-            tmp = f"{path}.tmp.{os.getpid()}"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(cleaned + "\n")
-            os.chmod(tmp, mode)
-            os.replace(tmp, path)
+            write_atomic_bytes(path, (cleaned + "\n").encode("utf-8"), mode=mode)
         except OSError:
             pass
 
@@ -635,14 +625,8 @@ def save_raw_subscription_uris(uris: List[str], state_dir: Optional[str] = None)
     if not clean_uris:
         return
     try:
-        os.makedirs(base_state, exist_ok=True)
         path = os.path.join(base_state, RAW_URIS_FILENAME)
-        tmp = f"{path}.tmp.{os.getpid()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(clean_uris) + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        write_atomic_bytes(path, ("\n".join(clean_uris) + "\n").encode("utf-8"), mode=0o600)
     except OSError:
         pass
 
@@ -694,12 +678,7 @@ def export_raw_subscription_uris(
         return 0
 
     try:
-        parent = os.path.dirname(os.path.abspath(out_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
+        write_atomic_bytes(out_path, content.encode("utf-8"), mode=0o600)
         line_cnt = sum(1 for ln in content.splitlines() if ln.strip())
         print(f"[vpn-ctl] Exported {line_cnt} decoded server URIs to {out_path} (chmod 0600).")
         return 0
@@ -725,24 +704,23 @@ def load_node_metrics(state_dir: Optional[str] = None) -> Dict[str, Dict[str, An
     return {}
 
 
+def _save_node_metrics_unlocked(metrics: Dict[str, Dict[str, Any]], state_dir: Optional[str] = None) -> None:
+    base_state = state_dir or STATE_DIR
+    path = os.path.join(base_state, METRICS_FILENAME)
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        "nodes": metrics,
+    }
+    raw = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    write_atomic_bytes(path, raw, mode=0o644)
+
+
 def save_node_metrics(metrics: Dict[str, Dict[str, Any]], state_dir: Optional[str] = None) -> None:
     """Persist strictly non-secret URLTest latency & VPN/Proxy IP reputation metrics (0644 atomic)."""
-    base_state = state_dir or STATE_DIR
     try:
         with acquire_metrics_lock(run_dir=RUN_VPN_DIR, timeout=10.0):
-            os.makedirs(base_state, exist_ok=True)
-            path = os.path.join(base_state, METRICS_FILENAME)
-            tmp = f"{path}.tmp.{os.getpid()}"
-            payload = {
-                "schema_version": SCHEMA_VERSION,
-                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
-                "nodes": metrics,
-            }
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, ensure_ascii=False)
-                f.write("\n")
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, path)
+            _save_node_metrics_unlocked(metrics, state_dir=state_dir)
     except (OSError, LockTimeoutError):
         pass
 
@@ -760,10 +738,8 @@ def record_live_node_metric(
     org: str = "",
     state_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Update nodes.metrics.json with verified live exit-IP reputation & RTT after select/check-ip."""
+    """Update nodes.metrics.json with verified live exit-IP reputation & RTT under full RMW lock (V3-NEW-14)."""
     base_state = state_dir or STATE_DIR
-    metrics = load_node_metrics(base_state)
-    entry = dict(metrics.get(tag) or {})
     ip_flag, ip_flags = classify_ip_reputation(
         hosting=hosting,
         proxy=proxy,
@@ -771,26 +747,33 @@ def record_live_node_metric(
         is_vpn=is_vpn,
         is_tor=is_tor,
     )
-    if latency_ms is not None and latency_ms > 0:
-        entry["latency_ms"] = int(latency_ms)
-        entry["reachable"] = True
-    if exit_ip:
-        entry["exit_ip"] = exit_ip
-    entry["ip_flag"] = ip_flag
-    entry["ip_flags"] = ip_flags
-    entry["hosting"] = bool(hosting)
-    entry["proxy"] = bool(proxy)
-    entry["mobile"] = bool(mobile)
-    entry["is_vpn"] = bool(is_vpn)
-    if country:
-        entry["country"] = country
-    if org:
-        entry["org"] = org
-    entry["verified_exit"] = True
-    entry["checked_at"] = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-    metrics[tag] = entry
-    save_node_metrics(metrics, state_dir=base_state)
-    if exit_ip:
+    entry: Dict[str, Any] = {}
+    try:
+        with acquire_metrics_lock(run_dir=RUN_VPN_DIR, timeout=10.0):
+            metrics = load_node_metrics(base_state)
+            entry = dict(metrics.get(tag) or {})
+            if latency_ms is not None and latency_ms > 0:
+                entry["latency_ms"] = int(latency_ms)
+                entry["reachable"] = True
+            if exit_ip:
+                entry["exit_ip"] = exit_ip
+            entry["ip_flag"] = ip_flag
+            entry["ip_flags"] = ip_flags
+            entry["hosting"] = bool(hosting)
+            entry["proxy"] = bool(proxy)
+            entry["mobile"] = bool(mobile)
+            entry["is_vpn"] = bool(is_vpn)
+            if country:
+                entry["country"] = country
+            if org:
+                entry["org"] = org
+            entry["verified_exit"] = True
+            entry["checked_at"] = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+            metrics[tag] = entry
+            _save_node_metrics_unlocked(metrics, state_dir=base_state)
+    except (OSError, LockTimeoutError):
+        pass
+    if exit_ip and entry:
         upsert_ip_reputation_cache({exit_ip: entry}, kind="exit_ip", state_dir=base_state)
     return entry
 

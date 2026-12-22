@@ -34,25 +34,38 @@ XRAY_TLS_PIN_BOOL_KEYS_NORM = {
 }
 
 
+_TRIVIAL_PIN_STRINGS = {"", "none", "null", "false", "0"}
+
+
+def _has_control_chars(val: str) -> bool:
+    return any(ch in ("\x00", "\r", "\n") for ch in (val or ""))
+
+
 def _has_xray_tls_pin_or_verify_override(ts: Dict[str, Any]) -> bool:
     """
     Detect Xray-core v25/v26+ TLS certificate-pinning or custom peer-name verification
-    fields (e.g. decoy SNI + self-signed .home.arpa cert verified via pinnedPeerCertSha256
-    or verifyPeerCertByName). sing-box 1.12.8 lacks leaf-cert SHA256 pinning / peer-name
-    override fields, so dropping them causes x509 hostname verification failures on every node.
+    fields with a REAL non-empty pin/cert value (e.g. pinnedPeerCertSha256,
+    verifyPeerCertByName, certificates).
+    V3-NEW-02 / Red Line #4: pinless booleans (disableSystemRoot /
+    allowInsecureIfPinnedPeerCertificate) alone NEVER grant tls.insecure: true.
     """
     for raw_k, val in ts.items():
         norm_k = str(raw_k).strip().lower().replace("_", "").replace("-", "")
         if norm_k in XRAY_TLS_PIN_VALUE_KEYS_NORM:
-            if isinstance(val, str) and val.strip():
-                return True
-            if isinstance(val, list) and any(
-                (isinstance(item, dict) and bool(item)) or (item is not None and not isinstance(item, dict) and str(item).strip())
+            if isinstance(val, str):
+                cleaned = val.strip()
+                if cleaned and cleaned.lower() not in _TRIVIAL_PIN_STRINGS and not _has_control_chars(cleaned):
+                    return True
+            elif isinstance(val, list) and any(
+                (isinstance(item, dict) and bool(item))
+                or (
+                    isinstance(item, str)
+                    and item.strip()
+                    and item.strip().lower() not in _TRIVIAL_PIN_STRINGS
+                    and not _has_control_chars(item)
+                )
                 for item in val
             ):
-                return True
-        elif norm_k in XRAY_TLS_PIN_BOOL_KEYS_NORM:
-            if is_truthy(val):
                 return True
     return False
 
@@ -102,7 +115,7 @@ def _convert_xray_outbound_to_singbox(
         host = str(srv.get("address") or "").strip()
         port = safe_port(str(srv.get("port") or ""), 0)
         uuid = str(usr.get("id") or "").strip()
-        if not host or not uuid or not (1 <= port <= 65535):
+        if not host or not uuid or not (1 <= port <= 65535) or _has_control_chars(host) or _has_control_chars(uuid):
             stats["skipped_invalid"] += 1
             return None
         if is_ssrf_host(host):
@@ -129,7 +142,7 @@ def _convert_xray_outbound_to_singbox(
         host = str(srv.get("address") or "").strip()
         port = safe_port(str(srv.get("port") or ""), 0)
         pwd = str(srv.get("password") or "").strip()
-        if not host or not pwd or not (1 <= port <= 65535):
+        if not host or not pwd or not (1 <= port <= 65535) or _has_control_chars(host) or _has_control_chars(pwd):
             stats["skipped_invalid"] += 1
             return None
         if is_ssrf_host(host):
@@ -153,7 +166,7 @@ def _convert_xray_outbound_to_singbox(
         port = safe_port(str(srv.get("port") or ""), 0)
         method = str(srv.get("method") or "").strip()
         pwd = str(srv.get("password") or "").strip()
-        if not host or not method or not pwd or not (1 <= port <= 65535):
+        if not host or not method or not pwd or not (1 <= port <= 65535) or _has_control_chars(host) or _has_control_chars(pwd):
             stats["skipped_invalid"] += 1
             return None
         if is_ssrf_host(host):
@@ -187,7 +200,7 @@ def _convert_xray_outbound_to_singbox(
         host = str(srv.get("address") or "").strip()
         port = safe_port(str(srv.get("port") or ""), 0)
         uuid = str(usr.get("id") or "").strip()
-        if not host or not uuid or not (1 <= port <= 65535):
+        if not host or not uuid or not (1 <= port <= 65535) or _has_control_chars(host) or _has_control_chars(uuid):
             stats["skipped_invalid"] += 1
             return None
         if is_ssrf_host(host):
@@ -209,15 +222,25 @@ def _convert_xray_outbound_to_singbox(
 
     # Stream security (TLS / Reality)
     sec = str(stream.get("security") or "").strip().lower()
+    # SUB-05: reject plaintext VLESS when VPN_ALLOW_INSECURE=0
+    if proto == "vless" and sec not in {"tls", "reality"} and not allow_insecure:
+        stats["skipped_insecure"] += 1
+        return None
     if sec == "reality":
         rs = stream.get("realitySettings") if isinstance(stream.get("realitySettings"), dict) else {}
         pbk = str(rs.get("publicKey") or rs.get("password") or "").strip()
-        if not pbk:
+        if not pbk or _has_control_chars(pbk):
             stats["skipped_invalid"] += 1
             return None
         sni = str(rs.get("serverName") or host).strip()
+        if _has_control_chars(sni):
+            stats["skipped_invalid"] += 1
+            return None
         fp = _normalize_utls_fingerprint(str(rs.get("fingerprint") or "chrome"), for_reality=True) or "chrome"
         sid = str(rs.get("shortId") or "").strip()
+        if _has_control_chars(sid):
+            stats["skipped_invalid"] += 1
+            return None
         reality_cfg: Dict[str, Any] = {"enabled": True, "public_key": pbk}
         if sid:
             reality_cfg["short_id"] = sid
@@ -244,7 +267,11 @@ def _convert_xray_outbound_to_singbox(
                 stats["skipped_insecure"] += 1
                 return None
             need_insecure_compat = True
-        sni = _resolve_tls_sni(str(ts.get("serverName") or ""), host)
+        raw_sni = str(ts.get("serverName") or "")
+        if _has_control_chars(raw_sni):
+            stats["skipped_invalid"] += 1
+            return None
+        sni = _resolve_tls_sni(raw_sni, host)
         tls_cfg: Dict[str, Any] = {"enabled": True}
         if sni:
             tls_cfg["server_name"] = sni

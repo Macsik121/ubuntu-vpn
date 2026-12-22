@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """
 Native Linux Host read-only VPN Status Dashboard & JSON API (127.0.0.1:9099).
-- Strictly loopback-bound (127.0.0.1), zero secrets exposed, strict CSP headers.
-- Reads live state from /run/devinfra-vpn, Clash API (127.0.0.1:9090), and
-  journald / /var/log/devinfra-vpn logs (redacting URLs/tokens/passwords).
-- Includes direct https://ipinfo.io/json verification link (D6).
+- Strictly loopback-bound (127.0.0.1 / ::1 / localhost), zero secrets exposed, strict CSP headers.
+- D4 isolated: reads ONLY status-snapshot.json, status.env, sing-box.log, and cached
+  non-secret nodes.metrics.json (ZERO journalctl calls, ZERO clash_secret reads!).
+- Fail-closed probe gating: active egress probes run ONLY when mode=='strict',
+  state=='UP', sing-box running, TUN UP (and active client connected for background refresh).
+- HTTPS-only strict HTTP 204 probes, _NoRedirectHandler, Host/Origin/Sec-Fetch-Site CSRF
+  guards, BUST_COOLDOWN rate limiting, daemon_threads=True, and handler timeouts.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
 import html
+import ipaddress
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -23,27 +28,39 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+try:
+    from ubuntu_vpn.redaction import redact_text as _shared_redact_text  # type: ignore
+except Exception:
+    _shared_redact_text = None
+
 HOST = os.environ.get("VPN_STATUS_BIND", "127.0.0.1")
 PORT = int(os.environ.get("VPN_STATUS_PORT", "9099"))
 RUN_VPN_DIR = os.environ.get("HOST_VPN_RUN_DIR", "/run/devinfra-vpn")
 STATE_DIR = os.environ.get("HOST_VPN_STATE_DIR", "/var/lib/devinfra-vpn")
 LOG_DIR = os.environ.get("HOST_VPN_LOG_DIR", "/var/log/devinfra-vpn")
-CLASH_PORT = int(os.environ.get("VPN_CLASH_PORT", "9090"))
-CLASH_API_URL = os.environ.get("CLASH_API_URL", f"http://127.0.0.1:{CLASH_PORT}")
 TUN_IFACE = os.environ.get("VPN_TUN_IFACE", "sing-tun")
-SINGBOX_UNIT = os.environ.get("HOST_VPN_SINGBOX_UNIT", "devinfra-sing-box.service")
 
 _EGRESS_LOCK = threading.Lock()
 _EGRESS_CACHE: Dict[str, Any] = {
     "ts": 0.0,
     "geoip_ts": 0.0,
+    "last_bust_ts": 0.0,
     "node": "",
     "sb_pid": "",
     "mode": "",
     "data": None,
 }
+_LAST_CLIENT_TS = 0.0
+CLIENT_ACTIVE_WINDOW = 60.0
 EGRESS_CACHE_TTL = 15.0
 GEOIP_CACHE_TTL = 180.0
+BUST_COOLDOWN = 2.0
+MAX_GEOIP_BYTES = 65536
+MAX_LOG_TAIL_BYTES = 65536
 
 GEOIP_PROVIDERS: Tuple[Tuple[str, str, str], ...] = (
     ("ipinfo.io", "https://ipinfo.io/json", "json"),
@@ -51,23 +68,177 @@ GEOIP_PROVIDERS: Tuple[Tuple[str, str, str], ...] = (
     ("ipwho.is", "https://ipwho.is/", "json"),
     ("ifconfig.me", "https://ifconfig.me/ip", "text"),
 )
-CONNECTIVITY_204_URLS: Tuple[str, ...] = (
+DEFAULT_CONNECTIVITY_204_URLS: Tuple[str, ...] = (
     "https://www.gstatic.com/generate_204",
     "https://cp.cloudflare.com/generate_204",
 )
 
+# Fallback OBS-05 regex set when ubuntu_vpn.redaction is unavailable
+_FALLBACK_SHARE_RE = re.compile(
+    r"\b(vless|hysteria2|hy2|hysteria|trojan|ssr?|vmess|tuic|wireguard|wg|happ)://[^\s\"'<>]+",
+    re.IGNORECASE,
+)
+_FALLBACK_URL_RE = re.compile(
+    r"\b(https?|socks5h?)://[^\s\"'<>)\]]*(?:/<redacted>|[^\s\"'<>)\]]+)",
+    re.IGNORECASE,
+)
+_FALLBACK_AUTH_RE = re.compile(
+    r"(?i)\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{4,}"
+)
+_FALLBACK_HEADER_RE = re.compile(
+    r"(?i)\b(Cookie|Set-Cookie|X-Api-Key|Authorization)(\s*:\s*)([^\r\n]+)"
+)
+_FALLBACK_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_FALLBACK_KV_RE = re.compile(
+    r"(?i)\b(api[_-]?key|private[_-]?key|public[_-]?key|peer_public_key|pre_shared_key|"
+    r"presharedkey|short[_-]?id|psk|key|pbk|sid|pcs|password|passwd|secret|clash_secret|"
+    r"access_token|token|auth|x-hwid|hwid|obfs[_-]?password|uuid)"
+    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;&|)\]]+)"
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all HTTP redirects on active probes to prevent SSRF / scheme downgrade."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _get_probe_urls() -> Tuple[str, ...]:
+    raw = os.environ.get("VPN_PROBE_URLS", "").strip()
+    if raw:
+        urls = tuple(
+            u for u in re.split(r"[\s,]+", raw) if u.lower().startswith("https://")
+        )
+        if urls:
+            return urls
+    return DEFAULT_CONNECTIVITY_204_URLS
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_host_header(raw_hosts: Optional[List[str]], expected_port: int) -> bool:
+    """Strict Host header check blocking DNS rebinding, user@host, paths, queries, and duplicate Host."""
+    if not raw_hosts or len(raw_hosts) != 1:
+        return False
+    value = raw_hosts[0].strip()
+    if not value or any(ch in value for ch in ("@", "/", "?", "#", "\\", " ", "\t", "\r", "\n")):
+        return False
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in value):
+        return False
+
+    hostname = ""
+    port: Optional[int] = None
+    if value.startswith("["):
+        end_bracket = value.find("]")
+        if end_bracket <= 1:
+            return False
+        hostname = value[1:end_bracket]
+        rest = value[end_bracket + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False
+            port = int(rest[1:])
+    elif value.count(":") == 1:
+        hostname, port_s = value.rsplit(":", 1)
+        if not port_s.isdigit():
+            return False
+        port = int(port_s)
+    elif ":" in value:
+        return False
+    else:
+        hostname = value
+
+    if not _is_loopback_host(hostname):
+        return False
+    if port is not None and port != expected_port:
+        return False
+    return True
+
+
+def _validate_csrf_headers(headers: Any, expected_port: int) -> bool:
+    """Block cross-site browser requests via Sec-Fetch-Site and Origin validation."""
+    sfs = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sfs and sfs not in {"same-origin", "none"}:
+        return False
+
+    origin = (headers.get("Origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            return False
+        try:
+            parsed = urllib.parse.urlsplit(origin)
+        except Exception:
+            return False
+        if parsed.scheme != "http" or parsed.username or parsed.password or parsed.path not in {"", "/"}:
+            return False
+        if not parsed.hostname or not _is_loopback_host(parsed.hostname):
+            return False
+        o_port = parsed.port if parsed.port is not None else 80
+        if o_port != expected_port:
+            return False
+    return True
+
+
+def _read_status_env_nonsecret() -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    path = os.path.join(RUN_VPN_DIR, "status.env")
+    try:
+        if os.path.islink(path):
+            return out
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k in {"VPN_STATUS_PORT", "VPN_STATUS_BIND", "VPN_TUN_IFACE"}:
+                    out[k] = v.strip().strip("\"'")
+    except OSError:
+        pass
+    return out
+
 
 def read_text(path: str, default: str = "") -> str:
     try:
+        if os.path.islink(path):
+            return default
         with open(path, "r", encoding="utf-8") as f:
             return f.read().strip()
     except OSError:
         return default
 
 
+def read_status_snapshot() -> Dict[str, Any]:
+    path = os.path.join(RUN_VPN_DIR, "status-snapshot.json")
+    try:
+        if os.path.islink(path):
+            return {}
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def read_active_node_metadata() -> Dict[str, Any]:
     path = os.path.join(RUN_VPN_DIR, "active_node.json")
     try:
+        if os.path.islink(path):
+            return {}
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
@@ -76,54 +247,70 @@ def read_active_node_metadata() -> Dict[str, Any]:
 
 
 def read_cached_node_metrics(active_tag: str, node_id: str = "") -> Dict[str, Any]:
-    """Read strictly non-secret 0644 `nodes.metrics.json` & `ip_reputation_cache.json` without network calls."""
-    metrics_path = os.path.join(STATE_DIR, "nodes.metrics.json")
+    """Read strictly non-secret `nodes.metrics.json` & `ip_reputation_cache.json` without network calls."""
     entry: Dict[str, Any] = {}
-    try:
-        with open(metrics_path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        nodes_map = raw.get("nodes") if isinstance(raw, dict) and isinstance(raw.get("nodes"), dict) else raw
-        if isinstance(nodes_map, dict):
-            cand = nodes_map.get(active_tag) or (nodes_map.get(node_id) if node_id else None)
-            if isinstance(cand, dict):
-                entry = dict(cand)
-    except Exception:
-        pass
+    metrics_candidates = (
+        os.path.join(RUN_VPN_DIR, "nodes.metrics.json"),
+        os.path.join(STATE_DIR, "nodes.metrics.json"),
+    )
+    for metrics_path in metrics_candidates:
+        try:
+            if os.path.islink(metrics_path):
+                continue
+            with open(metrics_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            nodes_map = raw.get("nodes") if isinstance(raw, dict) and isinstance(raw.get("nodes"), dict) else raw
+            if isinstance(nodes_map, dict):
+                cand = nodes_map.get(active_tag) or (nodes_map.get(node_id) if node_id else None)
+                if isinstance(cand, dict):
+                    entry = dict(cand)
+                    break
+        except Exception:
+            continue
 
     ip_s = str(entry.get("exit_ip") or entry.get("server_ip") or "").strip()
     if ip_s and not entry.get("ip_flag"):
-        rep_path = os.path.join(STATE_DIR, "ip_reputation_cache.json")
-        try:
-            with open(rep_path, "r", encoding="utf-8") as f:
-                rep_cache = json.load(f)
-            if isinstance(rep_cache, dict):
-                kind = "exit_ip" if entry.get("exit_ip") else "entry_ip"
-                bucket = rep_cache.get(kind) if isinstance(rep_cache.get(kind), dict) else {}
-                hit = bucket.get(ip_s)
-                if isinstance(hit, dict) and hit.get("ip_flag"):
-                    entry["ip_flag"] = hit["ip_flag"]
-                    entry["verified_exit"] = (kind == "exit_ip")
-                    entry.setdefault("country", str(hit.get("country") or ""))
-                    entry.setdefault("org", str(hit.get("org") or ""))
-        except Exception:
-            pass
+        rep_candidates = (
+            os.path.join(RUN_VPN_DIR, "ip_reputation_cache.json"),
+            os.path.join(STATE_DIR, "ip_reputation_cache.json"),
+        )
+        for rep_path in rep_candidates:
+            try:
+                if os.path.islink(rep_path):
+                    continue
+                with open(rep_path, "r", encoding="utf-8") as f:
+                    rep_cache = json.load(f)
+                if isinstance(rep_cache, dict):
+                    kind = "exit_ip" if entry.get("exit_ip") else "entry_ip"
+                    bucket = rep_cache.get(kind) if isinstance(rep_cache.get(kind), dict) else {}
+                    hit = bucket.get(ip_s)
+                    if isinstance(hit, dict) and hit.get("ip_flag"):
+                        entry["ip_flag"] = hit["ip_flag"]
+                        entry["verified_exit"] = kind == "exit_ip"
+                        entry.setdefault("country", str(hit.get("country") or ""))
+                        entry.setdefault("org", str(hit.get("org") or ""))
+                        break
+            except Exception:
+                continue
     return entry
 
 
 def is_tun_up() -> bool:
+    tun_iface = _read_status_env_nonsecret().get("VPN_TUN_IFACE") or TUN_IFACE
     try:
-        res = subprocess.run(["ip", "link", "show", TUN_IFACE], capture_output=True, timeout=2)
+        res = subprocess.run(["ip", "link", "show", tun_iface], capture_output=True, timeout=2)
         return res.returncode == 0
     except Exception:
         return False
 
 
 def get_tun_details() -> Tuple[str, int]:
+    tun_iface = _read_status_env_nonsecret().get("VPN_TUN_IFACE") or TUN_IFACE
     tun_ip = ""
     tun_mtu = 0
     try:
         res = subprocess.run(
-            ["ip", "-4", "-o", "addr", "show", "dev", TUN_IFACE],
+            ["ip", "-4", "-o", "addr", "show", "dev", tun_iface],
             capture_output=True,
             text=True,
             timeout=2,
@@ -138,7 +325,7 @@ def get_tun_details() -> Tuple[str, int]:
         pass
     try:
         res2 = subprocess.run(
-            ["ip", "-o", "link", "show", "dev", TUN_IFACE],
+            ["ip", "-o", "link", "show", "dev", tun_iface],
             capture_output=True,
             text=True,
             timeout=2,
@@ -156,7 +343,7 @@ def get_singbox_pid() -> str:
     try:
         res = subprocess.run(["pgrep", "-x", "sing-box"], capture_output=True, text=True, timeout=2)
         if res.returncode == 0:
-            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().isdigit()]
             return lines[0] if lines else ""
         return ""
     except Exception:
@@ -192,55 +379,6 @@ def get_host_timezone() -> str:
     except OSError:
         pass
     return time.tzname[0] if time.tzname else ""
-
-
-def query_clash_proxies() -> Dict[str, Any]:
-    secret = read_text(os.path.join(RUN_VPN_DIR, "clash_secret"))
-    if not secret:
-        return {}
-    req = urllib.request.Request(
-        f"{CLASH_API_URL}/proxies",
-        headers={"Authorization": f"Bearer {secret}"},
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(req, timeout=2) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            return data.get("proxies", {}) if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def resolve_active_node(proxies: Dict[str, Any]) -> Tuple[str, str, Optional[int], int, int]:
-    selector = proxies.get("proxy-select", {})
-    sel_now = selector.get("now") or "n/a"
-
-    all_nodes = [
-        name for name in (proxies.get("auto-proxy", {}).get("all") or [])
-        if name not in {"auto-proxy", "proxy-select", "direct"}
-    ]
-    reachable = 0
-    for name in all_nodes:
-        hist = (proxies.get(name) or {}).get("history") or []
-        if hist and isinstance(hist[-1].get("delay"), (int, float)) and hist[-1]["delay"] > 0:
-            reachable += 1
-
-    leaf = sel_now
-    if sel_now == "auto-proxy":
-        auto = proxies.get("auto-proxy", {})
-        leaf = auto.get("now") or (
-            f"selecting ({reachable}/{len(all_nodes)} ready)" if all_nodes else "selecting..."
-        )
-
-    leaf_obj = proxies.get(leaf, {})
-    delay_ms: Optional[int] = None
-    history = leaf_obj.get("history") or []
-    if isinstance(history, list) and history:
-        last_d = history[-1].get("delay")
-        if isinstance(last_d, (int, float)) and last_d > 0:
-            delay_ms = int(last_d)
-
-    return sel_now, leaf, delay_ms, reachable, len(all_nodes)
 
 
 def _parse_geoip_payload(provider: str, kind: str, body: str) -> Optional[Dict[str, str]]:
@@ -281,40 +419,11 @@ def _parse_geoip_payload(provider: str, kind: str, body: str) -> Optional[Dict[s
     }
 
 
-def _probe_ip_reputation(timeout: float = 2.0) -> Dict[str, Any]:
-    """
-    Fast optional IP reputation lookup (hosting/proxy/mobile flags + timezone) via ip-api.com.
-    Never fails the main egress check if rate-limited or unreachable.
-    """
-    url = (
-        "http://ip-api.com/json/"
-        "?fields=status,country,countryCode,city,isp,org,as,timezone,mobile,proxy,hosting,query"
-    )
-    ok, body, _ = _http_get_text(url, timeout=timeout)
-    if not ok or not body.strip():
-        return {"checked": False}
-    try:
-        data = json.loads(body)
-        if not isinstance(data, dict) or data.get("status") != "success":
-            return {"checked": False}
-        return {
-            "checked": True,
-            "proxy": bool(data.get("proxy", False)),
-            "hosting": bool(data.get("hosting", False)),
-            "mobile": bool(data.get("mobile", False)),
-            "isp": str(data.get("isp") or "").strip(),
-            "org": str(data.get("org") or "").strip(),
-            "asn": str(data.get("as") or "").strip(),
-            "timezone": str(data.get("timezone") or "").strip(),
-            "city": str(data.get("city") or "").strip(),
-            "country": str(data.get("countryCode") or data.get("country") or "").strip(),
-            "ip": str(data.get("query") or "").strip(),
-        }
-    except Exception:
-        return {"checked": False}
-
-
 def _http_get_text(url: str, timeout: float = 3.0) -> Tuple[bool, str, str]:
+    # Strictly HTTPS-only and no redirects
+    if not url.lower().startswith("https://"):
+        return False, "", "refusing non-HTTPS probe URL"
+
     curl_bin = shutil.which("curl")
     if curl_bin:
         try:
@@ -324,6 +433,8 @@ def _http_get_text(url: str, timeout: float = 3.0) -> Tuple[bool, str, str]:
                     "-4",
                     "--noproxy",
                     "*",
+                    "--max-redirs",
+                    "0",
                     "-fsS",
                     "--max-time",
                     f"{max(1.0, float(timeout)):.1f}",
@@ -338,7 +449,7 @@ def _http_get_text(url: str, timeout: float = 3.0) -> Tuple[bool, str, str]:
                 timeout=timeout + 0.8,
             )
             if proc.returncode == 0:
-                return True, proc.stdout, ""
+                return True, proc.stdout[:MAX_GEOIP_BYTES], ""
             err_msg = (proc.stderr or proc.stdout or f"curl exit {proc.returncode}").strip()
             return False, "", err_msg.splitlines()[-1][:180] if err_msg else f"curl exit {proc.returncode}"
         except subprocess.TimeoutExpired:
@@ -351,25 +462,52 @@ def _http_get_text(url: str, timeout: float = 3.0) -> Tuple[bool, str, str]:
             url,
             headers={"User-Agent": "devinfra-host-vpn-status/1.0", "Accept": "application/json, text/plain"},
         )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
         with opener.open(req, timeout=timeout) as resp:
-            return True, resp.read().decode("utf-8", errors="ignore"), ""
+            if getattr(resp, "status", 0) != 200:
+                return False, "", f"HTTP {getattr(resp, 'status', 0)}"
+            return True, resp.read(MAX_GEOIP_BYTES).decode("utf-8", errors="ignore"), ""
     except Exception as exc:
         return False, "", str(exc)[:180]
 
 
 def _probe_http_204(timeout: float = 3.0) -> Tuple[bool, str]:
     curl_bin = shutil.which("curl")
+    probe_urls = _get_probe_urls()
+    proc_lock = threading.Lock()
+    active_procs: List[subprocess.Popen[str]] = []
 
-    def _one(url: str) -> Tuple[bool, str]:
-        if curl_bin:
+    def _terminate_losers(winner_proc: Optional[subprocess.Popen[str]] = None) -> None:
+        with proc_lock:
+            to_kill = [p for p in active_procs if p is not winner_proc and p.poll() is None]
+        for p in to_kill:
             try:
-                proc = subprocess.run(
+                p.terminate()
+            except OSError:
+                pass
+        for p in to_kill:
+            try:
+                p.wait(timeout=0.2)
+            except Exception:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+
+    def _one(url: str) -> Tuple[bool, str, Optional[subprocess.Popen[str]]]:
+        if not url.lower().startswith("https://"):
+            return False, "refusing non-HTTPS probe URL", None
+        if curl_bin:
+            proc: Optional[subprocess.Popen[str]] = None
+            try:
+                proc = subprocess.Popen(
                     [
                         curl_bin,
                         "-4",
                         "--noproxy",
                         "*",
+                        "--max-redirs",
+                        "0",
                         "-sS",
                         "--connect-timeout",
                         "2",
@@ -381,40 +519,51 @@ def _probe_http_204(timeout: float = 3.0) -> Tuple[bool, str]:
                         "%{http_code}",
                         url,
                     ],
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    timeout=timeout + 0.8,
                 )
-                code = (proc.stdout or "").strip()
-                if proc.returncode == 0 and code in {"200", "204"}:
-                    return True, ""
-                err_msg = (proc.stderr or f"HTTP {code or '000'}").strip()
-                return False, err_msg.splitlines()[-1][:180]
+                with proc_lock:
+                    active_procs.append(proc)
+                out, err = proc.communicate(timeout=timeout + 0.8)
+                code = (out or "").strip()
+                if proc.returncode == 0 and code == "204":
+                    return True, "", proc
+                err_msg = (err or f"HTTP {code or '000'}").strip()
+                return False, err_msg.splitlines()[-1][:180], proc
             except subprocess.TimeoutExpired:
-                return False, f"egress/DNS probe timed out (>{timeout:.1f}s)"
+                if proc is not None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=0.2)
+                    except Exception:
+                        pass
+                return False, f"egress/DNS probe timed out (>{timeout:.1f}s)", proc
             except Exception as exc:
-                return False, str(exc)[:180]
+                return False, str(exc)[:180], proc
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "devinfra-host-vpn-status/1.0"})
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
             with opener.open(req, timeout=timeout) as resp:
-                if getattr(resp, "status", 200) in {200, 204}:
-                    return True, ""
+                if getattr(resp, "status", 0) == 204:
+                    return True, "", None
+                return False, f"HTTP {getattr(resp, 'status', 0)}", None
         except Exception as exc:
-            return False, str(exc)[:180]
-        return False, "no connectivity"
+            return False, str(exc)[:180], None
 
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(CONNECTIVITY_204_URLS))
-    futs = [pool.submit(_one, u) for u in CONNECTIVITY_204_URLS]
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(probe_urls))
+    futs = [pool.submit(_one, u) for u in probe_urls]
     last_err = "no connectivity"
     try:
         for fut in concurrent.futures.as_completed(futs):
-            ok, err = fut.result()
+            ok, err, proc = fut.result()
             if ok:
+                _terminate_losers(winner_proc=proc)
                 return True, ""
             if err:
                 last_err = err
     finally:
+        _terminate_losers(winner_proc=None)
         pool.shutdown(wait=False, cancel_futures=True)
     return False, last_err
 
@@ -449,15 +598,6 @@ def _probe_egress_once() -> Dict[str, Any]:
                 continue
             if parsed:
                 result.update({"ok": True, **parsed})
-                rep = _probe_ip_reputation(timeout=1.8)
-                result["reputation"] = rep
-                if rep.get("checked"):
-                    if not result.get("city") and rep.get("city"):
-                        result["city"] = rep["city"]
-                    if not result.get("timezone") and rep.get("timezone"):
-                        result["timezone"] = rep["timezone"]
-                    if not result.get("org") and (rep.get("asn") or rep.get("isp")):
-                        result["org"] = rep.get("asn") or rep.get("isp")
                 return result
         elif "429" in err:
             any_http_429 = True
@@ -480,9 +620,16 @@ def probe_egress(
         cached = _EGRESS_CACHE["data"]
         cached_ts = _EGRESS_CACHE["ts"]
         geoip_ts = _EGRESS_CACHE["geoip_ts"]
+        last_bust_ts = _EGRESS_CACHE["last_bust_ts"]
         cached_node = _EGRESS_CACHE["node"]
         cached_pid = _EGRESS_CACHE.get("sb_pid", "")
         cached_mode = _EGRESS_CACHE.get("mode", "")
+
+        # OBS-04 / RT-13: enforce BUST_COOLDOWN on refresh/bust requests to prevent probe amplification
+        if (force or bust_geoip) and cached is not None and (now - last_bust_ts) < BUST_COOLDOWN:
+            return cached
+        if force or bust_geoip:
+            _EGRESS_CACHE["last_bust_ts"] = now
 
     same_session = (
         ((not active_node) or (cached_node == active_node))
@@ -527,83 +674,153 @@ def probe_egress(
     return result
 
 
-def _strict_down_egress(mode: str, sb_pid: str, tun_up: bool) -> Optional[Dict[str, Any]]:
-    # ST-G13: when strict kill-switch is armed and sing-box or TUN is down, egress is guaranteed blocked;
-    # avoid 4-8s synchronous DNS/HTTPS timeouts that stall /api/status and `vpn-ctl status`.
+def _probe_gate_reason(mode: str, state: str, sb_pid: str, tun_up: bool) -> Optional[Dict[str, Any]]:
+    """Fail-closed probe gating: active probes allowed ONLY in verified strict+UP tunnel."""
     if mode != "strict":
-        return None
+        return {
+            "ok": False,
+            "ip": "",
+            "country": "",
+            "org": "",
+            "error": f"live probe paused (mode={mode or 'unknown'})",
+        }
     if not sb_pid:
-        return {"ok": False, "ip": "", "country": "", "org": "", "error": "sing-box stopped (blocked by strict kill-switch)"}
+        return {
+            "ok": False,
+            "ip": "",
+            "country": "",
+            "org": "",
+            "error": "sing-box stopped (blocked by strict kill-switch)",
+        }
     if not tun_up:
-        return {"ok": False, "ip": "", "country": "", "org": "", "error": f"{TUN_IFACE} interface down (blocked by strict kill-switch)"}
+        return {
+            "ok": False,
+            "ip": "",
+            "country": "",
+            "org": "",
+            "error": f"{TUN_IFACE} interface down (blocked by strict kill-switch)",
+        }
+    if state != "UP":
+        return {
+            "ok": False,
+            "ip": "",
+            "country": "",
+            "org": "",
+            "error": f"live probe paused (state={state or 'UNKNOWN'})",
+        }
     return None
+
+
+def _has_active_client() -> bool:
+    return (time.monotonic() - _LAST_CLIENT_TS) < CLIENT_ACTIVE_WINDOW
+
+
+def _touch_client() -> None:
+    global _LAST_CLIENT_TS
+    _LAST_CLIENT_TS = time.monotonic()
 
 
 def _background_egress_refresher() -> None:
     while True:
         try:
-            mode = read_text(os.path.join(RUN_VPN_DIR, "mode"), "strict")
-            sb_pid = get_singbox_pid()
-            tun_up = is_tun_up()
-            fast_down = _strict_down_egress(mode, sb_pid, tun_up)
-            if fast_down is not None:
-                with _EGRESS_LOCK:
-                    _EGRESS_CACHE["ts"] = time.monotonic()
-                    _EGRESS_CACHE["data"] = fast_down
-                    _EGRESS_CACHE["sb_pid"] = sb_pid
-                    _EGRESS_CACHE["mode"] = mode
-            else:
-                proxies = query_clash_proxies()
-                _, leaf_node, _, _, _ = resolve_active_node(proxies)
-                probe_egress(force=True, active_node=leaf_node, sb_pid=sb_pid, mode=mode)
+            if _has_active_client():
+                snap = read_status_snapshot()
+                mode = str(snap.get("mode") or read_text(os.path.join(RUN_VPN_DIR, "mode"), "strict"))
+                state = str(snap.get("state") or read_text(os.path.join(RUN_VPN_DIR, "state"), "UNKNOWN"))
+                sb_pid = get_singbox_pid()
+                tun_up = is_tun_up()
+                blocked = _probe_gate_reason(mode, state, sb_pid, tun_up)
+                if blocked is not None:
+                    with _EGRESS_LOCK:
+                        _EGRESS_CACHE["ts"] = time.monotonic()
+                        _EGRESS_CACHE["data"] = blocked
+                        _EGRESS_CACHE["sb_pid"] = sb_pid
+                        _EGRESS_CACHE["mode"] = mode
+                else:
+                    leaf_node = str(snap.get("active_node") or read_active_node_metadata().get("tag") or "")
+                    probe_egress(force=False, active_node=leaf_node, sb_pid=sb_pid, mode=mode)
         except Exception:
             pass
         time.sleep(EGRESS_CACHE_TTL)
 
 
+_SAFE_LOG_URLS = frozenset(
+    {
+        "https://www.gstatic.com/generate_204",
+        "https://cp.cloudflare.com/generate_204",
+        "https://ipinfo.io/json",
+        "https://api.ip.sb/geoip",
+        "https://ipwho.is/",
+        "https://ifconfig.me/ip",
+    }
+)
+
+
+def _mask_dashboard_url(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    trailing = ""
+    while raw and raw[-1] in ".,;:":
+        trailing = raw[-1] + trailing
+        raw = raw[:-1]
+    if raw in _SAFE_LOG_URLS:
+        return raw + trailing
+    try:
+        p = urllib.parse.urlsplit(raw)
+        if (
+            p.scheme == "http"
+            and p.hostname
+            and _is_loopback_host(p.hostname)
+            and not p.username
+            and not p.password
+            and not p.query
+            and p.path in {"", "/", "/healthz", "/api/status", "/status"}
+        ):
+            return raw + trailing
+    except Exception:
+        pass
+    return "<url-redacted>" + trailing
+
+
 def _redact_log_line(line: str) -> str:
-    cleaned = re.sub(r"https?://[^\s]+", "<url-redacted>", line.strip())
-    cleaned = re.sub(r"(?i)(Bearer\s+)[^\s\"']+", r"\1<redacted>", cleaned)
-    cleaned = re.sub(r"(?i)((?:password|secret|token|uuid)\s*[:=]\s*)[^\s\"',;]+", r"\1<redacted>", cleaned)
-    return cleaned
+    cleaned = _FALLBACK_URL_RE.sub(_mask_dashboard_url, line.strip())
+    if _shared_redact_text is not None:
+        cleaned = _shared_redact_text(cleaned)
+        return _FALLBACK_URL_RE.sub(_mask_dashboard_url, cleaned)
+    cleaned = _FALLBACK_SHARE_RE.sub(lambda m: f"{m.group(1)}://<redacted>", cleaned)
+    cleaned = _FALLBACK_HEADER_RE.sub(r"\1\2<redacted>", cleaned)
+    cleaned = _FALLBACK_AUTH_RE.sub(r"\1 <redacted>", cleaned)
+    cleaned = _FALLBACK_UUID_RE.sub("<uuid-redacted>", cleaned)
+    cleaned = _FALLBACK_KV_RE.sub(r"\1\2<redacted>", cleaned)
+    return _FALLBACK_URL_RE.sub(_mask_dashboard_url, cleaned)
 
 
 def tail_singbox_errors(limit: int = 8) -> List[str]:
-    """Read recent sing-box WARN/ERROR/FATAL lines from file log or systemd journal."""
+    """D4: Read recent sing-box WARN/ERROR/FATAL lines strictly from sing-box.log (zero journalctl!)."""
     file_path = os.path.join(LOG_DIR, "sing-box.log")
-    if os.path.isfile(file_path):
-        try:
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()[-200:]
-            errs = [_redact_log_line(ln) for ln in lines if ("ERROR" in ln or "FATAL" in ln or "WARN" in ln)]
-            return errs[-limit:]
-        except OSError:
-            pass
-
-    if shutil.which("journalctl"):
-        try:
-            proc = subprocess.run(
-                ["journalctl", "-u", SINGBOX_UNIT, "-n", "120", "--no-pager", "-o", "short-iso"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
-            if proc.returncode == 0:
-                errs = [
-                    _redact_log_line(ln)
-                    for ln in proc.stdout.splitlines()
-                    if ("ERROR" in ln or "FATAL" in ln or "WARN" in ln)
-                ]
-                return errs[-limit:]
-        except Exception:
-            pass
-    return []
+    if not os.path.isfile(file_path) or os.path.islink(file_path):
+        return []
+    try:
+        with open(file_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(0, size - MAX_LOG_TAIL_BYTES)
+            f.seek(start)
+            chunk = f.read().decode("utf-8", errors="ignore")
+        lines = chunk.splitlines()[-200:]
+        errs = [_redact_log_line(ln) for ln in lines if ("ERROR" in ln or "FATAL" in ln or "WARN" in ln)]
+        return errs[-limit:]
+    except OSError:
+        return []
 
 
 def collect_status(force_egress: bool = False, skip_egress: bool = False, bust_geoip: bool = False) -> Dict[str, Any]:
-    mode = read_text(os.path.join(RUN_VPN_DIR, "mode"), "strict")
-    state = read_text(os.path.join(RUN_VPN_DIR, "state"), "UNKNOWN")
-    agent_policy = read_text(os.path.join(RUN_VPN_DIR, "policy"), os.environ.get("VPN_AGENT_POLICY", "open") or "open")
+    snap = read_status_snapshot()
+    mode = str(snap.get("mode") or read_text(os.path.join(RUN_VPN_DIR, "mode"), "strict"))
+    state = str(snap.get("state") or read_text(os.path.join(RUN_VPN_DIR, "state"), "UNKNOWN"))
+    agent_policy = str(
+        snap.get("policy")
+        or read_text(os.path.join(RUN_VPN_DIR, "policy"), os.environ.get("VPN_AGENT_POLICY", "open") or "open")
+    )
     node_info = read_active_node_metadata()
     tun_up = is_tun_up()
     tun_ip, tun_mtu = get_tun_details()
@@ -614,28 +831,30 @@ def collect_status(force_egress: bool = False, skip_egress: bool = False, bust_g
     sb_pid = get_singbox_pid()
     sb_uptime = get_singbox_uptime(sb_pid) if sb_pid else ""
     host_tz = get_host_timezone()
-    proxies = query_clash_proxies()
-    sel_now, leaf_node, delay_ms, reachable_count, total_nodes = resolve_active_node(proxies)
-    if leaf_node == "n/a" and node_info.get("tag"):
-        leaf_node = str(node_info["tag"])
+
+    leaf_node = str(snap.get("active_node") or node_info.get("tag") or "n/a")
+    sel_now = str(node_info.get("selector_now") or leaf_node)
     node_id = str(node_info.get("node_id") or "")
     cached_metric = read_cached_node_metrics(leaf_node, node_id=node_id)
-    if delay_ms is None and isinstance(cached_metric.get("latency_ms"), (int, float)) and cached_metric["latency_ms"] > 0:
+    delay_ms: Optional[int] = None
+    if isinstance(cached_metric.get("latency_ms"), (int, float)) and cached_metric["latency_ms"] > 0:
         delay_ms = int(cached_metric["latency_ms"])
-    node_source = str(node_info.get("source") or cached_metric.get("source") or "")
-    auto_proxy_now = (proxies.get("auto-proxy") or {}).get("now") or ""
+    node_source = str(snap.get("source") or node_info.get("source") or cached_metric.get("source") or "")
     pin_mode = str(node_info.get("pin_mode") or ("AUTO" if sel_now == "auto-proxy" else "MANUAL"))
     auto_failover = bool(node_info.get("auto_failover", False))
-    catalog_total = int(node_info.get("catalog_total") or total_nodes or 0)
+    snap_node_count = int(snap.get("node_count") or 0) if isinstance(snap.get("node_count"), (int, float)) else 0
+    catalog_total = int(node_info.get("catalog_total") or snap_node_count or 0)
+    clash_ok = bool(snap.get("clash_ok", False))
+    tun_iface = _read_status_env_nonsecret().get("VPN_TUN_IFACE") or TUN_IFACE
 
     if skip_egress:
         with _EGRESS_LOCK:
             cached = _EGRESS_CACHE["data"]
         egress = cached or {"ok": False, "ip": "", "country": "", "org": "", "error": "fast-mode (skipped)"}
     else:
-        fast_down = _strict_down_egress(mode, sb_pid, tun_up)
-        if fast_down is not None:
-            egress = fast_down
+        blocked = _probe_gate_reason(mode, state, sb_pid, tun_up)
+        if blocked is not None:
+            egress = blocked
         else:
             egress = probe_egress(
                 force=force_egress,
@@ -652,7 +871,9 @@ def collect_status(force_egress: bool = False, skip_egress: bool = False, bust_g
         "pin_mode": pin_mode,
         "auto_failover": auto_failover,
         "agent_policy": agent_policy,
-        "tun_iface": TUN_IFACE,
+        "clash_ok": clash_ok,
+        "snapshot_updated_at": int(snap.get("updated_at") or 0),
+        "tun_iface": tun_iface,
         "tun_up": tun_up,
         "tun_ip": tun_ip,
         "tun_mtu": tun_mtu,
@@ -660,13 +881,13 @@ def collect_status(force_egress: bool = False, skip_egress: bool = False, bust_g
         "singbox_uptime": sb_uptime,
         "host_timezone": host_tz,
         "selector_now": sel_now,
-        "auto_proxy_now": auto_proxy_now,
+        "auto_proxy_now": "",
         "active_node": leaf_node,
         "source": node_source,
         "node_id": node_id,
         "delay_ms": delay_ms,
-        "reachable_nodes": reachable_count,
-        "total_nodes": total_nodes,
+        "reachable_nodes": snap_node_count,
+        "total_nodes": snap_node_count,
         "catalog_total": catalog_total,
         "node_info": node_info,
         "cached_metric": cached_metric,
@@ -713,15 +934,19 @@ def render_html(st: Dict[str, Any]) -> str:
         if node_info.get("server") and node_info.get("server_port")
         else "n/a"
     )
-    sb_str = f"RUNNING ({st['singbox_uptime']})" if st.get("singbox_running") and st.get("singbox_uptime") else (
-        "RUNNING" if st.get("singbox_running") else "STOPPED"
+    sb_str = (
+        f"RUNNING ({st['singbox_uptime']})"
+        if st.get("singbox_running") and st.get("singbox_uptime")
+        else ("RUNNING" if st.get("singbox_running") else "STOPPED")
     )
     tun_extra = " | ".join(
-        p for p in (
+        p
+        for p in (
             st.get("tun_ip") or "",
             f"MTU {st['tun_mtu']}" if st.get("tun_mtu") else "",
             f"stack={node_info['tun_stack']}" if node_info.get("tun_stack") else "",
-        ) if p
+        )
+        if p
     )
     tun_str = f"{'UP' if st['tun_up'] else 'DOWN'}" + (f" ({tun_extra})" if tun_extra else "")
 
@@ -823,7 +1048,14 @@ def render_html(st: Dict[str, Any]) -> str:
 """
 
 
+class StatusServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class StatusHandler(BaseHTTPRequestHandler):
+    timeout = 5
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
@@ -846,6 +1078,18 @@ class StatusHandler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self) -> None:
+        if len(self.path) > 2048:
+            self._send_bytes(414, "text/plain; charset=utf-8", b"URI Too Long\n")
+            return
+
+        expected_port = self.server.server_port
+        if not _validate_host_header(self.headers.get_all("Host"), expected_port):
+            self._send_bytes(403, "text/plain; charset=utf-8", b"Forbidden: invalid Host header\n")
+            return
+        if not _validate_csrf_headers(self.headers, expected_port):
+            self._send_bytes(403, "text/plain; charset=utf-8", b"Forbidden: cross-site request rejected\n")
+            return
+
         parsed = urllib.parse.urlsplit(self.path)
         q = urllib.parse.parse_qs(parsed.query)
         force = q.get("refresh", ["0"])[0] == "1"
@@ -856,11 +1100,13 @@ class StatusHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, "application/json; charset=utf-8", b'{"status":"ok"}\n')
             return
         if parsed.path == "/api/status":
+            _touch_client()
             data = collect_status(force_egress=force, skip_egress=fast, bust_geoip=bust)
             body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
             self._send_bytes(200, "application/json; charset=utf-8", body)
             return
         if parsed.path in {"/", "/index.html", "/status"}:
+            _touch_client()
             data = collect_status(force_egress=force, skip_egress=fast, bust_geoip=bust)
             body = render_html(data).encode("utf-8")
             self._send_bytes(200, "text/html; charset=utf-8", body)
@@ -874,8 +1120,10 @@ class StatusHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    if not _is_loopback_host(HOST):
+        raise SystemExit(f"[host-vpn-status] ERROR: Refusing non-loopback bind address '{HOST}'.")
     threading.Thread(target=_background_egress_refresher, name="egress-refresher", daemon=True).start()
-    server = ThreadingHTTPServer((HOST, PORT), StatusHandler)
+    server = StatusServer((HOST, PORT), StatusHandler)
     print(f"[host-vpn-status] Listening on http://{HOST}:{PORT}", flush=True)
     server.serve_forever()
 

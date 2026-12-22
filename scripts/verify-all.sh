@@ -32,24 +32,31 @@ echo "Root: ${ROOT_DIR}"
 # ------------------------------------------------------------------------------
 echo "[1/6] Checking LF-only line endings..."
 if python3 - <<'PYEOF'
-import os, sys
+import subprocess, sys
 from pathlib import Path
 
-root = Path(".")
-skip_dirs = {".git", "__pycache__", ".tools", ".venv", ".pytest_cache", "diagnostics"}
 skip_exts = {".zip", ".gz", ".png", ".jpg", ".jpeg", ".pyc", ".pyo", ".db", ".bin"}
+proc = subprocess.run(["git", "ls-files", "-z"], capture_output=True)
+if proc.returncode == 0 and proc.stdout:
+    candidates = [Path(p.decode("utf-8", errors="surrogateescape")) for p in proc.stdout.split(b"\x00") if p]
+else:
+    import os
+    skip_dirs = {".git", "__pycache__", ".tools", ".venv", ".pytest_cache", "diagnostics"}
+    candidates = []
+    for dp, dns, fns in os.walk("."):
+        dns[:] = [d for d in dns if d not in skip_dirs]
+        for fn in fns:
+            candidates.append(Path(dp) / fn)
+
 bad = []
-for dp, dns, fns in os.walk(root):
-    dns[:] = [d for d in dns if d not in skip_dirs]
-    for fn in fns:
-        p = Path(dp) / fn
-        if p.suffix.lower() in skip_exts:
-            continue
-        data = p.read_bytes()
-        if b"\x00" in data:
-            continue
-        if b"\r\n" in data:
-            bad.append(str(p))
+for p in candidates:
+    if not p.is_file() or p.suffix.lower() in skip_exts:
+        continue
+    data = p.read_bytes()
+    if b"\x00" in data:
+        continue
+    if b"\r\n" in data:
+        bad.append(str(p))
 if bad:
     sys.stderr.write("CRLF detected in: " + ", ".join(bad) + "\n")
     sys.exit(1)
@@ -105,8 +112,8 @@ fi
 # [4/6] Python syntax + stdlib-only import audit (+ optional ruff)
 # ------------------------------------------------------------------------------
 echo "[4/6] Checking Python syntax and stdlib-only constraint..."
-if python3 - <<'PYEOF'
-import ast, os, py_compile, sys
+if PYTHONDONTWRITEBYTECODE=1 python3 - <<'PYEOF'
+import ast, os, py_compile, sys, tempfile
 from pathlib import Path
 
 py_files = []
@@ -119,8 +126,9 @@ for base in ("lib", "tests"):
             if fn.endswith(".py"):
                 py_files.append(Path(dp) / fn)
 
-for pf in py_files:
-    py_compile.compile(str(pf), doraise=True)
+with tempfile.TemporaryDirectory(prefix="uvpn-pyc-") as tmpdir:
+    for idx, pf in enumerate(py_files):
+        py_compile.compile(str(pf), cfile=os.path.join(tmpdir, f"{idx}.pyc"), doraise=True)
 
 stdlib = set(getattr(sys, "stdlib_module_names", ()))
 local_roots = {"ubuntu_vpn", "vpn_sub_updater", "vpn_status_server", "test_host_vpn"}
@@ -197,6 +205,7 @@ for p in scan_targets:
         errors.append(f"Forbidden host OUTPUT chain flush found in {p}")
 
 # 2. Static config.json.example must never include 'direct' in proxy-select (Red Line #2)
+#    and must NOT exclude wholesale 169.254.0.0/16 or fc00::/7, and must block all 6 metadata CIDRs.
 cfg_ex = Path("config/config.json.example")
 if cfg_ex.is_file():
     cfg = json.loads(cfg_ex.read_text(encoding="utf-8"))
@@ -204,8 +213,29 @@ if cfg_ex.is_file():
         if isinstance(ob, dict) and ob.get("tag") == "proxy-select":
             if "direct" in (ob.get("outbounds") or []):
                 errors.append("Forbidden 'direct' outbound inside proxy-select in config/config.json.example")
+    for ib in cfg.get("inbounds") or []:
+        if isinstance(ib, dict) and ib.get("type") == "tun":
+            ex = set(ib.get("route_exclude_address") or [])
+            for bad_cidr in ("169.254.0.0/16", "fc00::/7"):
+                if bad_cidr in ex:
+                    errors.append(f"Unsafe wholesale metadata CIDR {bad_cidr} in config/config.json.example route_exclude_address")
+    req_meta = {
+        "169.254.169.254/32",
+        "169.254.170.2/32",
+        "169.254.169.250/32",
+        "169.254.169.253/32",
+        "fd00:ec2::254/128",
+        "100.100.100.200/32",
+    }
+    blocked = set()
+    for r in (cfg.get("route") or {}).get("rules") or []:
+        if isinstance(r, dict) and r.get("action") == "reject" and isinstance(r.get("ip_cidr"), list):
+            blocked.update(r["ip_cidr"])
+    missing_meta = req_meta - blocked
+    if missing_meta:
+        errors.append(f"Missing metadata reject CIDRs in config/config.json.example: {sorted(missing_meta)}")
 
-# 3. Default VPN_AUTO_FAILOVER=0, VPN_SINGLE_NODE_MODE=1, VPN_ALLOW_INSECURE=0 in vpn.env.example (Red Lines #1, #4)
+# 3. Default VPN_AUTO_FAILOVER=0, VPN_SINGLE_NODE_MODE=1, VPN_ALLOW_INSECURE=0, VPN_PROBE_NODES=0 in vpn.env.example
 env_ex = Path("config/vpn.env.example")
 if env_ex.is_file():
     env_txt = env_ex.read_text(encoding="utf-8")
@@ -215,18 +245,36 @@ if env_ex.is_file():
         errors.append("VPN_SINGLE_NODE_MODE must default to 1 in config/vpn.env.example")
     if re.search(r'^VPN_ALLOW_INSECURE\s*=\s*["\']?1["\']?\s*$', env_txt, re.M):
         errors.append("VPN_ALLOW_INSECURE must default to 0 in config/vpn.env.example")
+    if re.search(r'^VPN_PROBE_NODES\s*=\s*["\']?1["\']?\s*$', env_txt, re.M):
+        errors.append("VPN_PROBE_NODES must default to 0 in config/vpn.env.example")
 
-# 4. Strict HWID isolation & Strangler Fig shim invariants (Red Lines #5, #8)
+# 4. Strict HWID isolation, pinless Xray bool rejection, https->http downgrade block & Strangler Fig shim (Red Lines #4, #5, #8)
 if not Path("lib/vpn-sub-updater.py").is_file() or not Path("lib/ubuntu_vpn/__init__.py").is_file():
     errors.append("Missing Strangler Fig shim lib/vpn-sub-updater.py or package lib/ubuntu_vpn/__init__.py")
 else:
+    import urllib.request
     sys.path.insert(0, str(Path("lib").resolve()))
     from ubuntu_vpn.sources import PROFILE_USER_AGENTS, SubscriptionSource, source_sends_hwid_initially
+    from ubuntu_vpn.parsers.xray_json import _has_xray_tls_pin_or_verify_override
+    from ubuntu_vpn.fetcher import _SafeRedirectHandler
 
     if source_sends_hwid_initially(SubscriptionSource(name="n", url="https://example.net/sub", profile="nekobox", hwid="off")):
         errors.append("source_sends_hwid_initially leaked HWID to nekobox profile")
+    if source_sends_hwid_initially(SubscriptionSource(name="n2", url="https://example.net/sub", profile="nekobox", hwid="on")):
+        errors.append("source_sends_hwid_initially leaked HWID to nekobox profile with hwid=on")
     if source_sends_hwid_initially(SubscriptionSource(name="a", url="https://example.org/sub", profile="auto", hwid="auto")):
         errors.append("source_sends_hwid_initially leaked HWID to untrusted auto profile on initial contact")
+    if _has_xray_tls_pin_or_verify_override({"disableSystemRoot": True}):
+        errors.append("pinless disableSystemRoot granted TLS pin override")
+    if _has_xray_tls_pin_or_verify_override({"allowInsecureIfPinnedPeerCertificate": True}):
+        errors.append("pinless allowInsecureIfPinnedPeerCertificate granted TLS pin override")
+    try:
+        _SafeRedirectHandler().redirect_request(
+            urllib.request.Request("https://a.example.com/sub"), None, 302, "Found", {}, "http://a.example.com/sub"
+        )
+        errors.append("_SafeRedirectHandler allowed https->http downgrade")
+    except ValueError:
+        pass
     for ua in PROFILE_USER_AGENTS.get("nekobox", ()):
         if "clash" in ua.lower() or "mihomo" in ua.lower():
             errors.append(f"Out-of-scope Clash/Mihomo UA found in nekobox profile: {ua}")
@@ -246,7 +294,7 @@ fi
 # [6/6] Full unittest suite (+ real sing-box check if binary available)
 # ------------------------------------------------------------------------------
 echo "[6/6] Running unittest suite..."
-if python3 -m unittest discover -s tests -v; then
+if PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v; then
     pass "Full unittest suite passed"
 else
     fail "unittest suite failed"
@@ -257,7 +305,7 @@ if [[ ! -x "${ROOT_DIR}/.tools/sing-box" && -x "${ROOT_DIR}/scripts/ensure-singb
 fi
 
 SING_BOX_BIN=""
-for cand in "${ROOT_DIR}/.tools/sing-box" "/usr/local/lib/devinfra-vpn/sing-box" "$(command -v sing-box 2>/dev/null || true)"; do
+for cand in "${ROOT_DIR}/.tools/sing-box" "${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}/sing-box" "$(command -v sing-box 2>/dev/null || true)"; do
     if [[ -n "$cand" && -x "$cand" ]]; then
         SING_BOX_BIN="$cand"
         break

@@ -13,11 +13,14 @@ import secrets
 import socket
 import ssl
 import struct
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from ubuntu_vpn.config import (
+    DEFAULT_DEVICE_MODEL,
     DEFAULT_FWMARK,
     DEFAULT_SUB_USER_AGENT,
     FETCH_TIMEOUT,
@@ -25,11 +28,14 @@ from ubuntu_vpn.config import (
     MAX_SUB_BYTES,
     SO_MARK,
     STATE_DIR,
+    get_bootstrap_dns_servers,
+    get_ipv6_mode,
     is_ssrf_host,
     is_truthy,
     log,
     parse_upstream_proxy,
     read_text_file,
+    write_atomic_bytes,
 )
 
 def _encode_dns_query(hostname: str, txid: int) -> bytes:
@@ -57,8 +63,11 @@ def _skip_dns_name(packet: bytes, offset: int) -> int:
 def _parse_dns_a_response(packet: bytes, expected_txid: int) -> List[str]:
     if len(packet) < 12:
         return []
-    txid, _flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", packet[:12])
+    txid, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", packet[:12])
     if txid != expected_txid:
+        return []
+    # Require QR=1 (response), TC=0 (not truncated), and RCODE=0 (NOERROR) (SUB-12)
+    if (flags & 0x8000) == 0 or (flags & 0x0200) != 0 or (flags & 0x000F) != 0:
         return []
     offset = 12
     for _ in range(qdcount):
@@ -83,7 +92,7 @@ def _parse_dns_a_response(packet: bytes, expected_txid: int) -> List[str]:
 
 def _resolve_ipv4_marked(
     host: str,
-    dns_servers: Tuple[str, ...] = ("1.1.1.1", "8.8.8.8"),
+    dns_servers: Optional[Tuple[str, ...]] = None,
     timeout: float = 2.0,
     fwmark: int = DEFAULT_FWMARK,
 ) -> List[str]:
@@ -94,15 +103,17 @@ def _resolve_ipv4_marked(
     except ValueError:
         pass
 
-    for server in dns_servers:
+    servers = dns_servers if dns_servers is not None else get_bootstrap_dns_servers()
+    for server in servers:
         txid = random.randint(1, 65534)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.settimeout(timeout)
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, SO_MARK, fwmark)
-            except OSError:
-                pass
+            if fwmark:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, SO_MARK, fwmark)
+                except OSError as exc:
+                    log(f"Warning: SO_MARK={fwmark} failed for bootstrap DNS socket: {exc}")
             sock.sendto(_encode_dns_query(cleaned, txid), (server, 53))
             resp, _ = sock.recvfrom(1500)
             ips = _parse_dns_a_response(resp, txid)
@@ -126,22 +137,25 @@ def _create_marked_connection(
 ) -> socket.socket:
     host, port = address
     last_err: Optional[OSError] = None
+    fam = socket.AF_UNSPEC if get_ipv6_mode() == "tunnel" else socket.AF_INET
     ips = _resolve_ipv4_marked(host, timeout=min(float(timeout), 3.0), fwmark=fwmark)
     if not ips:
-        ips = [res[4][0] for res in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)]
+        ips = list(dict.fromkeys(res[4][0] for res in socket.getaddrinfo(host, port, fam, socket.SOCK_STREAM)))
 
     safe_ips = [ip_str for ip_str in ips if not is_ssrf_host(ip_str)]
     if ips and not safe_ips:
         raise ValueError(f"Resolved IP for {host} points to a blocked local/private network")
 
     for ip_str in safe_ips:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock_fam = socket.AF_INET6 if ":" in ip_str else socket.AF_INET
+        sock = socket.socket(sock_fam, socket.SOCK_STREAM)
         try:
             sock.settimeout(timeout)
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, SO_MARK, fwmark)
-            except OSError:
-                pass
+            if fwmark:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, SO_MARK, fwmark)
+                except OSError as exc:
+                    log(f"Warning: SO_MARK={fwmark} failed for marked socket: {exc}")
             if source_address:
                 sock.bind(source_address)
             sock.connect((ip_str, port))
@@ -195,11 +209,35 @@ class _SafeHTTPConnection(http.client.HTTPConnection):
         self.sock = _create_safe_connection((self.host, self.port), self.timeout or FETCH_TIMEOUT, self.source_address)
 
 
+def _origin_tuple(url: str) -> Tuple[str, str, int]:
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    raw_host = (parsed.hostname or "").strip().lower().rstrip(".")
+    try:
+        host = raw_host.encode("idna").decode("ascii").lower() if raw_host else ""
+    except (UnicodeError, ValueError):
+        host = raw_host
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+    return (scheme, host, int(port))
+
+
 class _SafeHTTPSConnection(http.client.HTTPSConnection):
     def connect(self) -> None:
         raw_sock = _create_safe_connection((self.host, self.port), self.timeout or FETCH_TIMEOUT, self.source_address)
         ctx = self._context if hasattr(self, "_context") else ssl.create_default_context()
-        self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+        try:
+            self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
 
 
 class _SafeHTTPHandler(urllib.request.HTTPHandler):
@@ -214,7 +252,64 @@ class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     max_redirections = 5
-    _HWID_HEADERS_LOWER = {"x-hwid", "x-device-os", "x-ver-os", "x-device-model"}
+    _SENSITIVE_REDIRECT_HEADERS_LOWER = {
+        "x-hwid",
+        "x-device-os",
+        "x-ver-os",
+        "x-device-model",
+        "authorization",
+        "cookie",
+    }
+
+    def __init__(
+        self,
+        *,
+        allowed_origins: Optional[set[Tuple[str, str, int]]] = None,
+        deadline: Optional[float] = None,
+    ) -> None:
+        super().__init__()
+        self._allowed_origins = allowed_origins
+        self._deadline = deadline
+
+    def http_error_302(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            fp.close()
+            raise TimeoutError("Subscription fetch deadline exceeded during redirect")
+        if "location" in headers:
+            newurl = headers["location"]
+        elif "uri" in headers:
+            newurl = headers["uri"]
+        else:
+            return None
+        newurl = urllib.parse.urljoin(req.full_url, newurl)
+        new_req = self.redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if hasattr(req, "redirect_dict"):
+            visited = req.redirect_dict
+            if (visited.get(newurl, 0) >= self.max_repeats) or (len(visited) >= self.max_redirections):
+                raise urllib.error.HTTPError(req.full_url, code, self.inf_msg + msg, headers, fp)
+        else:
+            visited = {}
+        visited[newurl] = visited.get(newurl, 0) + 1
+        new_req.redirect_dict = visited
+        # SUB-10: bound redirect body drain to 64 KiB instead of unbounded fp.read()
+        try:
+            fp.read(65536)
+        except Exception:
+            pass
+        try:
+            fp.close()
+        except Exception:
+            pass
+        rem = (
+            max(0.5, self._deadline - time.monotonic())
+            if self._deadline is not None
+            else (req.timeout if getattr(req, "timeout", None) is not None else FETCH_TIMEOUT)
+        )
+        return self.parent.open(new_req, timeout=rem)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     def redirect_request(
         self,
@@ -225,19 +320,25 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> Optional[urllib.request.Request]:
-        parsed = urllib.parse.urlsplit(newurl)
-        if parsed.scheme not in {"http", "https"}:
-            raise ValueError(f"Blocked redirect to unsupported scheme: {parsed.scheme}")
-        new_host = (parsed.hostname or "").strip().lower()
-        if is_ssrf_host(new_host):
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            raise TimeoutError("Subscription fetch deadline exceeded during redirect")
+        orig_origin = _origin_tuple(req.full_url)
+        new_origin = _origin_tuple(newurl)
+        if new_origin[0] not in {"http", "https"}:
+            raise ValueError(f"Blocked redirect to unsupported scheme: {new_origin[0]}")
+        # V3-NEW-11: unconditionally block https:// -> http:// downgrade redirects
+        if orig_origin[0] == "https" and new_origin[0] == "http":
+            raise ValueError("Blocked insecure https->http redirect downgrade")
+        if is_ssrf_host(new_origin[1]):
             raise ValueError("Blocked redirect to local or private address")
+        # F-P0-03: pin redirects to allowed bootstrap origins while DEVINFRA_BS is armed
+        if self._allowed_origins is not None and new_origin not in self._allowed_origins:
+            raise ValueError("Blocked cross-origin redirect during scoped bootstrap window")
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None:
-            orig_host = (urllib.parse.urlsplit(req.full_url).hostname or "").strip().lower()
-            if orig_host and new_host != orig_host:
-                for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
-                    for k in [hk for hk in list(hdr_dict.keys()) if hk.lower() in self._HWID_HEADERS_LOWER]:
-                        hdr_dict.pop(k, None)
+        if new_req is not None and new_origin != orig_origin:
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for k in [hk for hk in list(hdr_dict.keys()) if hk.lower() in self._SENSITIVE_REDIRECT_HEADERS_LOWER]:
+                    hdr_dict.pop(k, None)
         return new_req
 
 
@@ -250,7 +351,14 @@ class _MarkedHTTPSConnection(http.client.HTTPSConnection):
     def connect(self) -> None:
         raw_sock = _create_marked_connection((self.host, self.port), self.timeout or FETCH_TIMEOUT, self.source_address)
         ctx = self._context if hasattr(self, "_context") else ssl.create_default_context()
-        self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+        try:
+            self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
 
 
 class _MarkedHTTPHandler(urllib.request.HTTPHandler):
@@ -273,6 +381,13 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
+def _remaining_timeout(deadline: float, floor: float = 0.2) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("Upstream proxy handshake deadline exceeded")
+    return max(floor, rem)
+
+
 def _connect_via_upstream_proxy(
     address: Tuple[str, int],
     proxy_cfg: Dict[str, Any],
@@ -281,30 +396,35 @@ def _connect_via_upstream_proxy(
 ) -> socket.socket:
     """
     Open a tunneled TCP socket to (target_host, target_port) through an explicitly
-    configured VPN_UPSTREAM_PROXY (http:// CONNECT or socks5:// RFC 1928) (ST-4).
+    configured VPN_UPSTREAM_PROXY (http:// CONNECT or socks5:// RFC 1928) (ST-4, SUB-09).
     """
     target_host, target_port = address
     if is_ssrf_host(target_host):
         raise ValueError(f"Blocked local/private subscription host: {target_host}")
+    if any(ch in target_host for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid target host characters")
 
     proxy_host = str(proxy_cfg["server"])
     proxy_port = int(proxy_cfg["server_port"])
     proxy_type = str(proxy_cfg["type"])
     username = str(proxy_cfg.get("username") or "")
     password = str(proxy_cfg.get("password") or "")
+    if any(ch in username or ch in password for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid upstream proxy credential characters")
 
+    deadline = time.monotonic() + max(0.5, float(timeout))
     infos = socket.getaddrinfo(proxy_host, proxy_port, 0, socket.SOCK_STREAM)
     last_err: Optional[OSError] = None
     sock: Optional[socket.socket] = None
     for family, socktype, proto, _canon, sockaddr in infos:
         cand = socket.socket(family, socktype, proto)
         try:
-            cand.settimeout(timeout)
+            cand.settimeout(_remaining_timeout(deadline))
             if use_fwmark:
                 try:
                     cand.setsockopt(socket.SOL_SOCKET, SO_MARK, DEFAULT_FWMARK)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    log(f"Warning: SO_MARK={DEFAULT_FWMARK} failed for upstream proxy socket: {exc}")
             cand.connect(sockaddr)
             sock = cand
             break
@@ -320,6 +440,7 @@ def _connect_via_upstream_proxy(
         raise OSError(f"Could not connect to upstream proxy {proxy_host}:{proxy_port}")
 
     try:
+        sock.settimeout(_remaining_timeout(deadline))
         if proxy_type == "socks":
             if username:
                 sock.sendall(b"\x05\x02\x00\x02")
@@ -329,6 +450,7 @@ def _connect_via_upstream_proxy(
             if ver != 5 or method == 0xFF:
                 raise OSError("Upstream SOCKS5 proxy rejected authentication methods")
             if method == 0x02:
+                sock.settimeout(_remaining_timeout(deadline))
                 u_b = username.encode("utf-8")
                 p_b = password.encode("utf-8")
                 if len(u_b) > 255 or len(p_b) > 255:
@@ -340,10 +462,20 @@ def _connect_via_upstream_proxy(
             elif method != 0x00:
                 raise OSError(f"Unsupported SOCKS5 auth method: {method}")
 
-            host_b = target_host.encode("idna")
-            if len(host_b) > 255:
-                raise ValueError("Target hostname exceeds 255 bytes")
-            sock.sendall(b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + struct.pack("!H", int(target_port)))
+            sock.settimeout(_remaining_timeout(deadline))
+            clean_target = target_host.strip().strip("[]")
+            try:
+                ip_obj = ipaddress.ip_address(clean_target)
+                if ip_obj.version == 4:
+                    addr_blob = b"\x01" + ip_obj.packed
+                else:
+                    addr_blob = b"\x04" + ip_obj.packed
+            except ValueError:
+                host_b = clean_target.encode("idna")
+                if len(host_b) > 255:
+                    raise ValueError("Target hostname exceeds 255 bytes")
+                addr_blob = b"\x03" + bytes([len(host_b)]) + host_b
+            sock.sendall(b"\x05\x01\x00" + addr_blob + struct.pack("!H", int(target_port)))
             rep_hdr = _recv_exact(sock, 4)
             if rep_hdr[0] != 5 or rep_hdr[1] != 0:
                 raise OSError(f"Upstream SOCKS5 CONNECT failed with reply code {rep_hdr[1]}")
@@ -357,10 +489,16 @@ def _connect_via_upstream_proxy(
                 _recv_exact(sock, 18)
             return sock
 
-        # HTTP CONNECT tunnel
+        # HTTP CONNECT tunnel (IDNA host, strict HTTP/1.x 200 status line, monotonic deadline)
+        clean_host = target_host.strip().strip("[]")
+        try:
+            ip_obj = ipaddress.ip_address(clean_host)
+            connect_host = f"[{ip_obj}]" if ip_obj.version == 6 else str(ip_obj)
+        except ValueError:
+            connect_host = clean_host.encode("idna").decode("ascii")
         hdr_lines = [
-            f"CONNECT {target_host}:{int(target_port)} HTTP/1.1",
-            f"Host: {target_host}:{int(target_port)}",
+            f"CONNECT {connect_host}:{int(target_port)} HTTP/1.1",
+            f"Host: {connect_host}:{int(target_port)}",
         ]
         if username or password:
             token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
@@ -370,6 +508,7 @@ def _connect_via_upstream_proxy(
 
         resp_buf = bytearray()
         while b"\r\n\r\n" not in resp_buf:
+            sock.settimeout(_remaining_timeout(deadline))
             chunk = sock.recv(4096)
             if not chunk:
                 raise OSError("Upstream HTTP proxy closed connection during CONNECT")
@@ -377,8 +516,7 @@ def _connect_via_upstream_proxy(
             if len(resp_buf) > 16384:
                 raise OSError("Upstream HTTP proxy CONNECT response headers too large")
         status_line = resp_buf.split(b"\r\n", 1)[0].decode("latin-1", errors="ignore")
-        parts = status_line.split()
-        if len(parts) < 2 or parts[1] != "200":
+        if not re.match(r"^HTTP/1\.[01]\s+200(?:\s|$)", status_line):
             raise OSError(f"Upstream HTTP proxy CONNECT rejected: {status_line}")
         return sock
     except Exception:
@@ -389,7 +527,13 @@ def _connect_via_upstream_proxy(
         raise
 
 
-def _build_upstream_opener(proxy_cfg: Dict[str, Any], use_fwmark: bool) -> urllib.request.OpenerDirector:
+def _build_upstream_opener(
+    proxy_cfg: Dict[str, Any],
+    use_fwmark: bool,
+    *,
+    allowed_origins: Optional[set[Tuple[str, str, int]]] = None,
+    deadline: Optional[float] = None,
+) -> urllib.request.OpenerDirector:
     class _UpstreamHTTPConnection(http.client.HTTPConnection):
         def connect(self) -> None:
             self.sock = _connect_via_upstream_proxy(
@@ -408,7 +552,14 @@ def _build_upstream_opener(proxy_cfg: Dict[str, Any], use_fwmark: bool) -> urlli
                 use_fwmark=use_fwmark,
             )
             ctx = self._context if hasattr(self, "_context") else ssl.create_default_context()
-            self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+            try:
+                self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+            except Exception:
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
+                raise
 
     class _UpstreamHTTPHandler(urllib.request.HTTPHandler):
         def http_open(self, req: urllib.request.Request) -> Any:
@@ -422,7 +573,7 @@ def _build_upstream_opener(proxy_cfg: Dict[str, Any], use_fwmark: bool) -> urlli
         urllib.request.ProxyHandler({}),
         _UpstreamHTTPHandler(),
         _UpstreamHTTPSHandler(),
-        _SafeRedirectHandler(),
+        _SafeRedirectHandler(allowed_origins=allowed_origins, deadline=deadline),
     )
 
 
@@ -493,13 +644,7 @@ def ensure_device_hwid(state_dir: Optional[str] = None) -> str:
         hwid = secrets.token_hex(8)
 
     try:
-        os.makedirs(base_state, exist_ok=True)
-        tmp = f"{hwid_path}.tmp.{os.getpid()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(hwid + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, hwid_path)
+        write_atomic_bytes(hwid_path, (hwid + "\n").encode("utf-8"), mode=0o600)
     except OSError:
         pass
     return hwid
@@ -529,17 +674,13 @@ def build_subscription_headers(
         "User-Agent": ua,
         "Accept": "*/*",
     }
-    effective_hwid = is_truthy(os.environ.get("VPN_SUB_SEND_HWID", "1")) if send_hwid is None else bool(send_hwid)
+    effective_hwid = is_truthy(os.environ.get("VPN_SUB_SEND_HWID", "0")) if send_hwid is None else bool(send_hwid)
     if effective_hwid:
         hwid = ensure_device_hwid(state_dir=state_dir)
         dev_os = os.environ.get("VPN_SUB_DEVICE_OS", "").strip() or "Linux"
         ver_os = os.environ.get("VPN_SUB_OS_VERSION", "").strip() or _detect_os_version()
-        raw_model = os.environ.get("VPN_SUB_DEVICE_MODEL", "").strip()
-        if not raw_model:
-            try:
-                raw_model = re.sub(r"[^A-Za-z0-9._ -]+", "", socket.gethostname() or "").strip() or "Ubuntu-Host"
-            except Exception:
-                raw_model = "Ubuntu-Host"
+        # V3-NEW-01: never leak raw hostname via socket.gethostname() by default
+        raw_model = os.environ.get("VPN_SUB_DEVICE_MODEL", "").strip() or DEFAULT_DEVICE_MODEL
         headers["x-hwid"] = hwid
         headers["x-device-os"] = dev_os
         headers["x-ver-os"] = ver_os
@@ -571,6 +712,8 @@ def fetch_subscription_with_meta(
     upstream_proxy_url: str = "",
     user_agent_override: Optional[str] = None,
     send_hwid: Optional[bool] = None,
+    pin_redirects: bool = False,
+    allowed_origins: Optional[set[Tuple[str, str, int]]] = None,
 ) -> Tuple[bytes, Dict[str, str]]:
     url = normalize_subscription_url(url)
     parsed = urllib.parse.urlsplit(url)
@@ -579,6 +722,13 @@ def fetch_subscription_with_meta(
     if is_ssrf_host(parsed.hostname or ""):
         raise ValueError("Subscription URL points to a blocked local/private host")
 
+    eff_allowed: Optional[set[Tuple[str, str, int]]] = None
+    if allowed_origins is not None:
+        eff_allowed = set(allowed_origins)
+    elif pin_redirects:
+        eff_allowed = {_origin_tuple(url)}
+
+    deadline = time.monotonic() + max(1.0, float(timeout))
     headers = build_subscription_headers(
         state_dir=STATE_DIR,
         user_agent_override=user_agent_override,
@@ -586,19 +736,25 @@ def fetch_subscription_with_meta(
     )
     req = urllib.request.Request(url, headers=headers)
     proxy_cfg = parse_upstream_proxy(upstream_proxy_url) if (upstream_proxy_url or "").strip() else None
+    redir_handler = _SafeRedirectHandler(allowed_origins=eff_allowed, deadline=deadline)
     if proxy_cfg is not None:
-        opener = _build_upstream_opener(proxy_cfg, use_fwmark=use_fwmark)
+        opener = _build_upstream_opener(
+            proxy_cfg,
+            use_fwmark=use_fwmark,
+            allowed_origins=eff_allowed,
+            deadline=deadline,
+        )
     else:
         no_proxy = urllib.request.ProxyHandler({})
         opener = (
-            urllib.request.build_opener(no_proxy, _MarkedHTTPHandler(), _MarkedHTTPSHandler(), _SafeRedirectHandler())
+            urllib.request.build_opener(no_proxy, _MarkedHTTPHandler(), _MarkedHTTPSHandler(), redir_handler)
             if use_fwmark
-            else urllib.request.build_opener(no_proxy, _SafeHTTPHandler(), _SafeHTTPSHandler(), _SafeRedirectHandler())
+            else urllib.request.build_opener(no_proxy, _SafeHTTPHandler(), _SafeHTTPSHandler(), redir_handler)
         )
     chunks: List[bytes] = []
     total = 0
     lowered_headers: Dict[str, str] = {}
-    with opener.open(req, timeout=timeout) as resp:
+    with opener.open(req, timeout=max(0.5, deadline - time.monotonic())) as resp:
         resp_headers = getattr(resp, "headers", None)
         if resp_headers is not None:
             try:
@@ -613,10 +769,12 @@ def fetch_subscription_with_meta(
                 )
             elif is_truthy(resp_headers.get("x-hwid-not-supported")):
                 log(
-                    "WARNING: Panel reported x-hwid-not-supported=true; verify VPN_SUB_SEND_HWID=1 "
+                    "WARNING: Panel reported x-hwid-not-supported=true; verify VPN_SUB_SEND_HWID=auto/1 "
                     "and VPN_SUB_USER_AGENT in /etc/devinfra-vpn/vpn.env."
                 )
         while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Subscription fetch exceeded monotonic deadline")
             chunk = resp.read(65536)
             if not chunk:
                 break

@@ -196,6 +196,20 @@ class TestWave1LockingAndBatchBootstrap(unittest.TestCase):
             )
             os.chmod(fake_getent, 0o755)
 
+            # V3-NEW-06: intercept `ctl.py resolve-marked` so test never sends real UDP DNS to 1.1.1.1/8.8.8.8
+            fake_py = mock_bin / "python3"
+            fake_py.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$*" == *"resolve-marked"* ]]; then\n'
+                '  if [[ "$*" == *"sub1.example.com"* ]]; then echo "93.184.216.34"; exit 0; fi\n'
+                '  if [[ "$*" == *"sub2.example.net"* ]]; then echo "93.184.216.35"; exit 0; fi\n'
+                '  exit 0\n'
+                'fi\n'
+                f'exec "{sys.executable}" "$@"\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_py, 0o755)
+
             env = os.environ.copy()
             env.update(
                 {

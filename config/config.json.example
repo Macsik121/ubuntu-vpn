@@ -14,9 +14,24 @@
         "detour": "proxy-select"
       },
       {
+        "tag": "dns-remote-2",
+        "type": "https",
+        "server": "1.0.0.1",
+        "server_port": 443,
+        "path": "/dns-query",
+        "detour": "proxy-select"
+      },
+      {
         "tag": "dns-direct",
         "type": "https",
         "server": "1.1.1.1",
+        "server_port": 443,
+        "path": "/dns-query"
+      },
+      {
+        "tag": "dns-direct-2",
+        "type": "https",
+        "server": "1.0.0.1",
         "server_port": 443,
         "path": "/dns-query"
       }
@@ -36,14 +51,12 @@
       "auto_route": true,
       "strict_route": true,
       "stack": "mixed",
-      "sniff": true,
       "route_exclude_address": [
         "127.0.0.0/8",
+        "::1/128",
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
-        "169.254.0.0/16",
-        "fc00::/7",
         "fe80::/10"
       ]
     },
@@ -51,8 +64,7 @@
       "type": "mixed",
       "tag": "mixed-in",
       "listen": "127.0.0.1",
-      "listen_port": 2080,
-      "sniff": true
+      "listen_port": 2080
     },
     {
       "type": "direct",
@@ -118,12 +130,30 @@
     "default_domain_resolver": "dns-direct",
     "rules": [
       {
+        "action": "sniff"
+      },
+      {
         "inbound": "dns-in",
         "action": "hijack-dns"
       },
       {
         "protocol": "dns",
         "action": "hijack-dns"
+      },
+      {
+        "ip_cidr": [
+          "169.254.169.254/32",
+          "169.254.170.2/32",
+          "169.254.169.250/32",
+          "169.254.169.253/32",
+          "fd00:ec2::254/128",
+          "100.100.100.200/32"
+        ],
+        "action": "reject"
+      },
+      {
+        "ip_version": 6,
+        "action": "reject"
       },
       {
         "ip_is_private": true,

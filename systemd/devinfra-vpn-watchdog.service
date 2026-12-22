@@ -6,10 +6,15 @@ PartOf=devinfra-vpn.target
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/devinfra-vpn/vpn.env
 ExecStart=/usr/local/lib/devinfra-vpn/vpn-watchdog.sh
 Restart=always
 RestartSec=5
+TimeoutStopSec=25
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/devinfra-vpn /run/devinfra-vpn /var/log/devinfra-vpn
 
 [Install]
 WantedBy=devinfra-vpn.target multi-user.target

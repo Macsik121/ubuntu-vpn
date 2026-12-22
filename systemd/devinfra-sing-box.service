@@ -1,26 +1,36 @@
 [Unit]
 Description=devinfra-vpn — sing-box 1.12.8 Native Linux Host Tunnel
 After=network-online.target devinfra-vpn-killswitch.service
-Wants=network-online.target devinfra-vpn-killswitch.service
+Wants=network-online.target
+Requires=devinfra-vpn-killswitch.service
+OnFailure=devinfra-vpn-killswitch-failclosed.service
 PartOf=devinfra-vpn.target
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/devinfra-vpn/vpn.env
 RuntimeDirectory=devinfra-vpn
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 StateDirectory=devinfra-vpn
 StateDirectoryMode=0700
 # ST-G1: only run cold-start subscription bootstrap if config.active.json does not exist yet
-ExecStartPre=/bin/sh -c '[ -s /var/lib/devinfra-vpn/config.active.json ] || /usr/bin/python3 /usr/local/lib/devinfra-vpn/vpn-sub-updater.py --once --cold-start'
+ExecStartPre=/bin/sh -c '[ -s /var/lib/devinfra-vpn/config.active.json ] || /usr/bin/python3 -E -s /usr/local/lib/devinfra-vpn/vpn-sub-updater.py --once --cold-start'
 # ST-G9: align stale dns-in.listen_port (e.g. legacy 5353 -> 1053) & clash_secret before sing-box binds
 ExecStartPre=-/usr/local/bin/vpn-ctl sync-config
+# CM-03 / F-P0-04: clear cache.db* strictly before sing-box opens it
+ExecStartPre=/bin/rm -f /var/lib/devinfra-vpn/cache.db /var/lib/devinfra-vpn/cache.db-wal /var/lib/devinfra-vpn/cache.db-shm
 ExecStart=/usr/local/lib/devinfra-vpn/sing-box run -c /var/lib/devinfra-vpn/config.active.json
 ExecStartPost=-/usr/local/bin/vpn-ctl post-start
+StandardOutput=append:/var/log/devinfra-vpn/sing-box.log
+StandardError=append:/var/log/devinfra-vpn/sing-box.log
 Restart=always
 RestartSec=3
 LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/devinfra-vpn /run/devinfra-vpn /var/log/devinfra-vpn
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 

@@ -72,9 +72,9 @@ export VPN_MOCK_IP_ADDR_OUTPUT="2: eth0 inet 192.168.1.50/24
 3: docker0 inet 172.17.0.1/16
 4: br-abcdef123 inet 10.88.0.1/16"
 export VPN_MOCK_IP_LINK_OUTPUT="1: lo: <LOOPBACK>
-5: sing-tun: <POINTOPOINT>
-6: tailscale0: <POINTOPOINT>
-7: wg0: <POINTOPOINT>"
+5: sing-tun: <POINTOPOINT,UP>
+6: tailscale0: <POINTOPOINT,UP>
+7: wg0: <POINTOPOINT,UP>"
 export VPN_MOCK_SS_OUTPUT="tcp LISTEN 0 128 127.0.0.1:9090 0.0.0.0:*"
 
 PROXIES="$(detect_system_proxies)"
@@ -127,10 +127,15 @@ printf 'CONFLICTS=%s\\n' "$CONFLICTS"
         excludes = mod.compute_route_exclude_addresses(
             allow_lan=True, docker_mode="auto", coexist_vpn="safe", host_info=host_info
         )
+        import ipaddress
+
         self.assertIn("127.0.0.0/8", excludes)
         self.assertIn("192.168.0.0/16", excludes)
         self.assertIn("198.51.100.0/24", excludes)
-        self.assertIn("100.64.0.0/10", excludes)
+        # Tailscale 100.64.0.0/10 minus Alibaba IMDS 100.100.100.200/32
+        ex_v4 = [ipaddress.ip_network(c) for c in excludes if ":" not in c]
+        self.assertTrue(any(ipaddress.IPv4Address("100.64.1.2") in n for n in ex_v4))
+        self.assertFalse(any(ipaddress.IPv4Address("100.100.100.200") in n for n in ex_v4))
 
         cfg = mod.build_singbox_config(
             nodes,
@@ -156,7 +161,8 @@ printf 'CONFLICTS=%s\\n' "$CONFLICTS"
         self.assertEqual(outbounds["DE-Main"]["detour"], "upstream-proxy")
         self.assertEqual(outbounds["upstream-proxy"]["type"], "socks")
         self.assertEqual(outbounds["upstream-proxy"]["routing_mark"], 255)
-        self.assertEqual(cfg["route"]["rules"][0], {"inbound": "dns-in", "action": "hijack-dns"})
+        self.assertEqual(cfg["route"]["rules"][0], {"action": "sniff"})
+        self.assertEqual(cfg["route"]["rules"][1], {"inbound": "dns-in", "action": "hijack-dns"})
 
     def test_host_updater_sfa_export_static_hardening_and_init_backends(self):
         mod = load_host_updater()
@@ -226,7 +232,7 @@ printf 'CONFLICTS=%s\\n' "$CONFLICTS"
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(res.returncode, 0)
+            self.assertEqual(res.returncode, 1)
             self.assertIn("Refusing to overwrite systemd-resolved symlink", res.stderr)
             self.assertEqual(stub.read_text(encoding="utf-8"), "nameserver 127.0.0.53\n")
 
@@ -257,6 +263,7 @@ printf 'CONFLICTS=%s\\n' "$CONFLICTS"
             os.chmod(env_file, 0o600)
             script = f"""
 set -euo pipefail
+unset SING_BOX_BIN VPN_CTL_BIN LD_PRELOAD VPN_MOCK_SS_OUTPUT VPN_MTU
 ORIG_PATH="$PATH"
 source "{HOST_VPN / 'lib' / 'adapters.sh'}"
 load_host_vpn_env "{env_file}"
@@ -359,9 +366,13 @@ printf 'MTU=%s\\n' "${{VPN_MTU:-UNSET}}"
             self.assertTrue(healed)
             updated = json.loads(Path(active_path).read_text(encoding="utf-8"))
             tun_ib = next(ib for ib in updated["inbounds"] if ib["type"] == "tun")
+            import ipaddress
+
             self.assertEqual(tun_ib["address"], ["198.19.0.1/30"])
             self.assertIn("198.51.100.0/24", tun_ib["route_exclude_address"])
-            self.assertIn("100.64.0.0/10", tun_ib["route_exclude_address"])
+            ex_v4 = [ipaddress.ip_network(c) for c in tun_ib["route_exclude_address"] if ":" not in c]
+            self.assertTrue(any(ipaddress.IPv4Address("100.64.1.2") in n for n in ex_v4))
+            self.assertFalse(any(ipaddress.IPv4Address("100.100.100.200") in n for n in ex_v4))
             self.assertEqual(updated["experimental"]["clash_api"]["secret"], "new-secret")
 
     def test_st4_upstream_proxy_domain_resolver_and_fetch_chaining(self):
@@ -550,7 +561,7 @@ class TestHostVpnFullStack(unittest.TestCase):
                     "HOST_VPN_STATE_DIR": str(state_dir),
                     "HOST_VPN_ENV_FILE": str(Path(tmp) / "nonexistent.env"),
                     "VPN_MOCK_IP_ADDR_OUTPUT": "3: docker0 inet 172.17.0.1/16\n",
-                    "VPN_MOCK_IP_LINK_OUTPUT": "6: tailscale0: <POINTOPOINT>\n",
+                    "VPN_MOCK_IP_LINK_OUTPUT": "6: tailscale0: <POINTOPOINT,UP>\n",
                 }
             )
 
@@ -577,7 +588,7 @@ class TestHostVpnFullStack(unittest.TestCase):
             dns_rej_pos = logged.find("-t filter -A DEVINFRA_OUT -p udp --dport 53 -j REJECT")
             self.assertGreater(bs_pos, -1)
             self.assertGreater(dns_rej_pos, bs_pos)
-            self.assertIn("IPT6 -t filter -I OUTPUT 1 -j DEVINFRA_OUT6", logged)
+            self.assertIn("IPT6 -w 5 -t filter -I OUTPUT 1 -j DEVINFRA_OUT6", logged)
             # ST-G4: status.env written cleanly without secrets
             status_env = (run_dir / "status.env").read_text(encoding="utf-8")
             self.assertIn("VPN_STATUS_PORT=9099", status_env)
@@ -622,41 +633,40 @@ class TestHostVpnFullStack(unittest.TestCase):
             "/usr/local/lib/devinfra-vpn/vpn-emergency-bypass.sh",
         )
 
-        # Test VPN_PKEXEC_BYPASS=0 gate and fixed-argument invocation
-        with tempfile.TemporaryDirectory() as tmp:
-            ctl_log = Path(tmp) / "ctl.log"
-            fake_ctl = self._make_exec(
-                Path(tmp) / "vpn-ctl",
-                f'#!/bin/sh\nprintf "%s\\n" "$*" > "{ctl_log}"\n',
-            )
-            env = os.environ.copy()
-            env.update(
-                {
-                    "VPN_PKEXEC_ALLOW_NONROOT_TEST": "1",
-                    "VPN_CTL_BIN": str(fake_ctl),
-                    "HOST_VPN_ENV_FILE": str(Path(tmp) / "missing.env"),
-                }
-            )
-            env_off = dict(env, VPN_PKEXEC_BYPASS="0")
-            res_off = subprocess.run(
-                ["bash", str(HOST_VPN / "lib" / "vpn-emergency-bypass.sh")],
-                env=env_off,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(res_off.returncode, 0)
-            self.assertIn("disabled", res_off.stderr)
+        # OPS-12: Unconditionally enforce EUID==0 and strip caller overrides (VPN_PKEXEC_ALLOW_NONROOT_TEST, VPN_CTL_BIN)
+        bypass_path = HOST_VPN / "lib" / "vpn-emergency-bypass.sh"
+        bypass_src = bypass_path.read_text(encoding="utf-8")
+        self.assertIn("VPN_PKEXEC_ALLOW_NONROOT_TEST", bypass_src)
+        self.assertIn("unset BASH_ENV ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH", bypass_src)
+        self.assertIn('[[ "$EUID" -ne 0 || "$(id -u)" -ne 0 ]]', bypass_src)
+        self.assertIn('readonly VPN_CTL_BIN=', bypass_src)
+        self.assertIn('exec "$VPN_CTL_BIN" direct', bypass_src)
 
-            env_on = dict(env, VPN_PKEXEC_BYPASS="1")
-            res_on = subprocess.run(
-                ["bash", str(HOST_VPN / "lib" / "vpn-emergency-bypass.sh"), "--evil-arg", "strict"],
-                env=env_on,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(res_on.returncode, 0, res_on.stderr)
-            # Untrusted args MUST be ignored; only "direct" is passed
-            self.assertEqual(ctl_log.read_text(encoding="utf-8").strip(), "direct")
+        if os.geteuid() != 0:
+            with tempfile.TemporaryDirectory() as tmp:
+                ctl_log = Path(tmp) / "ctl.log"
+                fake_ctl = self._make_exec(
+                    Path(tmp) / "vpn-ctl",
+                    f'#!/bin/sh\nprintf "%s\\n" "$*" > "{ctl_log}"\n',
+                )
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "VPN_PKEXEC_ALLOW_NONROOT_TEST": "1",
+                        "VPN_PKEXEC_BYPASS": "1",
+                        "VPN_CTL_BIN": str(fake_ctl),
+                        "HOST_VPN_ENV_FILE": str(Path(tmp) / "missing.env"),
+                    }
+                )
+                res = subprocess.run(
+                    ["bash", str(bypass_path), "--evil-arg", "strict"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Must be executed as root", res.stderr)
+                self.assertFalse(ctl_log.exists(), "Non-root bypass invocation executed fake vpn-ctl!")
 
     def test_stage2_status_dashboards_link_to_ipinfo_json_and_redact(self):
         # Verify host dashboard points directly to https://ipinfo.io/json (D6)
@@ -960,10 +970,10 @@ class TestHostVpnFullStack(unittest.TestCase):
             (run_dir / "mode").write_text("strict\n", encoding="utf-8")
             (run_dir / "state").write_text("STARTING\n", encoding="utf-8")
 
+            self.assertFalse(hasattr(mod, "query_clash_proxies"), "D4: status server must not call Clash API")
             with mock.patch.object(mod, "RUN_VPN_DIR", str(run_dir)), \
                  mock.patch.object(mod, "get_singbox_pid", return_value=""), \
                  mock.patch.object(mod, "is_tun_up", return_value=False), \
-                 mock.patch.object(mod, "query_clash_proxies", return_value={}), \
                  mock.patch.object(mod, "tail_singbox_errors", return_value=[]), \
                  mock.patch.object(mod, "probe_egress") as probe_mock:
                 payload = mod.collect_status(force_egress=True)
@@ -974,7 +984,6 @@ class TestHostVpnFullStack(unittest.TestCase):
             with mock.patch.object(mod, "RUN_VPN_DIR", str(run_dir)), \
                  mock.patch.object(mod, "get_singbox_pid", return_value="1234"), \
                  mock.patch.object(mod, "is_tun_up", return_value=False), \
-                 mock.patch.object(mod, "query_clash_proxies", return_value={}), \
                  mock.patch.object(mod, "tail_singbox_errors", return_value=[]), \
                  mock.patch.object(mod, "probe_egress") as probe_mock:
                 payload2 = mod.collect_status(force_egress=True)
@@ -1251,7 +1260,65 @@ class TestHostVpnFullStack(unittest.TestCase):
                 bin_dir / "vpn-ctl",
                 f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{ctl_log}"\nexit 0\n',
             )
-            self._make_exec(bin_dir / "ip", "#!/bin/sh\nexit 0\n")
+            self._make_exec(
+                bin_dir / "ip",
+                '#!/bin/sh\nif [ "${1:-}" = "rule" ]; then echo "32765: from all fwmark 0xff lookup main"; fi\nexit 0\n',
+            )
+            self._make_exec(
+                bin_dir / "systemctl",
+                '#!/bin/sh\nexit 0\n',
+            )
+            self._make_exec(
+                bin_dir / "iptables-nft",
+                '#!/usr/bin/env bash\n'
+                'table="filter"; chain=""\n'
+                'while [ "$#" -gt 0 ]; do case "$1" in -t) table="$2"; shift 2 ;; -S) chain="$2"; shift 2 ;; -w) shift 2 ;; *) shift ;; esac; done\n'
+                'case "${table}:${chain}" in\n'
+                '  filter:OUTPUT) echo "-A OUTPUT -j DEVINFRA_OUT" ;;\n'
+                '  filter:DEVINFRA_OUT)\n'
+                '    printf "%s\\n" \\\n'
+                '      "-A DEVINFRA_OUT -d 169.254.169.254/32 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT -d 169.254.170.2/32 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT -d 169.254.169.250/32 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT -d 169.254.169.253/32 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT -d 100.100.100.200/32 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT -m mark --mark 0xff -j ACCEPT" \\\n'
+                '      "-A DEVINFRA_OUT -j DEVINFRA_BS" \\\n'
+                '      "-A DEVINFRA_OUT -p udp --dport 53 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT -p tcp --dport 53 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT -p udp --dport 853 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT -p tcp --dport 853 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT -j REJECT" ;;\n'
+                '  filter:DEVINFRA_BS) echo "-N DEVINFRA_BS" ;;\n'
+                '  nat:OUTPUT) echo "-A OUTPUT -j DEVINFRA_DNS_NAT" ;;\n'
+                '  nat:DEVINFRA_DNS_NAT)\n'
+                '    printf "%s\\n" \\\n'
+                '      "-A DEVINFRA_DNS_NAT -p udp --dport 53 -j REDIRECT --to-ports 1053" \\\n'
+                '      "-A DEVINFRA_DNS_NAT -p tcp --dport 53 -j REDIRECT --to-ports 1053" ;;\n'
+                '  filter:FORWARD) echo "-A FORWARD -j DEVINFRA_FWD" ;;\n'
+                '  filter:DEVINFRA_FWD) echo "-A DEVINFRA_FWD -j REJECT" ;;\n'
+                'esac\nexit 0\n',
+            )
+            self._make_exec(
+                bin_dir / "ip6tables-nft",
+                '#!/usr/bin/env bash\n'
+                'table="filter"; chain=""\n'
+                'while [ "$#" -gt 0 ]; do case "$1" in -t) table="$2"; shift 2 ;; -S) chain="$2"; shift 2 ;; -w) shift 2 ;; *) shift ;; esac; done\n'
+                'case "${table}:${chain}" in\n'
+                '  filter:OUTPUT) echo "-A OUTPUT -j DEVINFRA_OUT6" ;;\n'
+                '  filter:DEVINFRA_OUT6)\n'
+                '    printf "%s\\n" \\\n'
+                '      "-A DEVINFRA_OUT6 -d fd00:ec2::254/128 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT6 -m mark --mark 0xff -j ACCEPT" \\\n'
+                '      "-A DEVINFRA_OUT6 -p udp --dport 53 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT6 -p tcp --dport 53 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT6 -p udp --dport 853 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT6 -p tcp --dport 853 -j REJECT" \\\n'
+                '      "-A DEVINFRA_OUT6 -j REJECT" ;;\n'
+                '  filter:FORWARD) echo "-A FORWARD -j DEVINFRA_FWD6" ;;\n'
+                '  filter:DEVINFRA_FWD6) echo "-A DEVINFRA_FWD6 -j REJECT" ;;\n'
+                'esac\nexit 0\n',
+            )
             self._make_exec(bin_dir / "pgrep", "#!/bin/sh\necho 12345\nexit 0\n")
             self._make_exec(bin_dir / "curl", "#!/bin/sh\necho 000\nexit 28\n")
 
@@ -1266,7 +1333,10 @@ class TestHostVpnFullStack(unittest.TestCase):
                     "HOST_VPN_STATE_DIR": str(state_dir),
                     "HOST_VPN_ENV_FILE": str(Path(tmp) / "missing.env"),
                     "VPN_CTL_BIN": str(fake_ctl),
-                    "VPN_INIT_BACKEND": "none",
+                    "VPN_INIT_BACKEND": "systemd",
+                    "VPN_FW_BACKEND": "iptables-nft",
+                    "VPN_IPTABLES_BIN": str(bin_dir / "iptables-nft"),
+                    "VPN_IP6TABLES_BIN": str(bin_dir / "ip6tables-nft"),
                     "VPN_NOTIFY_BACKEND": "none",
                 }
             )
@@ -2141,7 +2211,8 @@ class TestHostVpnFullStack(unittest.TestCase):
         ctl_src = (HOST_VPN / "lib" / "vpn-ctl.sh").read_text(encoding="utf-8")
         helpers_src = ctl_src + (HOST_VPN / "lib" / "ubuntu_vpn" / "ctl.py").read_text(encoding="utf-8")
         self.assertIn("--preflight", ctl_src)
-        self.assertLess(ctl_src.index("--preflight"), ctl_src.index("--activate"))
+        cmd_select_src = ctl_src[ctl_src.index("cmd_select()"):]
+        self.assertLess(cmd_select_src.index("--preflight"), cmd_select_src.index("--activate"))
         self.assertIn("ThreadPoolExecutor(max_workers=2)", helpers_src)
         self.assertIn("ThreadPoolExecutor(max_workers=3)", helpers_src)
         self.assertIn("/proxies/auto-proxy/delay", ctl_src)

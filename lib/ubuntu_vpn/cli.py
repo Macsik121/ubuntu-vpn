@@ -19,6 +19,7 @@ from ubuntu_vpn.config import (
     is_low_priority_tag,
     is_lte_node,
     is_truthy,
+    load_host_vpn_env,
     log,
     read_text_file,
     sanitize_proxy_env,
@@ -26,8 +27,8 @@ from ubuntu_vpn.config import (
     write_secure_json,
 )
 from ubuntu_vpn.redaction import (
-    redact_env_content,
-    redact_json_content,
+    build_diag_appendix_b,
+    insert_diag_appendix_b,
     redact_text,
     save_diag_report_secure,
 )
@@ -58,9 +59,9 @@ from ubuntu_vpn.builder import (
     atomic_apply_config,
     build_sfa_export_config,
     build_singbox_config,
-    clear_singbox_cache,
     harden_static_config,
     heal_active_config,
+    promote_last_good,
     restart_singbox,
     rotate_caches_if_needed,
     run_bootstrap_cmd,
@@ -188,6 +189,20 @@ def perform_update(cold_start: bool = False, export_sfa_path: str = "") -> bool:
         return _perform_update_unlocked(cold_start=cold_start, export_sfa_path=export_sfa_path)
 
 
+def _is_valid_active_config(path: str) -> bool:
+    """Validate that config.active.json exists, is non-empty, and has a non-empty outbounds list (SUB-03)."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        if os.path.getsize(path) <= 0:
+            return False
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return isinstance(data, dict) and isinstance(data.get("outbounds"), list) and len(data["outbounds"]) > 0
+    except Exception:
+        return False
+
+
 def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = "") -> bool:
     sanitize_proxy_env()
     s = _load_runtime_build_settings()
@@ -201,7 +216,8 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
         rotate_caches_if_needed(state_dir=STATE_DIR)
     # ST-3: proactively heal persisted config.active.json on host network roaming / new Docker bridges
     healed_existing = False
-    if not export_sfa_path and os.path.isfile(active_path):
+    has_valid_active = _is_valid_active_config(active_path)
+    if not export_sfa_path and has_valid_active:
         healed_existing = heal_active_config(
             active_path=active_path,
             host_info=s["host_info"],
@@ -220,12 +236,17 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
     explicit_auto_requested = explicit_saved == "auto-proxy"
     prev_selected_node = get_preferred_selected_node(active_path, RUN_VPN_DIR, STATE_DIR)
 
+    # F-P0-02 / D1 / SB-08: disable direct SO_MARK=255 probing & bootstrap during --export-sfa or VPN_NO_BOOTSTRAP=1
+    no_bootstrap = bool(s.get("no_bootstrap", False)) or is_truthy(os.environ.get("VPN_NO_BOOTSTRAP", "0"))
+    eff_probe_enabled = False if (export_sfa_path or no_bootstrap) else bool(s["probe_enabled"])
+    eff_bootstrap_fn = None if (export_sfa_path or no_bootstrap) else run_bootstrap_cmd
+
     sources = s.get("sources")
     if sources is None:
         sources = load_configured_sources(etc_dir=ETC_DIR)
 
     if sources:
-        had_existing_active = os.path.isfile(active_path)
+        had_existing_active = has_valid_active
         multi_res = fetch_all_configured_sources(
             sources,
             cold_start=cold_start,
@@ -236,7 +257,7 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
             protocol_order=s["protocol_order"],
             state_dir=STATE_DIR,
             persist_caches=not bool(export_sfa_path),
-            bootstrap_fn=run_bootstrap_cmd,
+            bootstrap_fn=eff_bootstrap_fn,
         )
         all_nodes = multi_res["nodes"]
         stats = multi_res["stats"]
@@ -250,7 +271,7 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
                     hwid_notice = detect_hwid_panel_notice(u_uris)
                     if hwid_notice:
                         log(
-                            f"HWID PANEL NOTICE ({u_res['source']}): '{hwid_notice}' — verify VPN_SUB_SEND_HWID=1, "
+                            f"HWID PANEL NOTICE ({u_res['source']}): '{hwid_notice}' — verify VPN_SUB_SEND_HWID=auto/1, "
                             f"check device limit in your VPN bot/panel, or set VPN_SUB_HWID in /etc/devinfra-vpn/vpn.env "
                             f"(current host HWID: {ensure_device_hwid(STATE_DIR)})."
                         )
@@ -267,14 +288,14 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
                     save_raw_subscription_uris(uris, state_dir=STATE_DIR)
 
             if export_sfa_path:
-                # Android SFA export benefits from a balanced non-LTE pool
+                # Android SFA export benefits from a balanced non-LTE pool (zero direct pre-probing: SB-08)
                 nodes, chosen_default, pin_mode, cat_idx = _select_active_nodes_from_catalog(
                     all_nodes=all_nodes,
                     prev_selected_node="auto-proxy",
                     explicit_auto_requested=True,
                     single_node_mode=False,
                     exclude_lte=s["exclude_lte"],
-                    probe_enabled=s["probe_enabled"],
+                    probe_enabled=False,
                     protocol_order=s["protocol_order"],
                     max_nodes=s["max_nodes"],
                     upstream_proxy_url=s["upstream_proxy"],
@@ -286,7 +307,7 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
                     explicit_auto_requested=explicit_auto_requested,
                     single_node_mode=s["single_node_mode"],
                     exclude_lte=s["exclude_lte"],
-                    probe_enabled=s["probe_enabled"],
+                    probe_enabled=eff_probe_enabled,
                     protocol_order=s["protocol_order"],
                     max_nodes=s["max_nodes"],
                     upstream_proxy_url=s["upstream_proxy"],
@@ -337,13 +358,16 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
                     allow_domains=s["allow_domains"],
                     extra_exact_domains=s["extra_policy_exact"],
                     default_node=chosen_default,
+                    allow_lan=s.get("allow_lan", True),
+                    ipv6_mode=s.get("ipv6_mode", "block"),
                 )
                 if export_sfa_path:
-                    write_secure_json(export_sfa_path, build_sfa_export_config(cfg))
+                    write_secure_json(export_sfa_path, build_sfa_export_config(cfg, ipv6_mode=s.get("ipv6_mode", "block")))
                     log(f"Exported Android SFA config to {export_sfa_path}")
                     return True
 
-                ok, changed, err = atomic_apply_config(cfg)
+                # SUB-08: promote config.last-good.json ONLY after restart succeeds
+                ok, changed, err = atomic_apply_config(cfg, save_last_good=False)
                 if ok:
                     applied_default = cfg["outbounds"][0].get("default", "auto-proxy")
                     if pin_mode == "MANUAL" and applied_default != "auto-proxy":
@@ -372,20 +396,25 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
                         f"default={applied_default}, pin_mode={pin_mode}, stack={s['tun_stack']}, "
                         f"excludes={len(s['route_excludes'])}, changed={changed})"
                     )
-                    if cold_start:
-                        clear_singbox_cache()
                     if s["current_mode"] == "direct":
                         # ST-G5: never silently restart sing-box while host is intentionally in DIRECT mode
                         log("Skipping sing-box restart because host-vpn is in DIRECT mode")
+                        promote_last_good(STATE_DIR)
                     elif (changed or healed_existing) and (not cold_start or had_existing_active):
-                        restart_singbox()
+                        restart_ok = restart_singbox()
+                        if restart_ok is False:
+                            log("ERROR: sing-box restart failed; not promoting config.last-good.json")
+                            return False
+                        promote_last_good(STATE_DIR)
+                    else:
+                        promote_last_good(STATE_DIR)
                     return True
                 log(f"Validation failed for dynamic host config: {err}")
             else:
                 log("No usable proxy nodes remained after parsing/filtering")
 
     # Step 2: Cold-start fallback to config.last-good.json
-    if not os.path.isfile(active_path) and os.path.isfile(last_good_path):
+    if not _is_valid_active_config(active_path) and os.path.isfile(last_good_path):
         try:
             with open(last_good_path, "r", encoding="utf-8") as f:
                 lg_cfg = json.load(f)
@@ -416,7 +445,7 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
             log(f"Could not load config.last-good.json: {exc}")
 
     # Step 3: Fallback to static /etc/devinfra-vpn/config.json
-    if not os.path.isfile(active_path) and os.path.isfile(static_path):
+    if not _is_valid_active_config(active_path) and os.path.isfile(static_path):
         try:
             with open(static_path, "r", encoding="utf-8") as f:
                 static_cfg = json.load(f)
@@ -431,6 +460,8 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
                 agent_policy=s["agent_policy"],
                 allow_presets=s["allow_presets"],
                 allow_domains=s["allow_domains"],
+                allow_lan=s.get("allow_lan", True),
+                ipv6_mode=s.get("ipv6_mode", "block"),
             )
             ok, _, err = atomic_apply_config(hardened, save_last_good=True)
             if ok:
@@ -441,14 +472,15 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
         except Exception as exc:
             log(f"Could not load static {static_path}: {exc}")
 
-    # Step 4: Keep existing config.active.json healed & restart if topology changed
-    if os.path.isfile(active_path):
+    # Step 4: Keep existing valid config.active.json healed & restart if topology changed
+    if _is_valid_active_config(active_path):
         sync_active_node_metadata_from_disk(active_path, STATE_DIR, RUN_VPN_DIR)
         if healed_existing and not cold_start:
             if s["current_mode"] == "direct":
                 log("Skipping sing-box restart because host-vpn is in DIRECT mode")
             else:
-                restart_singbox()
+                if restart_singbox() is False:
+                    return False
         return True
 
     log("FATAL: No valid subscription, last-good, or static host sing-box config available")
@@ -506,7 +538,7 @@ def _activate_catalog_node_unlocked(
 
     if sel.lower() == "auto-proxy":
         pool = [n for n in catalog if not (s["exclude_lte"] and is_lte_node(n["tag"]))] or list(catalog)
-        if s["probe_enabled"] and not skip_validate:
+        if s["probe_enabled"] and not s.get("no_bootstrap") and not skip_validate:
             nodes, _, _ = probe_reachable_nodes(pool, protocol_order=s["protocol_order"], max_nodes=s["max_nodes"])
         else:
             nodes = pool[: s["max_nodes"]]
@@ -517,7 +549,7 @@ def _activate_catalog_node_unlocked(
     else:
         target_node: Optional[Dict[str, Any]] = None
         cat_idx = 0
-        if sel.isdigit():
+        if sel.isascii() and sel.isdigit():
             idx = int(sel)
             if 1 <= idx <= len(catalog):
                 cand = catalog[idx - 1]
@@ -565,6 +597,8 @@ def _activate_catalog_node_unlocked(
         allow_domains=s["allow_domains"],
         extra_exact_domains=s["extra_policy_exact"],
         default_node=resolved_tag,
+        allow_lan=s.get("allow_lan", True),
+        ipv6_mode=s.get("ipv6_mode", "block"),
     )
 
     if skip_validate:
@@ -817,61 +851,11 @@ def main() -> int:
 
     if args.finalize_diag:
         raw_diag = sys.stdin.read()
-        # Build [Appendix B] structurally redacted snapshots in the same Python process (zero extra Python cold starts)
+        # Build [Appendix B] structurally redacted snapshots and insert strictly before [Appendix C] (V3-NEW-15)
         env_file_p = os.environ.get("HOST_VPN_ENV_FILE") or os.path.join(ETC_DIR, "vpn.env")
-        subs_file_p = os.path.join(ETC_DIR, "subscriptions.conf")
-        active_cfg_p = os.path.join(STATE_DIR, "config.active.json")
-        active_meta_p = os.path.join(RUN_VPN_DIR, "active_node.json")
-
-        app_b: List[str] = [
-            "",
-            "==================================================================",
-            " [Appendix B] Redacted Config & State Snapshots",
-            "==================================================================",
-            f"\n--- vpn.env ({env_file_p}) ---",
-        ]
-        if os.path.isfile(env_file_p) and os.access(env_file_p, os.R_OK):
-            try:
-                with open(env_file_p, "r", encoding="utf-8", errors="ignore") as f:
-                    app_b.append(redact_env_content(f.read()).rstrip("\n"))
-            except OSError:
-                app_b.append("  (failed to read vpn.env)")
-        else:
-            app_b.append("  (not readable without sudo or not present)")
-
-        if os.path.exists(subs_file_p):
-            app_b.append(f"\n--- subscriptions.conf ({subs_file_p}) ---")
-            if os.access(subs_file_p, os.R_OK):
-                try:
-                    with open(subs_file_p, "r", encoding="utf-8", errors="ignore") as f:
-                        app_b.append(redact_env_content(f.read()).rstrip("\n"))
-                except OSError:
-                    app_b.append("  (failed to read subscriptions.conf)")
-            else:
-                app_b.append("  (not readable without sudo)")
-
-        app_b.append(f"\n--- config.active.json ({active_cfg_p}) ---")
-        if os.path.isfile(active_cfg_p) and os.access(active_cfg_p, os.R_OK):
-            try:
-                with open(active_cfg_p, "r", encoding="utf-8", errors="ignore") as f:
-                    app_b.append(redact_json_content(f.read()).rstrip("\n"))
-            except OSError:
-                app_b.append("  (failed to read config.active.json)")
-        else:
-            app_b.append("  (not readable without sudo or not present)")
-
-        app_b.append(f"\n--- active_node.json ({active_meta_p}) ---")
-        if os.path.isfile(active_meta_p) and os.access(active_meta_p, os.R_OK):
-            try:
-                with open(active_meta_p, "r", encoding="utf-8", errors="ignore") as f:
-                    app_b.append(redact_json_content(f.read()).rstrip("\n"))
-            except OSError:
-                app_b.append("  (failed to read active_node.json)")
-        else:
-            app_b.append("  (not present)")
-
         if "[Appendix A]" in raw_diag and "[Appendix B]" not in raw_diag:
-            raw_diag = raw_diag.rstrip("\n") + "\n" + "\n".join(app_b) + "\n"
+            app_b_txt = build_diag_appendix_b(ETC_DIR, STATE_DIR, RUN_VPN_DIR, env_file_p)
+            raw_diag = insert_diag_appendix_b(raw_diag, app_b_txt)
 
         try:
             redacted_out, saved_path = save_diag_report_secure(
@@ -1006,6 +990,9 @@ def main() -> int:
         print(tag)
         return 0
 
+    # OPS-04: load validated /etc/devinfra-vpn/vpn.env directly without systemd EnvironmentFile=
+    load_host_vpn_env()
+
     if args.export_sfa:
         ok = perform_update(cold_start=False, export_sfa_path=args.export_sfa)
         return 0 if ok else 1
@@ -1028,7 +1015,9 @@ def main() -> int:
     except ValueError:
         interval = 21600
 
-    perform_update(cold_start=True)
+    # F-P0-02 / D1: only run cold_start when no valid config.active.json exists yet
+    initial_cold = not _is_valid_active_config(os.path.join(STATE_DIR, "config.active.json"))
+    perform_update(cold_start=initial_cold)
     while running:
         for _ in range(interval):
             if not running:

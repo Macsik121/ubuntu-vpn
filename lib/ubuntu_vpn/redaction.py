@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 import urllib.parse
 from typing import Any, Dict, List, Tuple
@@ -43,7 +44,7 @@ _SAFE_PUBLIC_PROBE_URLS = {
     "https://ipleak.net",
 }
 _PROXY_SHARE_URI_REDACT_RE = re.compile(
-    r"\b(vless|hysteria2|hy2|trojan|ss|vmess|tuic|wireguard|wg|happ)://[^\s\"'<>]+",
+    r"\b(vless|hysteria2|hysteria|hy2|trojan|ssr|ss|vmess|tuic|wireguard|wg|happ)://[^\s\"'<>]+",
     re.IGNORECASE,
 )
 _GENERIC_URL_REDACT_RE = re.compile(
@@ -54,16 +55,21 @@ _UUID_REDACT_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
 _AUTH_HEADER_REDACT_RE = re.compile(
-    r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}"
+    r"(?i)\b(Bearer|Basic|Token)\s+(?!<redacted>)[A-Za-z0-9._~+/=-]{4,}"
+)
+_HEADER_LINE_REDACT_RE = re.compile(
+    r"(?i)\b(Cookie|Set-Cookie|X-Api-Key)(\s*:\s*)(?!<redacted>)[^\r\n]+"
 )
 _SENSITIVE_KV_REDACT_RE = re.compile(
-    r"(?i)\b(pbk|sid|pcs|public_key|publicKey|private_key|privateKey|peer_public_key|"
-    r"pre_shared_key|presharedkey|short_id|shortId|password|passwd|secret|clash_secret|"
-    r"token|access_token|auth|x-hwid|hwid|obfs-password|obfs_password|uuid)"
-    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;&|)\]]+)"
+    r"(?i)\b(pbk|sid|pcs|api_key|api-key|apikey|key|psk|public_key|public-key|publicKey|"
+    r"private_key|private-key|privateKey|peer_public_key|peer-public-key|"
+    r"pre_shared_key|pre-shared-key|presharedkey|preshared-key|short_id|short-id|shortId|"
+    r"password|passwd|secret|clash_secret|clash-secret|token|access_token|access-token|"
+    r"auth|x-hwid|x_hwid|hwid|obfs-password|obfs_password|uuid|cookie|x-api-key)"
+    r"(\s*[:=]\s*)(?!<redacted>)(\"[^\"]*\"|'[^']*'|[^\s\"',;&|)\]]+)"
 )
 _SENSITIVE_ENV_KEY_RE = re.compile(
-    r"(?i)(URL|URLS|TOKEN|SECRET|PASS|KEY|HWID|UUID|AUTH|CRED|UPSTREAM_PROXY)"
+    r"(?i)(URL|URLS|TOKEN|SECRET|PASS|KEY|HWID|UUID|AUTH|CRED|UPSTREAM_PROXY|COOKIE|PSK)"
 )
 _SENSITIVE_JSON_KEYS_NORM = {
     "uuid",
@@ -73,6 +79,12 @@ _SENSITIVE_JSON_KEYS_NORM = {
     "clashsecret",
     "token",
     "accesstoken",
+    "apikey",
+    "key",
+    "psk",
+    "cookie",
+    "setcookie",
+    "xapikey",
     "privatekey",
     "publickey",
     "peerpublickey",
@@ -98,6 +110,11 @@ _SENSITIVE_JSON_KEYS_NORM = {
 
 def _redact_url_match(match: re.Match[str]) -> str:
     raw = match.group(0)
+    tail_after = match.string[match.end() :]
+    if tail_after.startswith("<redacted>") and raw.endswith("/"):
+        return raw
+    if raw.endswith("/<redacted>"):
+        return raw
     trailing = ""
     while raw and raw[-1] in ".,;:":
         trailing = raw[-1] + trailing
@@ -127,6 +144,7 @@ def redact_text(text: str) -> str:
         return ""
     cleaned = _PROXY_SHARE_URI_REDACT_RE.sub(lambda m: f"{m.group(1)}://<redacted>", text)
     cleaned = _GENERIC_URL_REDACT_RE.sub(_redact_url_match, cleaned)
+    cleaned = _HEADER_LINE_REDACT_RE.sub(r"\1\2<redacted>", cleaned)
     cleaned = _AUTH_HEADER_REDACT_RE.sub(r"\1 <redacted>", cleaned)
     cleaned = _UUID_REDACT_RE.sub("<uuid-redacted>", cleaned)
     cleaned = _SENSITIVE_KV_REDACT_RE.sub(r"\1\2<redacted>", cleaned)
@@ -226,66 +244,192 @@ def _assert_no_symlink_components(path_obj: Path) -> None:
                 raise PermissionError(f"Refusing to traverse or overwrite symlink: {cur}")
 
 
+def _fsync_dir_safe(dir_path: Path) -> None:
+    try:
+        dfd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
 def _write_secure_nofollow_file(target_path: Path, content: str) -> int:
-    """Write content to target_path with O_NOFOLLOW and mode 0600, returning owner-safe open logic."""
-    import stat as _stat_mod  # ensure local availability
-    _ = _stat_mod
+    """Write content to target_path atomically with O_NOFOLLOW, fsync, and mode 0600."""
     _assert_no_symlink_components(target_path)
     parent = target_path.parent
     parent.mkdir(parents=True, exist_ok=True)
     _assert_no_symlink_components(parent)
 
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(str(target_path), flags, 0o600)
+    data = content.encode("utf-8")
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.", dir=str(parent))
     try:
-        os.fchmod(fd, 0o600)
-        data = content.encode("utf-8")
+        os.fchmod(tmp_fd, 0o600)
         view = memoryview(data)
         written = 0
         while written < len(view):
-            written += os.write(fd, view[written:])
-    finally:
-        os.close(fd)
+            written += os.write(tmp_fd, view[written:])
+        os.fsync(tmp_fd)
+        os.close(tmp_fd)
+        tmp_fd = -1
+        _assert_no_symlink_components(target_path)
+        os.replace(tmp_name, str(target_path))
+        _fsync_dir_safe(parent)
+    except Exception:
+        if tmp_fd >= 0:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        try:
+            if os.path.lexists(tmp_name):
+                os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return 0
 
 
-def _grant_sudo_user_read_access(diag_base: Path, bundle_dir: Path, report_file: Path) -> None:
-    """Safely grant read access to the invoking non-root $SUDO_USER while keeping 0600 base mode."""
+def _lookup_sudo_user_pw():
     if os.geteuid() != 0:
-        return
+        return None
     sudo_user = (os.environ.get("SUDO_USER") or "").strip()
     if not sudo_user or sudo_user == "root" or not re.fullmatch(r"[a-zA-Z0-9._-]+", sudo_user):
-        return
+        return None
     try:
         import pwd
+
         pw = pwd.getpwnam(sudo_user)
     except Exception:
-        return
-    if pw.pw_uid == 0:
-        return
+        return None
+    return pw if pw.pw_uid != 0 else None
 
+
+def _grant_sudo_user_read_file_only(report_file: Path) -> None:
+    """Grant read access ONLY to report_file (NEVER chown/chmod/setfacl parent dirs such as /tmp)."""
+    pw = _lookup_sudo_user_pw()
+    if pw is None or os.path.islink(report_file):
+        return
     setfacl_bin = shutil.which("setfacl")
     if setfacl_bin:
-        r1 = subprocess.run([setfacl_bin, "-m", f"u:{sudo_user}:rx", str(diag_base)], capture_output=True)
-        r2 = subprocess.run([setfacl_bin, "-m", f"u:{sudo_user}:rx", str(bundle_dir)], capture_output=True)
-        r3 = subprocess.run([setfacl_bin, "-m", f"u:{sudo_user}:r", str(report_file)], capture_output=True)
-        if r1.returncode == 0 and r2.returncode == 0 and r3.returncode == 0:
+        r = subprocess.run([setfacl_bin, "-m", f"u:{pw.pw_name}:r", str(report_file)], capture_output=True)
+        if r.returncode == 0:
             return
-
-    # Fallback when filesystem ACLs are unavailable: transfer ownership of the verified non-symlink file (still 0600)
     try:
-        if not os.path.islink(diag_base):
-            os.chmod(diag_base, 0o755)
-        if not os.path.islink(bundle_dir):
-            os.chown(bundle_dir, pw.pw_uid, 0)
-            os.chmod(bundle_dir, 0o700)
         if not os.path.islink(report_file):
             os.chown(report_file, pw.pw_uid, 0)
             os.chmod(report_file, 0o600)
     except OSError:
         pass
+
+
+def _grant_sudo_user_read_access(diag_base: Path, bundle_dir: Path, report_file: Path) -> None:
+    """
+    Grant read access to invoking non-root $SUDO_USER inside the owned diag bundle tree.
+    V3-NEW-04: NEVER chown or chmod target.parent / bundle_dir; keep bundle_dir root-owned
+    and restrict fallback ownership changes strictly to report_file (still 0600).
+    """
+    pw = _lookup_sudo_user_pw()
+    if pw is None:
+        return
+
+    setfacl_bin = shutil.which("setfacl")
+    if setfacl_bin:
+        r1 = subprocess.run([setfacl_bin, "-m", f"u:{pw.pw_name}:rx", str(diag_base)], capture_output=True)
+        r2 = subprocess.run([setfacl_bin, "-m", f"u:{pw.pw_name}:rx", str(bundle_dir)], capture_output=True)
+        r3 = subprocess.run([setfacl_bin, "-m", f"u:{pw.pw_name}:r", str(report_file)], capture_output=True)
+        if r1.returncode == 0 and r2.returncode == 0 and r3.returncode == 0:
+            return
+
+    # Fallback without ACLs: keep diag_base and bundle_dir strictly root-owned (never chown /tmp or bundle_dir).
+    try:
+        if not os.path.islink(report_file):
+            os.chown(report_file, pw.pw_uid, 0)
+            os.chmod(report_file, 0o600)
+    except OSError:
+        pass
+
+
+def build_diag_appendix_b(
+    etc_dir: str,
+    state_dir: str,
+    run_dir: str,
+    env_file_p: str = "",
+) -> str:
+    """Build structurally redacted [Appendix B] config/state snapshot section."""
+    eff_env = env_file_p or os.path.join(etc_dir, "vpn.env")
+    subs_file_p = os.path.join(etc_dir, "subscriptions.conf")
+    active_cfg_p = os.path.join(state_dir, "config.active.json")
+    active_meta_p = os.path.join(run_dir, "active_node.json")
+
+    lines: List[str] = [
+        "",
+        "==================================================================",
+        " [Appendix B] Redacted Config & State Snapshots",
+        "==================================================================",
+        f"\n--- vpn.env ({eff_env}) ---",
+    ]
+    if os.path.isfile(eff_env) and os.access(eff_env, os.R_OK):
+        try:
+            with open(eff_env, "r", encoding="utf-8", errors="ignore") as f:
+                lines.append(redact_env_content(f.read()).rstrip("\n"))
+        except OSError:
+            lines.append("  (failed to read vpn.env)")
+    else:
+        lines.append("  (not readable without sudo or not present)")
+
+    if os.path.exists(subs_file_p):
+        lines.append(f"\n--- subscriptions.conf ({subs_file_p}) ---")
+        if os.access(subs_file_p, os.R_OK):
+            try:
+                with open(subs_file_p, "r", encoding="utf-8", errors="ignore") as f:
+                    lines.append(redact_env_content(f.read()).rstrip("\n"))
+            except OSError:
+                lines.append("  (failed to read subscriptions.conf)")
+        else:
+            lines.append("  (not readable without sudo)")
+
+    lines.append(f"\n--- config.active.json ({active_cfg_p}) ---")
+    if os.path.isfile(active_cfg_p) and os.access(active_cfg_p, os.R_OK):
+        try:
+            with open(active_cfg_p, "r", encoding="utf-8", errors="ignore") as f:
+                lines.append(redact_json_content(f.read()).rstrip("\n"))
+        except OSError:
+            lines.append("  (failed to read config.active.json)")
+    else:
+        lines.append("  (not readable without sudo or not present)")
+
+    lines.append(f"\n--- active_node.json ({active_meta_p}) ---")
+    if os.path.isfile(active_meta_p) and os.access(active_meta_p, os.R_OK):
+        try:
+            with open(active_meta_p, "r", encoding="utf-8", errors="ignore") as f:
+                lines.append(redact_json_content(f.read()).rstrip("\n"))
+        except OSError:
+            lines.append("  (failed to read active_node.json)")
+    else:
+        lines.append("  (not present)")
+
+    return "\n".join(lines) + "\n"
+
+
+def insert_diag_appendix_b(raw_diag: str, appendix_b: str) -> str:
+    """Insert [Appendix B] strictly before [Appendix C] (preserving A -> B -> C order)."""
+    if "[Appendix A]" not in raw_diag or "[Appendix B]" in raw_diag:
+        return raw_diag
+    idx_c = raw_diag.find("[Appendix C]")
+    if idx_c == -1:
+        return raw_diag.rstrip("\n") + "\n" + appendix_b
+    # Step back past the decorative === divider line preceding [Appendix C] if present
+    prefix = raw_diag[:idx_c]
+    lines = prefix.splitlines(keepends=True)
+    if len(lines) >= 1 and lines[-1].strip().startswith("==="):
+        split_at = len("".join(lines[:-1]))
+    elif len(lines) >= 2 and lines[-1].strip() == "" and lines[-2].strip().startswith("==="):
+        split_at = len("".join(lines[:-2]))
+    else:
+        split_at = idx_c
+    return raw_diag[:split_at].rstrip("\n") + "\n" + appendix_b + "\n" + raw_diag[split_at:].lstrip("\n")
 
 
 def save_diag_report_secure(
@@ -310,13 +454,13 @@ def save_diag_report_secure(
         target = Path(os.path.abspath(out_path))
         _write_secure_nofollow_file(target, redacted)
         if os.geteuid() == 0:
-            _grant_sudo_user_read_access(target.parent, target.parent, target)
+            _grant_sudo_user_read_file_only(target)
         return redacted, str(target)
 
     if os.geteuid() == 0:
         log_root = Path(os.environ.get("HOST_VPN_LOG_DIR", "/var/log/devinfra-vpn"))
         diag_base = log_root / "diag"
-        base_mode = 0o755
+        base_mode = 0o750
     else:
         xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
         state_home = Path(xdg_state) if xdg_state else (Path.home() / ".local" / "state")
@@ -349,8 +493,10 @@ def save_diag_report_secure(
         written = 0
         while written < len(view):
             written += os.write(fd, view[written:])
+        os.fsync(fd)
     finally:
         os.close(fd)
+    _fsync_dir_safe(bundle_dir)
 
     _grant_sudo_user_read_access(diag_base, bundle_dir, report_file)
 

@@ -202,6 +202,9 @@ class TestWave4LifecycleAndBenchmark(unittest.TestCase):
             write_mock("iptables-nft", f'printf "%s\\n" "$*" >> "{ipt_log}"')
             write_mock("ip6tables-nft", "exit 0")
             write_mock("pgrep", "echo 4242")
+            write_mock("systemctl", "exit 0")
+            write_mock("resolvectl", "exit 0")
+            write_mock("curl", 'printf "204"; exit 0')
             write_mock(
                 "ip",
                 'if [[ "$*" == *"addr show"* ]]; then echo "4: br-99887766: <BROADCAST,UP> inet 172.20.0.1/16 scope global br-99887766"; '
@@ -218,7 +221,7 @@ class TestWave4LifecycleAndBenchmark(unittest.TestCase):
             env.update(
                 {
                     "VPN_CTL_ALLOW_NONROOT_TEST": "1",
-                    "VPN_INIT_BACKEND": "none",
+                    "VPN_INIT_BACKEND": "systemd",
                     "VPN_DNS_BACKEND": "nat-redirect",
                     "VPN_IPTABLES_BIN": str(mock_bin / "iptables-nft"),
                     "VPN_IP6TABLES_BIN": str(mock_bin / "ip6tables-nft"),

@@ -13,11 +13,16 @@ Security notes:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import re
 import socket
+import stat
 import sys
+import tempfile
 import time
+import urllib.parse
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -26,26 +31,136 @@ if TYPE_CHECKING:
 GENERATE_204_URLS = (
     "https://www.gstatic.com/generate_204",
     "https://cp.cloudflare.com/generate_204",
-    "http://connectivitycheck.gstatic.com/generate_204",
 )
+_ANSI_CTRL_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f]")
+_HTTP_200_RE = re.compile(r"^HTTP/1\.[01]\s+200(?:\s|$)")
+_MAX_LOOPBACK_RESPONSE_BYTES = 1024 * 1024  # 1 MiB cap (V3-NEW-16)
+
+
+def _strip_ansi(val: Any) -> str:
+    return _ANSI_CTRL_RE.sub("", str(val or ""))
+
+
+def _get_probe_urls() -> Tuple[str, ...]:
+    raw = os.environ.get("VPN_PROBE_URLS", "").strip()
+    if not raw:
+        return GENERATE_204_URLS
+    out: List[str] = []
+    for tok in raw.split(","):
+        u = tok.strip()
+        if not u:
+            continue
+        p = urllib.parse.urlsplit(u)
+        if p.scheme.lower() == "https" and p.hostname:
+            out.append(u)
+    return tuple(dict.fromkeys(out)) or GENERATE_204_URLS
+
+
+def _get_bootstrap_dns() -> Tuple[str, ...]:
+    raw = os.environ.get("VPN_BOOTSTRAP_DNS", "").strip()
+    if not raw:
+        return ("1.1.1.1", "8.8.8.8")
+    out: List[str] = []
+    for tok in raw.split(","):
+        cand = tok.strip()
+        try:
+            ip = ipaddress.IPv4Address(cand)
+            if not (ip.is_loopback or ip.is_unspecified or ip.is_multicast):
+                out.append(str(ip))
+        except ValueError:
+            continue
+    return tuple(dict.fromkeys(out)) or ("1.1.1.1", "8.8.8.8")
 
 
 def _read_secret(secret_file: str) -> str:
     try:
-        with open(secret_file, "r", encoding="utf-8") as f:
+        st = os.lstat(secret_file)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return ""
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(secret_file, flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
             return "".join(f.read().split())
     except OSError:
         return ""
 
 
-def _atomic_write_json(path: str, obj: Any, suffix: str) -> None:
-    tmp = path + suffix
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+def _fsync_dir(dir_path: str) -> None:
+    try:
+        dfd = os.open(dir_path, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def _atomic_write_json(path: str, obj: Any, suffix: str = ".tmp") -> None:
+    _ = suffix
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    if os.path.lexists(path) and stat.S_ISLNK(os.lstat(path).st_mode):
+        raise PermissionError(f"Refusing to overwrite symlink: {path}")
+    data = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", dir=parent)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, path)
+        _fsync_dir(parent)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_text(path: str, content: str, mode: int = 0o600) -> None:
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    if os.path.lexists(path) and stat.S_ISLNK(os.lstat(path).st_mode):
+        raise PermissionError(f"Refusing to overwrite symlink: {path}")
+    data = content.encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", dir=parent)
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, path)
+        _fsync_dir(parent)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _read_stdin_json() -> Dict[str, Any]:
@@ -66,59 +181,87 @@ def _curl_bin() -> str:
 # probe-egress: two-step parallel generate_204 check (absorbs cold-DNS jitter)
 # ------------------------------------------------------------------------------
 def cmd_probe_egress(_args: List[str]) -> int:
-    import concurrent.futures
     import subprocess
 
     curl_bin = _curl_bin()
     if not curl_bin:
         return 1
+    urls = _get_probe_urls()
 
-    def _probe_wave(urls: Tuple[str, ...], conn_to: int, max_to: int) -> bool:
-        def _probe(u: str) -> bool:
-            try:
-                p = subprocess.run(
-                    [
-                        curl_bin,
-                        "-4",
-                        "--noproxy",
-                        "*",
-                        "-sS",
-                        "--connect-timeout",
-                        str(conn_to),
-                        "--max-time",
-                        str(max_to),
-                        "-o",
-                        "/dev/null",
-                        "-w",
-                        "%{http_code}",
-                        u,
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                return p.stdout.strip() in {"204", "200"}
-            except Exception:
-                return False
-
-        if len(urls) <= 2:
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-        else:
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
-        futs = [pool.submit(_probe, u) for u in urls]
+    def _probe_wave(wave_urls: Tuple[str, ...], conn_to: int, max_to: int) -> bool:
+        procs: List[subprocess.Popen[str]] = []
         try:
-            for fut in concurrent.futures.as_completed(futs):
-                if fut.result():
-                    return True
+            for u in wave_urls:
+                try:
+                    procs.append(
+                        subprocess.Popen(
+                            [
+                                curl_bin,
+                                "-4",
+                                "--noproxy",
+                                "*",
+                                "-sS",
+                                "--connect-timeout",
+                                str(conn_to),
+                                "--max-time",
+                                str(max_to),
+                                "-o",
+                                "/dev/null",
+                                "-w",
+                                "%{http_code}",
+                                u,
+                            ],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            text=True,
+                        )
+                    )
+                except OSError:
+                    continue
+            if not procs:
+                return False
+            deadline = time.monotonic() + max_to + 1.0
+            pending = list(procs)
+            while pending and time.monotonic() < deadline:
+                next_pending: List[subprocess.Popen[str]] = []
+                for p in pending:
+                    rc = p.poll()
+                    if rc is None:
+                        next_pending.append(p)
+                        continue
+                    out = (p.stdout.read() if p.stdout else "").strip()
+                    # V3-NEW-10 / ADP-13: strict HTTP 204 only (rejects captive-portal 200)
+                    if out == "204":
+                        return True
+                pending = next_pending
+                if pending:
+                    time.sleep(0.05)
+            return False
         finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-        return False
+            # V3-NEW-16: terminate and reap any losing curl processes cleanly
+            for p in procs:
+                if p.poll() is None:
+                    try:
+                        p.terminate()
+                        p.wait(timeout=0.3)
+                    except Exception:
+                        try:
+                            p.kill()
+                            p.wait(timeout=0.2)
+                        except Exception:
+                            pass
+                if p.stdout is not None:
+                    try:
+                        p.stdout.close()
+                    except OSError:
+                        pass
 
-    # Attempt 1: fast parallel HTTPS probe across primary 2 endpoints (~0.2-0.8s on warm/fast nodes)
-    if _probe_wave(GENERATE_204_URLS[:2], 2, 4):
+    # Attempt 1: fast parallel HTTPS probe across configured endpoints
+    if _probe_wave(urls[:2], 2, 4):
         return 0
-    # Attempt 2: cold tunnel DNS / high-RTT multi-hop grace retry across all 3 endpoints
+    # Attempt 2: cold tunnel DNS / high-RTT grace retry across all HTTPS endpoints
     time.sleep(0.35)
-    return 0 if _probe_wave(GENERATE_204_URLS, 4, 6) else 1
+    return 0 if _probe_wave(urls, 4, 6) else 1
 
 
 # ------------------------------------------------------------------------------
@@ -129,8 +272,19 @@ def cmd_set_default_node(args: List[str]) -> int:
         sys.stderr.write("usage: set-default-node <config.active.json> <tag>\n")
         return 64
     cfg_path, target = args
+    if target.strip().lower() == "direct":
+        sys.stderr.write("'direct' is blocked inside proxy-select; use 'sudo vpn-ctl direct'\n")
+        return 2
     with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
+    direct_tags = {
+        str(o.get("tag"))
+        for o in (cfg.get("outbounds") or [])
+        if isinstance(o, dict) and str(o.get("type") or "").lower() == "direct" and o.get("tag")
+    }
+    if target in direct_tags:
+        sys.stderr.write(f"Outbound '{target}' has type=direct and is blocked inside proxy-select\n")
+        return 2
     for ob in cfg.get("outbounds") or []:
         if isinstance(ob, dict) and ob.get("tag") == "proxy-select":
             if target not in list(ob.get("outbounds") or []):
@@ -173,25 +327,18 @@ def cmd_sync_runtime(args: List[str]) -> int:
     if modified:
         _atomic_write_json(cfg_path, cfg, ".dns.tmp")
 
-    # Restore clash_secret after tmpfs reboot if missing/empty
+    # D4: restore clash_secret strictly 0600 root:root (never chown to vpnstatus / 0640)
     if not (os.path.isfile(secret_path) and os.path.getsize(secret_path) > 0):
         secret = str(((cfg.get("experimental") or {}).get("clash_api") or {}).get("secret") or "").strip()
         if secret:
-            tmp = secret_path + ".tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(secret + "\n")
-            os.replace(tmp, secret_path)
-            mode = 0o600
-            try:
-                import grp
-
-                gid = grp.getgrnam("vpnstatus").gr_gid
-                os.chown(secret_path, 0, gid)
-                mode = 0o640
-            except Exception:
-                pass
-            os.chmod(secret_path, mode)
+            _atomic_write_text(secret_path, secret + "\n", mode=0o600)
+    else:
+        try:
+            st = os.lstat(secret_path)
+            if not stat.S_ISLNK(st.st_mode) and stat.S_IMODE(st.st_mode) != 0o600:
+                os.chmod(secret_path, 0o600)
+        except OSError:
+            pass
     return 0
 
 
@@ -239,7 +386,7 @@ def cmd_clash_list(args: List[str]) -> int:
                         print(f"Configured nodes (VPN stopped; default: {dflt}):")
                         for idx, name in enumerate(opts, 1):
                             mark = "*" if name == dflt else " "
-                            print(f" {mark} {idx:2d}. {name}")
+                            print(f" {mark} {idx:2d}. {_strip_ansi(name)}")
                         return 0
                 except Exception:
                     pass
@@ -253,13 +400,13 @@ def cmd_clash_list(args: List[str]) -> int:
     now = sel.get("now", "")
     auto_now = (proxies.get("auto-proxy") or {}).get("now", "")
     options = [n for n in (sel.get("all") or []) if n != "direct"]
-    print(f"Active selector: {now}" + (f" -> {auto_now}" if now == "auto-proxy" and auto_now else ""))
+    print(f"Active selector: {_strip_ansi(now)}" + (f" -> {_strip_ansi(auto_now)}" if now == "auto-proxy" and auto_now else ""))
     for idx, name in enumerate(options, 1):
         hist = (proxies.get(name) or {}).get("history") or []
         delay = hist[-1].get("delay") if hist else None
         delay_str = f"{int(delay)} ms" if isinstance(delay, (int, float)) and delay > 0 else "n/a"
         mark = "*" if name == now else " "
-        print(f" {mark} {idx:2d}. {name} ({delay_str})")
+        print(f" {mark} {idx:2d}. {_strip_ansi(name)} ({delay_str})")
     return 0
 
 
@@ -345,17 +492,19 @@ def cmd_live_metric(args: List[str]) -> int:
         return 0
 
     def measure_rtt() -> Optional[int]:
+        probe_url = _get_probe_urls()[0]
         t0 = time.monotonic()
         probe = subprocess.run(
-            [curl_bin, "-4", "--noproxy", "*", "-fsS", "--connect-timeout", "2", "--max-time", "4",
-             "-o", "/dev/null", GENERATE_204_URLS[0]],
+            [curl_bin, "-4", "--noproxy", "*", "-sS", "--connect-timeout", "2", "--max-time", "4",
+             "-o", "/dev/null", "-w", "%{http_code}", probe_url],
             capture_output=True,
             text=True,
         )
-        if probe.returncode == 0:
+        if probe.returncode == 0 and probe.stdout.strip() == "204":
             return max(1, int((time.monotonic() - t0) * 1000))
         return None
 
+    # V3-NEW-10: HTTPS-only exit IP reputation (drops cleartext http://ip-api.com)
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         f_rtt = pool.submit(measure_rtt)
         f_ipapi_is = pool.submit(_fetch_json, curl_bin, "https://api.ipapi.is/", 4)
@@ -363,14 +512,6 @@ def cmd_live_metric(args: List[str]) -> int:
         latency_ms = f_rtt.result()
         ipapi_is = f_ipapi_is.result()[0]
         ipinfo = f_ipinfo.result()[0]
-
-    ipapi = None
-    if not isinstance(ipapi_is, dict):
-        ipapi = _fetch_json(
-            curl_bin,
-            "http://ip-api.com/json/?fields=status,countryCode,city,isp,org,as,mobile,proxy,hosting,query",
-            4,
-        )[0]
 
     out: Dict[str, Any] = {
         "tag": tag, "latency_ms": latency_ms, "exit_ip": "", "country": "", "city": "", "org": "",
@@ -395,15 +536,6 @@ def cmd_live_metric(args: List[str]) -> int:
         out["country"] = out["country"] or str(ipinfo.get("country") or "")
         out["city"] = out["city"] or str(ipinfo.get("city") or "")
         out["org"] = out["org"] or str(ipinfo.get("org") or "")
-    if isinstance(ipapi, dict) and ipapi.get("status") == "success":
-        out["checked"] = True
-        out["exit_ip"] = out["exit_ip"] or str(ipapi.get("query") or "")
-        out["country"] = out["country"] or str(ipapi.get("countryCode") or "")
-        out["city"] = out["city"] or str(ipapi.get("city") or "")
-        out["org"] = out["org"] or str(ipapi.get("as") or ipapi.get("org") or ipapi.get("isp") or "")
-        out["hosting"] = out["hosting"] or bool(ipapi.get("hosting", False))
-        out["proxy"] = out["proxy"] or bool(ipapi.get("proxy", False))
-        out["mobile"] = out["mobile"] or bool(ipapi.get("mobile", False))
     print(json.dumps(out))
     return 0
 
@@ -428,12 +560,12 @@ def _live_flag(d: Dict[str, Any]) -> str:
 
 def cmd_print_live_metric(_args: List[str]) -> int:
     d = _read_stdin_json()
-    tag = d.get("tag", "")
+    tag = _strip_ansi(d.get("tag", ""))
     lat = d.get("latency_ms")
     lat_str = f"{int(lat)} ms" if isinstance(lat, (int, float)) and lat > 0 else "n/a"
     flag = _live_flag(d)
-    loc = ", ".join(p for p in (d.get("country"), d.get("city")) if p)
-    ip_desc = f"{d.get('exit_ip', 'n/a')} ({loc}) {d.get('org', '')}".strip()
+    loc = ", ".join(p for p in (_strip_ansi(d.get("country")), _strip_ansi(d.get("city"))) if p)
+    ip_desc = f"{_strip_ansi(d.get('exit_ip', 'n/a'))} ({loc}) {_strip_ansi(d.get('org', ''))}".strip()
     print(f"[vpn-ctl] Active Node   : {tag} | {lat_str} | {flag}")
     if d.get("exit_ip"):
         print(f"[vpn-ctl] Verified Exit : {ip_desc}")
@@ -445,33 +577,25 @@ def cmd_print_live_metric(_args: List[str]) -> int:
 
 
 # ------------------------------------------------------------------------------
-# check-ip <host_tz>
+# check-ip <host_tz>  (V3-NEW-10: HTTPS-only, drops cleartext http://ip-api.com)
 # ------------------------------------------------------------------------------
 def cmd_check_ip(args: List[str]) -> int:
     import concurrent.futures
 
-    host_tz = (args[0] if args else "").strip()
+    host_tz = _strip_ansi((args[0] if args else "").strip())
     curl_bin = _curl_bin()
     if not curl_bin:
         sys.stderr.write("[vpn-ctl] ERROR: curl is required for check-ip\n")
         return 1
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         f0 = pool.submit(_fetch_json, curl_bin, "https://api.ipapi.is/", 3, 2)
         f1 = pool.submit(_fetch_json, curl_bin, "https://ipinfo.io/json", 3, 2)
-        f2 = pool.submit(
-            _fetch_json,
-            curl_bin,
-            "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,org,as,timezone,mobile,proxy,hosting,query",
-            3,
-            2,
-        )
         ipapi_is, err0, _rc0 = f0.result()
         ipinfo, err1, _rc1 = f1.result()
-        ipapi, err2, _rc2 = f2.result()
 
-    if not ipapi_is and not ipinfo and not ipapi:
-        sys.stderr.write(f"[vpn-ctl] ERROR: Live IP check failed (ipapi.is: {err0}; ipinfo: {err1}; ip-api: {err2})\n")
+    if not ipapi_is and not ipinfo:
+        sys.stderr.write(f"[vpn-ctl] ERROR: Live IP check failed (ipapi.is: {err0}; ipinfo: {err1})\n")
         sys.stderr.write(
             "[vpn-ctl] Hint: Live tunnel egress appears down. Run 'sudo vpn-ctl urltest' and "
             "'sudo vpn-ctl select <num>' (or 'vpn-ctl diag').\n"
@@ -480,13 +604,12 @@ def cmd_check_ip(args: List[str]) -> int:
 
     loc_is, asn_is, comp_is = _ipapi_is_fields(ipapi_is or {})
     ipinfo = ipinfo or {}
-    ipapi_d = ipapi or {}
-    ip = ipinfo.get("ip") or (ipapi_is or {}).get("ip") or ipapi_d.get("query") or "n/a"
-    country = ipinfo.get("country") or loc_is.get("country_code") or ipapi_d.get("countryCode") or ""
-    city = ipinfo.get("city") or loc_is.get("city") or ipapi_d.get("city") or ""
-    org = ipinfo.get("org") or asn_is.get("org") or comp_is.get("name") or ipapi_d.get("as") or ipapi_d.get("isp") or ""
-    isp = ipapi_d.get("isp") or comp_is.get("name") or ""
-    ip_tz = ipinfo.get("timezone") or loc_is.get("timezone") or ipapi_d.get("timezone") or ""
+    ip = _strip_ansi(ipinfo.get("ip") or (ipapi_is or {}).get("ip") or "n/a")
+    country = _strip_ansi(ipinfo.get("country") or loc_is.get("country_code") or "")
+    city = _strip_ansi(ipinfo.get("city") or loc_is.get("city") or "")
+    org = _strip_ansi(ipinfo.get("org") or asn_is.get("org") or comp_is.get("name") or "")
+    isp = _strip_ansi(comp_is.get("name") or "")
+    ip_tz = _strip_ansi(ipinfo.get("timezone") or loc_is.get("timezone") or "")
 
     print(f"Exit IP         : {ip}")
     print(f"Location        : {', '.join(p for p in (country, city) if p) or 'n/a'}")
@@ -505,12 +628,6 @@ def cmd_check_ip(args: List[str]) -> int:
         flags_state["HOSTING/DATACENTER"] |= bool(ipapi_is.get("is_datacenter", False))
         flags_state["TOR"] |= bool(ipapi_is.get("is_tor", False))
         flags_state["MOBILE/LTE"] |= bool(ipapi_is.get("is_mobile", False))
-    if isinstance(ipapi, dict) and ipapi.get("status") == "success":
-        checked = True
-        sources.append("ip-api.com")
-        flags_state["HOSTING/DATACENTER"] |= bool(ipapi.get("hosting", False))
-        flags_state["PROXY"] |= bool(ipapi.get("proxy", False))
-        flags_state["MOBILE/LTE"] |= bool(ipapi.get("mobile", False))
 
     if checked:
         flags = [name for name, val in flags_state.items() if val]
@@ -522,7 +639,7 @@ def cmd_check_ip(args: List[str]) -> int:
             print(f"IP Reputation   : CLEAN (vpn=false, proxy=false, hosting=false, tor=false, mobile=false){src_note}")
             print("Privacy Verdict : CLEAN (residential/ISP ASN).")
     else:
-        print(f"IP Reputation   : unavailable ({err0 or err2 or 'reputation APIs unreachable'})")
+        print(f"IP Reputation   : unavailable ({err0 or 'reputation API unreachable'})")
 
     if ip_tz:
         if host_tz:
@@ -600,8 +717,8 @@ def _render_status_dict(d: Dict[str, Any], status_port: str) -> int:
     src_val = str(d.get("source") or ni.get("source") or cm.get("source") or "").strip()
     src_suffix = f"  [{src_val}]" if (src_val and src_val != "default") else ""
 
-    print(f"Mode / State    : {d.get('mode')} / {d.get('state')}{pin_suffix}")
-    print(f"Active Node     : {d.get('active_node')} ({delay_str}){idx_suffix}{lte_suffix}{src_suffix}")
+    print(f"Mode / State    : {_strip_ansi(d.get('mode'))} / {_strip_ansi(d.get('state'))}{pin_suffix}")
+    print(f"Active Node     : {_strip_ansi(d.get('active_node'))} ({delay_str}){idx_suffix}{lte_suffix}{_strip_ansi(src_suffix)}")
 
     proto_parts: List[str] = []
     if ni.get("type"):
@@ -677,33 +794,49 @@ def _read_json_fast(path: str) -> Dict[str, Any]:
         return {}
 
 
+def _is_host_singbox_pid(pid_s: str, self_pid_ns: Optional[int]) -> bool:
+    if not (pid_s.isascii() and pid_s.isdigit()):
+        return False
+    # Reject container-namespaced sing-box processes (V3-NEW-16)
+    if self_pid_ns is not None:
+        try:
+            if os.stat(f"/proc/{pid_s}/ns/pid").st_ino != self_pid_ns:
+                return False
+        except OSError:
+            pass
+    try:
+        exe_target = os.readlink(f"/proc/{pid_s}/exe")
+        if os.path.basename(exe_target.replace(" (deleted)", "")) == "sing-box":
+            return True
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        fd = os.open(f"/proc/{pid_s}/comm", os.O_RDONLY)
+        try:
+            return os.read(fd, 32).strip() == b"sing-box"
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
 def _detect_singbox_running_fast(run_dir: str = "") -> bool:
+    try:
+        self_pid_ns: Optional[int] = os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        self_pid_ns = None
     if run_dir:
         pid_s = _read_text_fast(os.path.join(run_dir, "sing-box.pid"))
-        if pid_s.isdigit():
-            try:
-                fd = os.open(f"/proc/{pid_s}/comm", os.O_RDONLY)
-                try:
-                    if os.read(fd, 32).strip() == b"sing-box":
-                        return True
-                finally:
-                    os.close(fd)
-            except OSError:
-                pass
+        if pid_s and _is_host_singbox_pid(pid_s, self_pid_ns):
+            return True
     try:
         for entry in os.scandir("/proc"):
             name = entry.name
-            if not name[0].isdigit() or not name.isdigit():
-                continue
-            try:
-                fd = os.open(f"/proc/{name}/comm", os.O_RDONLY)
-                try:
-                    if os.read(fd, 32).strip() == b"sing-box":
-                        return True
-                finally:
-                    os.close(fd)
-            except OSError:
-                continue
+            if name and name[0].isascii() and name[0].isdigit() and _is_host_singbox_pid(name, self_pid_ns):
+                return True
     except OSError:
         pass
     return False
@@ -771,32 +904,54 @@ def _build_offline_status_dict(run_dir: str, state_dir: str, tun_iface: str) -> 
 
 
 def _fast_loopback_http_json(status_url: str, path_and_query: str, timeout: float) -> Optional[Dict[str, Any]]:
-    """Zero-urllib raw socket HTTP/1.0 GET on loopback for sub-100ms `vpn-ctl status`."""
-    raw = status_url.strip()
-    if raw.startswith("http://"):
-        rest = raw[len("http://") :]
-    else:
+    """
+    Zero-urllib raw socket HTTP/1.0 GET strictly on loopback (IPv4 127.0.0.1 / IPv6 [::1])
+    with 1 MiB response cap and strict HTTP/1.x 200 status regex (V3-NEW-16).
+    """
+    try:
+        parsed = urllib.parse.urlsplit((status_url or "").strip())
+    except ValueError:
         return None
-    host_port = rest.split("/", 1)[0]
-    if ":" in host_port:
-        host, port_s = host_port.rsplit(":", 1)
+    if parsed.scheme.lower() != "http":
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None
+    if host == "localhost":
+        is_v6 = False
+        connect_host = "127.0.0.1"
+    else:
         try:
-            port = int(port_s)
+            ip = ipaddress.ip_address(host)
         except ValueError:
             return None
-    else:
-        host, port = host_port, 80
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if not ip.is_loopback:
+            return None
+        is_v6 = ip.version == 6
+        connect_host = str(ip)
+    try:
+        port = 80 if parsed.port is None else parsed.port
+    except ValueError:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+
+    host_hdr = f"[{connect_host}]:{port}" if is_v6 else f"{connect_host}:{port}"
+    sock = socket.socket(socket.AF_INET6 if is_v6 else socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.settimeout(timeout)
-        sock.connect((host, port))
-        req = f"GET {path_and_query} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        sock.connect((connect_host, port))
+        req = f"GET {path_and_query} HTTP/1.0\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n".encode("ascii")
         sock.sendall(req)
         chunks: List[bytes] = []
+        total = 0
         while True:
             buf = sock.recv(16384)
             if not buf:
                 break
+            total += len(buf)
+            if total > _MAX_LOOPBACK_RESPONSE_BYTES:
+                return None
             chunks.append(buf)
     except OSError:
         return None
@@ -810,12 +965,12 @@ def _fast_loopback_http_json(status_url: str, path_and_query: str, timeout: floa
     if sep not in blob:
         return None
     hdr_b, body_b = blob.split(sep, 1)
-    first_line = hdr_b.split(b"\n", 1)[0].decode("latin-1", errors="ignore")
-    if " 200" not in first_line:
+    first_line = hdr_b.split(b"\n", 1)[0].rstrip(b"\r").decode("latin-1", errors="ignore")
+    if not _HTTP_200_RE.match(first_line):
         return None
     try:
-        parsed = json.loads(body_b.decode("utf-8", errors="ignore"))
-        return parsed if isinstance(parsed, dict) else None
+        parsed_body = json.loads(body_b.decode("utf-8", errors="ignore"))
+        return parsed_body if isinstance(parsed_body, dict) else None
     except Exception:
         return None
 
@@ -849,6 +1004,18 @@ def cmd_status(args: List[str]) -> int:
 
     d_local = _build_offline_status_dict(run_dir, state_dir, tun_iface)
     if refresh:
+        # V3-NEW-10 / V3-NEW-16: NEVER fire direct --noproxy '*' probes unless tunnel is verified strict+UP
+        if not (
+            d_local.get("mode") == "strict"
+            and d_local.get("state") == "UP"
+            and d_local.get("singbox_running")
+            and d_local.get("tun_up")
+        ):
+            d_local["egress"] = {
+                "ok": False,
+                "error": "tunnel not active (refusing direct egress probe)",
+            }
+            return _render_status_dict(d_local, status_port)
         import concurrent.futures
 
         curl_bin = _curl_bin()
@@ -903,8 +1070,7 @@ def _skip_name(buf: bytes, o: int) -> int:
     return len(buf)
 
 
-def resolve_marked(host: str, servers: Tuple[str, ...] = ("1.1.1.1", "8.8.8.8"), timeout: float = 2.0) -> List[str]:
-    import ipaddress
+def resolve_marked(host: str, servers: Optional[Tuple[str, ...]] = None, timeout: float = 2.0) -> List[str]:
     import random
     import struct
 
@@ -915,9 +1081,13 @@ def resolve_marked(host: str, servers: Tuple[str, ...] = ("1.1.1.1", "8.8.8.8"),
     except ValueError:
         pass
     so_mark = 36
-    for srv in servers:
+    dns_servers = servers if servers is not None else _get_bootstrap_dns()
+    for srv in dns_servers:
         txid = random.randint(1, 65534)
-        labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in host.strip(".").split(".") if p)
+        try:
+            labels = b"".join(bytes([len(p)]) + p.encode("idna") for p in host.strip(".").split(".") if p)
+        except UnicodeError:
+            return []
         pkt = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + labels + b"\x00" + struct.pack("!HH", 1, 1)
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -930,8 +1100,9 @@ def resolve_marked(host: str, servers: Tuple[str, ...] = ("1.1.1.1", "8.8.8.8"),
             data, _ = s.recvfrom(1500)
             if len(data) < 12:
                 continue
-            r_txid, _, qd, an, _, _ = struct.unpack("!HHHHHH", data[:12])
-            if r_txid != txid:
+            r_txid, flags, qd, an, _, _ = struct.unpack("!HHHHHH", data[:12])
+            # SUB-12: require QR=1, TC=0, RCODE=0
+            if r_txid != txid or (flags & 0x8000) == 0 or (flags & 0x0200) != 0 or (flags & 0x000F) != 0:
                 continue
             off = 12
             for _ in range(qd):

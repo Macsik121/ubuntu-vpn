@@ -6,10 +6,13 @@
 #   - NEVER runs `iptables -F OUTPUT` or `iptables -P OUTPUT DROP` (preserves host
 #     UFW / firewalld / Docker / Tailscale / WireGuard rules).
 #   - Manages strictly dedicated jump chains:
-#       DEVINFRA_OUT, DEVINFRA_OUT6, DEVINFRA_BS, DEVINFRA_FWD,
-#       DEVINFRA_DNS_NAT, DEVINFRA_MASQ.
-#   - Allows DHCP renew, LAN/SSH (when VPN_ALLOW_LAN=1), Docker/Podman bridges
-#     (routing container egress through sing-tun), and Tailscale CGNAT (safe mode).
+#       DEVINFRA_OUT, DEVINFRA_OUT6, DEVINFRA_BS, DEVINFRA_FWD, DEVINFRA_FWD6,
+#       DEVINFRA_MSS, DEVINFRA_MSS6, DEVINFRA_DNS_NAT, DEVINFRA_MASQ.
+#   - Rejects ALL 6 cloud metadata CIDRs strictly ABOVE fwmark 0xff, DEVINFRA_BS,
+#     LAN, and Tailscale rules in OUTPUT/OUTPUT6/FORWARD/FORWARD6.
+#   - Allows DHCP renew, validated LAN/SSH (when VPN_ALLOW_LAN=1), Docker/Podman/
+#     LXD/Incus/VM bridges (routing container egress through sing-tun), and
+#     UP Tailscale CGNAT (scoped strictly to -o tailscale+).
 #   - Blocks direct ISP DNS (:53/:853) while transparently redirecting host :53
 #     to sing-box dns-in (127.0.0.1:1053).
 # ==============================================================================
@@ -26,10 +29,16 @@ if [[ "$SCRIPT_PATH" == /* ]]; then
 else
     SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 fi
+
+# CTL-12: Pin PATH strictly when running as real root (keep caller PATH only for non-root tests)
+if (( EUID == 0 )) && [[ "${VPN_CTL_ALLOW_NONROOT_TEST:-0}" != "1" ]]; then
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+fi
+
 HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-$SCRIPT_DIR}"
 
 # W3.4 ultra-fast unprivileged `vpn-ctl status` path (< 0.3s SLO even under VM CPU load):
-# skip parsing 611 lines of adapters.sh + 1300 lines of admin functions when vpn.env is unreadable/absent.
+# skip parsing adapters.sh + admin functions when vpn.env is unreadable/absent.
 if [[ "${1:-status}" == "status" && ! -r "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn/vpn.env}" ]] && command -v python3 >/dev/null 2>&1; then
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
     shift || true
@@ -43,13 +52,46 @@ if [[ "${1:-status}" == "status" && ! -r "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn
     done
     _uvpn_dir="${HOST_VPN_LIB_DIR}"
     [[ -f "${_uvpn_dir}/ubuntu_vpn/ctl.py" ]] || _uvpn_dir="$SCRIPT_DIR"
-    _status_port="${VPN_STATUS_PORT:-9099}"
+    _fast_run_dir="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
+    _status_bind="${VPN_STATUS_BIND:-}"
+    _status_port="${VPN_STATUS_PORT:-}"
+    _status_tun="${VPN_TUN_IFACE:-}"
+    if [[ -r "${_fast_run_dir}/status.env" && ! -L "${_fast_run_dir}/status.env" ]]; then
+        while IFS='=' read -r _sk _sv || [[ -n "${_sk:-}" ]]; do
+            _sv="${_sv%$'\r'}"
+            case "$_sk" in
+                VPN_STATUS_PORT)
+                    if [[ -z "$_status_port" && "$_sv" =~ ^[0-9]+$ ]] && (( 10#$_sv >= 1 && 10#$_sv <= 65535 )); then
+                        _status_port="$_sv"
+                    fi
+                    ;;
+                VPN_STATUS_BIND)
+                    if [[ -z "$_status_bind" && ( "$_sv" == "127.0.0.1" || "$_sv" == "::1" || "$_sv" == "[::1]" ) ]]; then
+                        _status_bind="$_sv"
+                    fi
+                    ;;
+                VPN_TUN_IFACE)
+                    if [[ -z "$_status_tun" && "$_sv" =~ ^[a-zA-Z0-9_.:-]{1,15}$ && "$_sv" != -* ]]; then
+                        _status_tun="$_sv"
+                    fi
+                    ;;
+            esac
+        done < "${_fast_run_dir}/status.env"
+    fi
+    _status_port="${_status_port:-9099}"
+    _status_bind="${_status_bind:-127.0.0.1}"
+    _status_tun="${_status_tun:-sing-tun}"
+    if [[ "$_status_bind" == "::1" ]]; then
+        _fast_url_host="[::1]"
+    else
+        _fast_url_host="$_status_bind"
+    fi
     exec python3 -E -s -S "${_uvpn_dir}/ubuntu_vpn/ctl.py" status \
-        "${VPN_STATUS_URL:-http://127.0.0.1:${_status_port}}" \
+        "${VPN_STATUS_URL:-http://${_fast_url_host}:${_status_port}}" \
         "${_status_port}" \
-        "${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}" \
+        "${_fast_run_dir}" \
         "${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}" \
-        "${VPN_TUN_IFACE:-sing-tun}" \
+        "${_status_tun}" \
         "${_fast_refresh}"
 fi
 
@@ -66,37 +108,117 @@ SING_BOX_BIN="${SING_BOX_BIN:-/usr/local/lib/devinfra-vpn/sing-box}"
 UPDATER_BIN="${VPN_UPDATER_BIN:-${HOST_VPN_LIB_DIR}/vpn-sub-updater.py}"
 DIAG_BIN="${VPN_DIAG_BIN:-${HOST_VPN_LIB_DIR}/vpn-diag.sh}"
 
-# W1.3: stdlib-only control-plane helpers (replaces former inline python heredocs).
-# Invoked by absolute path with -E -s (never `python3 -m` from an untrusted CWD as root).
+# W1.3 / V3-NEW-15: stdlib-only helpers & updater invoked by absolute path with -E -s
+# (never `python3 -m` from an untrusted CWD or honoring PYTHON* env vars as root).
 UVPN_PKG_DIR="${HOST_VPN_LIB_DIR}"
 [[ -f "${UVPN_PKG_DIR}/ubuntu_vpn/ctl.py" ]] || UVPN_PKG_DIR="$SCRIPT_DIR"
 uvpn_ctl() {
     python3 -E -s -S "${UVPN_PKG_DIR}/ubuntu_vpn/ctl.py" "$@"
 }
+uvpn_updater() {
+    python3 -E -s "$UPDATER_BIN" "$@"
+}
 
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
 CLASH_PORT="${VPN_CLASH_PORT:-9090}"
 STATUS_PORT="${VPN_STATUS_PORT:-9099}"
+STATUS_BIND="${VPN_STATUS_BIND:-127.0.0.1}"
 MIXED_PORT="${VPN_MIXED_PORT:-2080}"
 DNS_LISTEN_PORT="${VPN_DNS_LISTEN_PORT:-1053}"
-CLASH_API_URL="${CLASH_API_URL:-http://127.0.0.1:${CLASH_PORT}}"
-VPN_STATUS_URL="${VPN_STATUS_URL:-http://127.0.0.1:${STATUS_PORT}}"
 
-ALLOW_LAN="${VPN_ALLOW_LAN:-1}"
+# CTL-12: Validate runtime ports, interface, loopback bind & API URLs before executing any command
+if ! _is_valid_iface "$TUN_IFACE"; then
+    echo "[vpn-ctl] ERROR: Invalid VPN_TUN_IFACE '${TUN_IFACE}'." >&2
+    exit 1
+fi
+for _port_pair in "VPN_CLASH_PORT:${CLASH_PORT}" "VPN_STATUS_PORT:${STATUS_PORT}" "VPN_MIXED_PORT:${MIXED_PORT}" "VPN_DNS_LISTEN_PORT:${DNS_LISTEN_PORT}"; do
+    _pk="${_port_pair%%:*}"
+    _pv="${_port_pair#*:}"
+    if ! _is_valid_port "$_pv"; then
+        echo "[vpn-ctl] ERROR: Invalid ${_pk} '${_pv}' (must be 1..65535)." >&2
+        exit 1
+    fi
+done
+case "$STATUS_BIND" in
+    127.0.0.1|::1|"[::1]") ;;
+    *)
+        echo "[vpn-ctl] ERROR: Invalid VPN_STATUS_BIND '${STATUS_BIND}' (must be loopback: 127.0.0.1 or ::1)." >&2
+        exit 1
+        ;;
+esac
+if [[ "$STATUS_BIND" == "::1" ]]; then
+    _STATUS_URL_HOST="[::1]"
+else
+    _STATUS_URL_HOST="$STATUS_BIND"
+fi
+
+CLASH_API_URL="${CLASH_API_URL:-http://127.0.0.1:${CLASH_PORT}}"
+VPN_STATUS_URL="${VPN_STATUS_URL:-http://${_STATUS_URL_HOST}:${STATUS_PORT}}"
+if ! _is_valid_loopback_url "$CLASH_API_URL"; then
+    echo "[vpn-ctl] ERROR: CLASH_API_URL must point to loopback (got '${CLASH_API_URL}')." >&2
+    exit 1
+fi
+if ! _is_valid_loopback_url "$VPN_STATUS_URL"; then
+    echo "[vpn-ctl] ERROR: VPN_STATUS_URL must point to loopback (got '${VPN_STATUS_URL}')." >&2
+    exit 1
+fi
+
+# NET-M01: Unified boolean parsing matching Python ubuntu_vpn.config.is_truthy()
+ALLOW_LAN_BOOL=0
+is_truthy "${VPN_ALLOW_LAN:-1}" && ALLOW_LAN_BOOL=1
+ALLOW_HTTP_SUB_BOOL=0
+is_truthy "${VPN_ALLOW_HTTP_SUB:-0}" && ALLOW_HTTP_SUB_BOOL=1
+AUTO_FAILOVER_BOOL=0
+is_truthy "${VPN_AUTO_FAILOVER:-0}" && AUTO_FAILOVER_BOOL=1
+LAN_ALLOW_CIDRS_RAW="${VPN_LAN_ALLOW_CIDRS:-}"
+
 DOCKER_MODE="${VPN_DOCKER_MODE:-auto}"
 COEXIST_VPN="${VPN_COEXIST_VPN:-safe}"
+IPV6_MODE="${VPN_IPV6_MODE:-block}"
+case "${IPV6_MODE,,}" in
+    block)  IPV6_MODE="block" ;;
+    tunnel) IPV6_MODE="tunnel" ;;
+    *)
+        echo "[vpn-ctl] WARNING: Unknown VPN_IPV6_MODE '${IPV6_MODE}'; failing closed to 'block'." >&2
+        IPV6_MODE="block"
+        ;;
+esac
+
+BOOTSTRAP_TTL="${VPN_BOOTSTRAP_TTL:-60}"
+if [[ ! "$BOOTSTRAP_TTL" =~ ^[0-9]+$ ]] || (( 10#$BOOTSTRAP_TTL < 5 || 10#$BOOTSTRAP_TTL > 300 )); then
+    BOOTSTRAP_TTL=60
+fi
 
 OUT_CHAIN="DEVINFRA_OUT"
 OUT6_CHAIN="DEVINFRA_OUT6"
 BS_CHAIN="DEVINFRA_BS"
 FWD_CHAIN="DEVINFRA_FWD"
+FWD6_CHAIN="DEVINFRA_FWD6"
+MSS_CHAIN="DEVINFRA_MSS"
+MSS6_CHAIN="DEVINFRA_MSS6"
 DNS_NAT_CHAIN="DEVINFRA_DNS_NAT"
 MASQ_CHAIN="DEVINFRA_MASQ"
 PROBE_CHAIN="DEVINFRA_PROBE"
 FWMARK="0xff"
 
+# F-P0-01 / CTL-10: ALL 6 cloud metadata CIDRs blocked strictly ABOVE fwmark 0xff, BS, LAN, Tailscale
+METADATA_V4_CIDRS=(
+    "169.254.169.254/32"
+    "169.254.170.2/32"
+    "169.254.169.250/32"
+    "169.254.169.253/32"
+    "100.100.100.200/32"
+)
+METADATA_V6_CIDRS=(
+    "fd00:ec2::254/128"
+)
+
 IPT4=""
 IPT6=""
+IPT4_RESTORE=""
+IPT6_RESTORE=""
+
+BOOTSTRAP_LOCK_FILE="${RUN_VPN_DIR}/bootstrap.lock"
 
 require_root() {
     if [[ "${VPN_CTL_ALLOW_NONROOT_TEST:-0}" == "1" ]]; then
@@ -108,83 +230,502 @@ require_root() {
     fi
 }
 
+_ensure_state_dir() {
+    mkdir -p "$STATE_DIR"
+    chmod 700 "$STATE_DIR" 2>/dev/null || true
+}
+
+_ensure_run_dir() {
+    mkdir -p "$RUN_VPN_DIR"
+    chmod 755 "$RUN_VPN_DIR" 2>/dev/null || true
+}
+
+# V3-NEW-09: Safe PPid ancestor walk matching lib/ubuntu_vpn/locking.py:59-79
+_read_ppid_from_proc() {
+    local pid="$1"
+    local line=""
+    [[ -r "/proc/${pid}/status" ]] || { printf '0\n'; return 0; }
+    while IFS= read -r line; do
+        if [[ "$line" == PPid:* ]]; then
+            line="${line#PPid:}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            if [[ "$line" =~ ^[0-9]+$ ]]; then
+                printf '%s\n' "$line"
+            else
+                printf '0\n'
+            fi
+            return 0
+        fi
+    done < "/proc/${pid}/status"
+    printf '0\n'
+}
+
+_is_live_ancestor_or_self() {
+    local owner_pid="$1"
+    [[ "$owner_pid" =~ ^[0-9]+$ ]] || return 1
+    (( owner_pid > 1 )) || return 1
+    local cur="${BASHPID:-$$}"
+    [[ "$cur" == "$owner_pid" ]] && return 0
+    if [[ -d /proc && ! -e "/proc/${owner_pid}" ]]; then
+        return 1
+    fi
+    [[ "${PPID:-0}" == "$owner_pid" ]] && return 0
+    local walk="$cur"
+    local visited=" ${cur} "
+    local i ppid
+    for ((i = 0; i < 16; i++)); do
+        ppid="$(_read_ppid_from_proc "$walk")"
+        if (( ppid <= 1 )) || [[ "$visited" == *" ${ppid} "* ]]; then
+            break
+        fi
+        [[ "$ppid" == "$owner_pid" ]] && return 0
+        visited="${visited}${ppid} "
+        walk="$ppid"
+    done
+    return 1
+}
+
+_resolve_lock_dir() {
+    mkdir -p "$RUN_VPN_DIR" 2>/dev/null || true
+    if [[ -d "$RUN_VPN_DIR" && ! -L "$RUN_VPN_DIR" && -w "$RUN_VPN_DIR" ]]; then
+        printf '%s\n' "$RUN_VPN_DIR"
+        return 0
+    fi
+    local fallback="${TMPDIR:-/tmp}/devinfra-vpn-locks-$(id -u)"
+    if [[ -L "$fallback" ]]; then
+        echo "[vpn-ctl] ERROR: Refusing symlinked lock fallback directory '${fallback}'." >&2
+        return 1
+    fi
+    mkdir -p "$fallback"
+    chmod 700 "$fallback" 2>/dev/null || true
+    if command -v stat >/dev/null 2>&1; then
+        local fb_uid=""
+        fb_uid="$(stat -c '%u' "$fallback" 2>/dev/null || true)"
+        if [[ -n "$fb_uid" && "$fb_uid" != "$(id -u)" ]]; then
+            echo "[vpn-ctl] ERROR: Lock fallback directory '${fallback}' owned by UID ${fb_uid}, expected $(id -u)." >&2
+            return 1
+        fi
+    fi
+    printf '%s\n' "$fallback"
+}
+
+_open_and_acquire_lock() {
+    local lock_file="$1"
+    local timeout_sec="$2"
+    local nonblocking="${3:-0}"
+    if [[ -L "$lock_file" ]]; then
+        echo "[vpn-ctl] ERROR: Refusing symlinked lock file '${lock_file}'." >&2
+        return 1
+    fi
+    if ! command -v flock >/dev/null 2>&1; then
+        echo "[vpn-ctl] ERROR: 'flock' utility is required for locking '${lock_file}' (install util-linux)." >&2
+        return 1
+    fi
+    local lock_fd
+    (
+        umask 077
+        [[ -e "$lock_file" ]] || : > "$lock_file"
+    ) 2>/dev/null || true
+    if [[ -L "$lock_file" ]]; then
+        echo "[vpn-ctl] ERROR: Refusing symlinked lock file '${lock_file}'." >&2
+        return 1
+    fi
+    exec {lock_fd}>>"$lock_file"
+    chmod 600 "$lock_file" 2>/dev/null || true
+    if [[ "$nonblocking" -eq 1 ]]; then
+        if ! flock -n "$lock_fd"; then
+            exec {lock_fd}>&-
+            return 2
+        fi
+    else
+        if ! flock -w "$timeout_sec" "$lock_fd"; then
+            echo "[vpn-ctl] ERROR: Another vpn-ctl or updater operation holds ${lock_file} (timed out)." >&2
+            exec {lock_fd}>&-
+            return 1
+        fi
+    fi
+    _ACQUIRED_LOCK_FD="$lock_fd"
+    return 0
+}
+
 with_ctl_lock() {
     # Acquire inter-process flock on /run/devinfra-vpn/ctl.lock (safe ancestor re-entrancy via VPN_CTL_LOCK_OWNER)
-    mkdir -p "$RUN_VPN_DIR" 2>/dev/null || true
-    local lock_dir="$RUN_VPN_DIR"
-    if [[ ! -w "$lock_dir" ]]; then
-        lock_dir="${TMPDIR:-/tmp}/devinfra-vpn-locks-$(id -u)"
-        mkdir -p "$lock_dir"
-    fi
-    local lock_file
+    local lock_dir lock_file
+    lock_dir="$(_resolve_lock_dir)" || exit 1
     lock_file="$(readlink -f "${lock_dir}/ctl.lock" 2>/dev/null || printf '%s' "${lock_dir}/ctl.lock")"
 
     if [[ -n "${VPN_CTL_LOCK_OWNER:-}" ]]; then
         local owner_pid="${VPN_CTL_LOCK_OWNER%%:*}"
         local owner_path="${VPN_CTL_LOCK_OWNER#*:}"
-        if [[ "$owner_path" == "$lock_file" && "$owner_pid" =~ ^[0-9]+$ ]] && [[ "$owner_pid" == "$$" || "$owner_pid" == "${PPID:-0}" || -d "/proc/${owner_pid}" ]]; then
+        if [[ "$owner_path" == "$lock_file" && "$owner_pid" =~ ^[0-9]+$ ]] && _is_live_ancestor_or_self "$owner_pid"; then
             "$@"
             return $?
         fi
     fi
 
-    if command -v flock >/dev/null 2>&1; then
-        local lock_fd
-        exec {lock_fd}>>"$lock_file"
-        if ! flock -w "${VPN_CTL_LOCK_TIMEOUT:-30}" "$lock_fd"; then
-            echo "[vpn-ctl] ERROR: Another vpn-ctl or updater operation holds ${lock_file} (timed out)." >&2
-            exec {lock_fd}>&-
-            exit 1
+    local _ACQUIRED_LOCK_FD=""
+    _open_and_acquire_lock "$lock_file" "${VPN_CTL_LOCK_TIMEOUT:-30}" 0 || exit 1
+    local lock_fd="$_ACQUIRED_LOCK_FD"
+    local prev_owner="${VPN_CTL_LOCK_OWNER:-}"
+    export VPN_CTL_LOCK_OWNER="${BASHPID:-$$}:${lock_file}"
+    local rc=0
+    "$@" || rc=$?
+    if [[ -n "$prev_owner" ]]; then
+        export VPN_CTL_LOCK_OWNER="$prev_owner"
+    else
+        unset VPN_CTL_LOCK_OWNER
+    fi
+    flock -u "$lock_fd" 2>/dev/null || true
+    exec {lock_fd}>&-
+    return "$rc"
+}
+
+with_fw_bootstrap_lock() {
+    # F-P0-03 / V3-NEW-03: dedicated lock so bootstrap-allow/revoke serialize DEVINFRA_BS
+    # without ever deadlocking against a parent or sibling holding ctl.lock.
+    local lock_dir lock_file
+    lock_dir="$(_resolve_lock_dir)" || exit 1
+    lock_file="$(readlink -f "${lock_dir}/fw-bootstrap.lock" 2>/dev/null || printf '%s' "${lock_dir}/fw-bootstrap.lock")"
+
+    local _ACQUIRED_LOCK_FD=""
+    _open_and_acquire_lock "$lock_file" "${VPN_BS_LOCK_TIMEOUT:-15}" 0 || exit 1
+    local lock_fd="$_ACQUIRED_LOCK_FD"
+    local rc=0
+    "$@" || rc=$?
+    flock -u "$lock_fd" 2>/dev/null || true
+    exec {lock_fd}>&-
+    return "$rc"
+}
+
+with_sync_config_safe() {
+    # F-P0-04 / V3-NEW-09: serialize sync-config cleanly WITHOUT deadlocking PID 1 when
+    # perform_update() holds ctl.lock while restarting devinfra-sing-box.service.
+    local lock_dir ctl_lock
+    lock_dir="$(_resolve_lock_dir)" || exit 1
+    ctl_lock="$(readlink -f "${lock_dir}/ctl.lock" 2>/dev/null || printf '%s' "${lock_dir}/ctl.lock")"
+
+    if [[ -n "${VPN_CTL_LOCK_OWNER:-}" ]]; then
+        local owner_pid="${VPN_CTL_LOCK_OWNER%%:*}"
+        local owner_path="${VPN_CTL_LOCK_OWNER#*:}"
+        if [[ "$owner_path" == "$ctl_lock" && "$owner_pid" =~ ^[0-9]+$ ]] && _is_live_ancestor_or_self "$owner_pid"; then
+            cmd_sync_config "$@"
+            return $?
         fi
-        local prev_owner="${VPN_CTL_LOCK_OWNER:-}"
-        export VPN_CTL_LOCK_OWNER="$$:${lock_file}"
-        local rc=0
-        "$@" || rc=$?
-        if [[ -n "$prev_owner" ]]; then
-            export VPN_CTL_LOCK_OWNER="$prev_owner"
-        else
-            unset VPN_CTL_LOCK_OWNER
-        fi
-        flock -u "$lock_fd" 2>/dev/null || true
-        exec {lock_fd}>&-
-        return "$rc"
     fi
 
-    "$@"
+    local _ACQUIRED_LOCK_FD=""
+    local lrc=0
+    _open_and_acquire_lock "$ctl_lock" 0 1 || lrc=$?
+    if [[ "$lrc" -eq 2 ]]; then
+        # ctl.lock is held by an active update/select; refresh only status.env safely and exit 0.
+        require_root "sync-config"
+        _ensure_run_dir
+        write_status_env
+        return 0
+    elif [[ "$lrc" -ne 0 ]]; then
+        exit 1
+    fi
+    local lock_fd="$_ACQUIRED_LOCK_FD"
+    local prev_owner="${VPN_CTL_LOCK_OWNER:-}"
+    export VPN_CTL_LOCK_OWNER="${BASHPID:-$$}:${ctl_lock}"
+    local rc=0
+    cmd_sync_config "$@" || rc=$?
+    if [[ -n "$prev_owner" ]]; then
+        export VPN_CTL_LOCK_OWNER="$prev_owner"
+    else
+        unset VPN_CTL_LOCK_OWNER
+    fi
+    flock -u "$lock_fd" 2>/dev/null || true
+    exec {lock_fd}>&-
+    return "$rc"
 }
 
 write_file_atomic() {
     local target="$1"
     local val="$2"
+    local mode="${3:-644}"
+    local parent
+    parent="$(dirname -- "$target")"
+    mkdir -p "$parent"
     local tmp="${target}.tmp.$$"
-    mkdir -p "$RUN_VPN_DIR"
-    printf '%s\n' "$val" > "$tmp"
-    chmod 644 "$tmp"
-    mv -f "$tmp" "$target"
+    (
+        set -C
+        printf '%s\n' "$val" > "$tmp"
+    ) 2>/dev/null || {
+        rm -f -- "$tmp" 2>/dev/null || true
+        local alt_tmp=""
+        alt_tmp="$(mktemp "${target}.tmp.XXXXXX")" || return 1
+        printf '%s\n' "$val" > "$alt_tmp" || { rm -f -- "$alt_tmp"; return 1; }
+        chmod "$mode" "$alt_tmp"
+        mv -f -- "$alt_tmp" "$target"
+        return $?
+    }
+    chmod "$mode" "$tmp"
+    mv -f -- "$tmp" "$target"
 }
 
 read_state_file() {
     local path="$1"
     local fallback="${2:-}"
-    if [[ -r "$path" ]]; then
+    if [[ -r "$path" && ! -L "$path" ]]; then
         tr -d '\r\n' < "$path"
     else
         printf '%s' "$fallback"
     fi
 }
 
+_json_escape() {
+    local s="${1:-}"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\r'/ }"
+    s="${s//$'\n'/ }"
+    s="${s//$'\t'/ }"
+    s="$(printf '%s' "$s" | tr -d '\000-\037\177')"
+    printf '%s' "$s"
+}
+
+write_status_snapshot() {
+    # D4: Read-only 0640 root:vpnstatus snapshot so vpnstatus never reads clash_secret or journald.
+    # Exact schema: {"mode","state","active_node","node_count","policy","source","clash_ok","updated_at"}
+    local mode="${1:-}"
+    local state="${2:-}"
+    local active_node="${3:-}"
+    local clash_ok="${4:-}"
+
+    _ensure_run_dir
+    [[ -n "$mode" ]] || mode="$(read_state_file "${RUN_VPN_DIR}/mode" "${VPN_FAIL_MODE:-strict}")"
+    [[ -n "$state" ]] || state="$(read_state_file "${RUN_VPN_DIR}/state" "UNKNOWN")"
+    if [[ -z "$active_node" ]]; then
+        active_node="$(read_state_file "${RUN_VPN_DIR}/selected_node" "")"
+        [[ -n "$active_node" ]] || active_node="$(read_state_file "${STATE_DIR}/selected_node" "")"
+    fi
+
+    local node_count=0
+    local source_name=""
+    if command -v python3 >/dev/null 2>&1; then
+        local meta_line=""
+        meta_line="$(python3 -E -s -S -c '
+import json, os, sys
+cat_p, cfg_p, act_p = sys.argv[1:4]
+cnt = 0
+src = ""
+if os.path.isfile(cat_p):
+    try:
+        d = json.load(open(cat_p, "r", encoding="utf-8"))
+        nodes = d.get("nodes") if isinstance(d, dict) else []
+        if isinstance(nodes, list):
+            cnt = len(nodes)
+    except Exception:
+        pass
+if cnt == 0 and os.path.isfile(cfg_p):
+    try:
+        d = json.load(open(cfg_p, "r", encoding="utf-8"))
+        for ob in (d.get("outbounds") or []):
+            if isinstance(ob, dict) and ob.get("tag") == "proxy-select":
+                cnt = len([n for n in (ob.get("outbounds") or []) if n != "direct"])
+                break
+    except Exception:
+        pass
+if os.path.isfile(act_p):
+    try:
+        d = json.load(open(act_p, "r", encoding="utf-8"))
+        if isinstance(d, dict):
+            src = str(d.get("source") or "").replace("\t", " ").replace("\n", " ")
+    except Exception:
+        pass
+print(f"{cnt}\t{src}")
+' "${STATE_DIR}/nodes.catalog.json" "${STATE_DIR}/config.active.json" "${RUN_VPN_DIR}/active_node.json" 2>/dev/null || true)"
+        if [[ "$meta_line" == *$'\t'* ]]; then
+            local raw_cnt="${meta_line%%$'\t'*}"
+            [[ "$raw_cnt" =~ ^[0-9]+$ ]] && node_count="$raw_cnt"
+            source_name="${meta_line#*$'\t'}"
+        fi
+    fi
+
+    local policy
+    policy="$(read_state_file "${RUN_VPN_DIR}/policy" "${VPN_AGENT_POLICY:-open}")"
+    [[ -n "$policy" ]] || policy="${VPN_AGENT_POLICY:-open}"
+
+    if [[ "$clash_ok" != "true" && "$clash_ok" != "false" ]]; then
+        case "$state" in
+            UP|FALLBACK|PROXY_ONLY) clash_ok="true" ;;
+            *) clash_ok="false" ;;
+        esac
+    fi
+
+    local updated_at
+    updated_at="$(date +%s)"
+    local target="${RUN_VPN_DIR}/status-snapshot.json"
+    local tmp=""
+    tmp="$(mktemp "${target}.tmp.XXXXXX")" || return 1
+    if ! printf '{"mode":"%s","state":"%s","active_node":"%s","node_count":%d,"policy":"%s","source":"%s","clash_ok":%s,"updated_at":%d}\n' \
+        "$(_json_escape "$mode")" \
+        "$(_json_escape "$state")" \
+        "$(_json_escape "$active_node")" \
+        "$node_count" \
+        "$(_json_escape "$policy")" \
+        "$(_json_escape "$source_name")" \
+        "$clash_ok" \
+        "$updated_at" > "$tmp"; then
+        rm -f -- "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    chmod 0640 "$tmp"
+    if (( EUID == 0 )) && command -v getent >/dev/null 2>&1 && getent group vpnstatus >/dev/null 2>&1; then
+        chgrp vpnstatus "$tmp" 2>/dev/null || true
+    fi
+    mv -f -- "$tmp" "$target"
+}
+
+_enforce_clash_secret_perms() {
+    local secret_file="${RUN_VPN_DIR}/clash_secret"
+    if (( EUID == 0 )) && [[ "${VPN_CTL_ALLOW_NONROOT_TEST:-0}" != "1" ]] && [[ -f "$secret_file" && ! -L "$secret_file" ]]; then
+        chown 0:0 "$secret_file" 2>/dev/null || true
+        chmod 0600 "$secret_file" 2>/dev/null || true
+    fi
+}
+
+# Bootstrap lock: 3-field "${PID} ${epoch} ${ttl}" (0600), reaped on now < ts || now - ts >= ttl
+_write_bootstrap_lock() {
+    local owner_pid="${1:-${PPID:-$$}}"
+    local ttl="${2:-$BOOTSTRAP_TTL}"
+    _ensure_run_dir
+    local now
+    now="$(date +%s)"
+    [[ "$owner_pid" =~ ^[0-9]+$ ]] || owner_pid="$$"
+    [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=60
+    write_file_atomic "$BOOTSTRAP_LOCK_FILE" "${owner_pid} ${now} ${ttl}" "600"
+}
+
+_is_bootstrap_lock_active() {
+    [[ -r "$BOOTSTRAP_LOCK_FILE" && ! -L "$BOOTSTRAP_LOCK_FILE" ]] || return 1
+    local raw="" pid="" ts="" ttl="" now=""
+    raw="$(tr -d '\r\n' < "$BOOTSTRAP_LOCK_FILE" 2>/dev/null || true)"
+    read -r pid ts ttl <<< "$raw"
+    if [[ ! "$pid" =~ ^[0-9]+$ || ! "$ts" =~ ^[0-9]+$ || ! "$ttl" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    (( pid > 0 && ttl > 0 )) || return 1
+    now="$(date +%s)"
+    if (( now < ts || now - ts >= ttl )); then
+        return 1
+    fi
+    return 0
+}
+
+_reap_stale_bootstrap_lock() {
+    if [[ -e "$BOOTSTRAP_LOCK_FILE" ]] && ! _is_bootstrap_lock_active; then
+        rm -f -- "$BOOTSTRAP_LOCK_FILE" 2>/dev/null || true
+        if [[ -n "$IPT4" ]]; then
+            "$IPT4" -w 5 -t filter -F "$BS_CHAIN" 2>/dev/null || true
+        fi
+    fi
+}
+
+_del_fwmark_rules() {
+    local family="${1:-}" i
+    for ((i = 0; i < 10; i++)); do
+        if [[ -n "$family" ]]; then
+            ip "$family" rule del fwmark "$FWMARK" lookup main 2>/dev/null || break
+        else
+            ip rule del fwmark "$FWMARK" lookup main 2>/dev/null || break
+        fi
+    done
+}
+
 ensure_fwmark_routing() {
     command -v ip >/dev/null 2>&1 || return 0
-    ip rule del fwmark "$FWMARK" lookup main 2>/dev/null || true
+    _del_fwmark_rules
     ip rule add fwmark "$FWMARK" lookup main pref 100 2>/dev/null || true
-    ip -6 rule del fwmark "$FWMARK" lookup main 2>/dev/null || true
-    ip -6 rule add fwmark "$FWMARK" lookup main pref 100 2>/dev/null || true
+    if [[ "$IPV6_MODE" == "tunnel" ]]; then
+        _del_fwmark_rules "-6"
+        ip -6 rule add fwmark "$FWMARK" lookup main pref 100 2>/dev/null || true
+    else
+        _del_fwmark_rules "-6"
+    fi
 }
 
 clear_fwmark_routing() {
     command -v ip >/dev/null 2>&1 || return 0
-    ip rule del fwmark "$FWMARK" lookup main 2>/dev/null || true
-    ip -6 rule del fwmark "$FWMARK" lookup main 2>/dev/null || true
+    _del_fwmark_rules
+    _del_fwmark_rules "-6"
+}
+
+_save_rp_filter_once() {
+    local orig_file="${RUN_VPN_DIR}/rp_filter.orig"
+    [[ -s "$orig_file" ]] && return 0
+    [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] || return 0
+    command -v sysctl >/dev/null 2>&1 || return 0
+
+    local keys=("net.ipv4.conf.all.rp_filter" "net.ipv4.conf.default.rp_filter")
+    if [[ -e "/proc/sys/net/ipv4/conf/${TUN_IFACE}/rp_filter" ]]; then
+        keys+=("net.ipv4.conf.${TUN_IFACE}.rp_filter")
+    fi
+    local iface
+    for iface in "$@"; do
+        [[ -z "$iface" || "$iface" == *"+"* ]] && continue
+        if [[ -e "/proc/sys/net/ipv4/conf/${iface}/rp_filter" ]]; then
+            keys+=("net.ipv4.conf.${iface}.rp_filter")
+        fi
+    done
+
+    _ensure_run_dir
+    local tmp="" k v
+    tmp="$(mktemp "${orig_file}.tmp.XXXXXX" 2>/dev/null || true)"
+    [[ -n "$tmp" ]] || return 0
+    for k in "${keys[@]}"; do
+        v="$(sysctl -n "$k" 2>/dev/null || true)"
+        [[ "$v" =~ ^[0-9]+$ ]] && printf '%s=%s\n' "$k" "$v" >> "$tmp"
+    done
+    if [[ -s "$tmp" ]]; then
+        chmod 600 "$tmp" 2>/dev/null || true
+        mv -f -- "$tmp" "$orig_file" 2>/dev/null || rm -f -- "$tmp" 2>/dev/null || true
+    else
+        rm -f -- "$tmp" 2>/dev/null || true
+    fi
+}
+
+_restore_rp_filter() {
+    local orig_file="${RUN_VPN_DIR}/rp_filter.orig"
+    [[ -r "$orig_file" ]] || return 0
+    [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] || return 0
+    command -v sysctl >/dev/null 2>&1 || return 0
+    local k v
+    while IFS='=' read -r k v; do
+        [[ "$k" =~ ^net\.ipv4\.conf\.[a-zA-Z0-9_.-]+\.rp_filter$ && "$v" =~ ^[0-9]+$ ]] || continue
+        sysctl -w "${k}=${v}" >/dev/null 2>&1 || true
+    done < "$orig_file"
+    rm -f -- "$orig_file" 2>/dev/null || true
+}
+
+_derive_restore_bin() {
+    local ipt_bin="$1"
+    local override="${2:-}"
+    local explicit_ipt="${3:-}"
+    if [[ -n "$override" ]]; then
+        command -v "$override" >/dev/null 2>&1 && { printf '%s\n' "$override"; return 0; }
+        return 1
+    fi
+    local candidate=""
+    case "$ipt_bin" in
+        *iptables-nft)     candidate="${ipt_bin/iptables-nft/iptables-nft-restore}" ;;
+        *iptables-legacy)  candidate="${ipt_bin/iptables-legacy/iptables-legacy-restore}" ;;
+        *ip6tables-nft)    candidate="${ipt_bin/ip6tables-nft/ip6tables-nft-restore}" ;;
+        *ip6tables-legacy) candidate="${ipt_bin/ip6tables-legacy/ip6tables-legacy-restore}" ;;
+        *ip6tables)        candidate="${ipt_bin/ip6tables/ip6tables-restore}" ;;
+        *iptables)         candidate="${ipt_bin/iptables/iptables-restore}" ;;
+    esac
+    [[ -n "$candidate" ]] || return 1
+    # Never fall back to system *-restore when a test explicitly injected a mock iptables path
+    if [[ -n "$explicit_ipt" && "$candidate" != */* ]]; then
+        return 1
+    fi
+    if [[ -n "$explicit_ipt" && ! -x "$candidate" ]]; then
+        return 1
+    fi
+    command -v "$candidate" >/dev/null 2>&1 && { printf '%s\n' "$candidate"; return 0; }
+    return 1
 }
 
 detect_iptables_backend() {
@@ -198,11 +739,12 @@ detect_iptables_backend() {
     local bin
     for bin in "${candidates[@]}"; do
         command -v "$bin" >/dev/null 2>&1 || continue
-        "$bin" -N "$PROBE_CHAIN" 2>/dev/null || "$bin" -F "$PROBE_CHAIN" 2>/dev/null || true
-        if "$bin" -A "$PROBE_CHAIN" -m mark --mark "$FWMARK" -j ACCEPT 2>/dev/null; then
-            "$bin" -F "$PROBE_CHAIN" 2>/dev/null || true
-            "$bin" -X "$PROBE_CHAIN" 2>/dev/null || true
+        "$bin" -w 5 -N "$PROBE_CHAIN" 2>/dev/null || "$bin" -w 5 -F "$PROBE_CHAIN" 2>/dev/null || true
+        if "$bin" -w 5 -A "$PROBE_CHAIN" -m mark --mark "$FWMARK" -j ACCEPT 2>/dev/null; then
+            "$bin" -w 5 -F "$PROBE_CHAIN" 2>/dev/null || true
+            "$bin" -w 5 -X "$PROBE_CHAIN" 2>/dev/null || true
             IPT4="$bin"
+            IPT4_RESTORE="$(_derive_restore_bin "$IPT4" "${VPN_IPTABLES_RESTORE_BIN:-}" "${VPN_IPTABLES_BIN:-}" || true)"
             if [[ -n "${VPN_IP6TABLES_BIN:-}" ]]; then
                 IPT6="$VPN_IP6TABLES_BIN"
             else
@@ -212,23 +754,39 @@ detect_iptables_backend() {
                     *)                IPT6="ip6tables" ;;
                 esac
             fi
-            command -v "$IPT6" >/dev/null 2>&1 || IPT6=""
+            if command -v "$IPT6" >/dev/null 2>&1; then
+                IPT6_RESTORE="$(_derive_restore_bin "$IPT6" "${VPN_IP6TABLES_RESTORE_BIN:-}" "${VPN_IP6TABLES_BIN:-}" || true)"
+            else
+                IPT6=""
+                IPT6_RESTORE=""
+            fi
             return 0
         fi
-        "$bin" -F "$PROBE_CHAIN" 2>/dev/null || true
-        "$bin" -X "$PROBE_CHAIN" 2>/dev/null || true
+        "$bin" -w 5 -F "$PROBE_CHAIN" 2>/dev/null || true
+        "$bin" -w 5 -X "$PROBE_CHAIN" 2>/dev/null || true
     done
     return 1
 }
 
 ensure_backend_or_fail() {
+    if ! fw_backend_is_supported "$(detect_fw_backend 2>/dev/null || printf 'none')" && [[ -z "${VPN_IPTABLES_BIN:-}" ]]; then
+        echo "[vpn-ctl] CRITICAL: Firewall backend '$(detect_fw_backend 2>/dev/null || printf 'none')' is not supported by this iptables control plane." >&2
+        write_file_atomic "${RUN_VPN_DIR}/state" "KILLSWITCH_ERROR" || true
+        write_status_snapshot "" "KILLSWITCH_ERROR" "" "false" || true
+        notify_desktop_user \
+            "host-vpn: Kill-Switch Error" \
+            "Unsupported firewall backend (nftables-only/none); inspect 'sudo vpn-ctl diag'." \
+            "critical" 15000 || true
+        exit 1
+    fi
     if ! detect_iptables_backend; then
         echo "[vpn-ctl] CRITICAL: No working iptables backend with xt_mark support found." >&2
-        write_file_atomic "${RUN_VPN_DIR}/state" "KILLSWITCH_ERROR"
+        write_file_atomic "${RUN_VPN_DIR}/state" "KILLSWITCH_ERROR" || true
+        write_status_snapshot "" "KILLSWITCH_ERROR" "" "false" || true
         notify_desktop_user \
             "host-vpn: Kill-Switch Error" \
             "iptables/xt_mark backend unavailable; inspect 'sudo vpn-ctl diag'." \
-            "critical" 15000
+            "critical" 15000 || true
         exit 1
     fi
 }
@@ -237,36 +795,89 @@ _unlink_jump() {
     local bin="$1" table="$2" parent="$3" target="$4"
     local i
     for i in 1 2 3 4 5; do
-        "$bin" -t "$table" -D "$parent" -j "$target" 2>/dev/null || break
+        "$bin" -w 5 -t "$table" -D "$parent" -j "$target" 2>/dev/null || break
     done
+}
+
+# CTL-05: Insert-before-delete jump positioning so parent chain never has a fail-open window.
+_ensure_jump_pos1() {
+    local bin="$1" table="$2" parent="$3" target="$4"
+    local first_rule=""
+    first_rule="$("$bin" -w 5 -t "$table" -S "$parent" 2>/dev/null | sed -n '2p' || true)"
+    if [[ "$first_rule" == "-A ${parent} -j ${target}" ]]; then
+        # Already at pos 1; prune any duplicate jumps at positions >= 2
+        local dup_lines=()
+        local line_no=0 line
+        while IFS= read -r line; do
+            ((line_no++))
+            if (( line_no >= 2 )) && [[ "$line" == "-A ${parent} -j ${target}" ]]; then
+                dup_lines+=("$line_no")
+            fi
+        done < <("$bin" -w 5 -t "$table" -S "$parent" 2>/dev/null | tail -n +2 || true)
+        local idx
+        for ((idx = ${#dup_lines[@]} - 1; idx >= 0; idx--)); do
+            "$bin" -w 5 -t "$table" -D "$parent" "${dup_lines[$idx]}" 2>/dev/null || true
+        done
+        return 0
+    fi
+
+    # Insert at pos 1 FIRST (zero gap!)
+    "$bin" -w 5 -t "$table" -I "$parent" 1 -j "$target"
+    # Then delete stale duplicate jumps strictly at position >= 2 (from bottom up)
+    local dup_lines=()
+    local line_no=0 line
+    while IFS= read -r line; do
+        ((line_no++))
+        if (( line_no >= 2 )) && [[ "$line" == "-A ${parent} -j ${target}" ]]; then
+            dup_lines+=("$line_no")
+        fi
+    done < <("$bin" -w 5 -t "$table" -S "$parent" 2>/dev/null | tail -n +2 || true)
+    local idx
+    for ((idx = ${#dup_lines[@]} - 1; idx >= 0; idx--)); do
+        "$bin" -w 5 -t "$table" -D "$parent" "${dup_lines[$idx]}" 2>/dev/null || true
+    done
+}
+
+_delete_chain() {
+    local bin="$1" table="$2" chain="$3"
+    "$bin" -w 5 -t "$table" -F "$chain" 2>/dev/null || true
+    "$bin" -w 5 -t "$table" -X "$chain" 2>/dev/null || true
 }
 
 clear_killswitch_rules() {
     ensure_backend_or_fail
 
-    # IPv4 filter OUTPUT & FORWARD
+    # IPv4 filter OUTPUT, FORWARD, BS
     _unlink_jump "$IPT4" filter OUTPUT "$OUT_CHAIN"
-    "$IPT4" -t filter -F "$OUT_CHAIN" 2>/dev/null || true
-    "$IPT4" -t filter -F "$BS_CHAIN" 2>/dev/null || true
-
     _unlink_jump "$IPT4" filter FORWARD "$FWD_CHAIN"
-    "$IPT4" -t filter -F "$FWD_CHAIN" 2>/dev/null || true
+    _delete_chain "$IPT4" filter "$OUT_CHAIN"
+    _delete_chain "$IPT4" filter "$BS_CHAIN"
+    _delete_chain "$IPT4" filter "$FWD_CHAIN"
+    rm -f -- "$BOOTSTRAP_LOCK_FILE" 2>/dev/null || true
+
+    # IPv4 mangle FORWARD (MSS clamp)
+    _unlink_jump "$IPT4" mangle FORWARD "$MSS_CHAIN"
+    _delete_chain "$IPT4" mangle "$MSS_CHAIN"
 
     # IPv4 nat OUTPUT (DNS redirect) & POSTROUTING (Docker masquerade)
     _unlink_jump "$IPT4" nat OUTPUT "$DNS_NAT_CHAIN"
-    "$IPT4" -t nat -F "$DNS_NAT_CHAIN" 2>/dev/null || true
-
     _unlink_jump "$IPT4" nat POSTROUTING "$MASQ_CHAIN"
-    "$IPT4" -t nat -F "$MASQ_CHAIN" 2>/dev/null || true
+    _delete_chain "$IPT4" nat "$DNS_NAT_CHAIN"
+    _delete_chain "$IPT4" nat "$MASQ_CHAIN"
 
-    # IPv6 filter OUTPUT
+    # IPv6 filter OUTPUT, FORWARD, mangle FORWARD
     if [[ -n "$IPT6" ]]; then
         _unlink_jump "$IPT6" filter OUTPUT "$OUT6_CHAIN"
-        "$IPT6" -t filter -F "$OUT6_CHAIN" 2>/dev/null || true
+        _unlink_jump "$IPT6" filter FORWARD "$FWD6_CHAIN"
+        _delete_chain "$IPT6" filter "$OUT6_CHAIN"
+        _delete_chain "$IPT6" filter "$FWD6_CHAIN"
+        _unlink_jump "$IPT6" mangle FORWARD "$MSS6_CHAIN"
+        _delete_chain "$IPT6" mangle "$MSS6_CHAIN"
     fi
 
     clear_fwmark_routing
-    dns_revert_tun "$TUN_IFACE"
+    _restore_rp_filter
+    dns_revert_tun "$TUN_IFACE" || true
 }
 
 # ST-G8: normalize host-address CIDR (e.g. 172.17.0.1/16) into canonical network CIDR (172.17.0.0/16)
@@ -293,153 +904,628 @@ _normalize_ipv4_cidr() {
     printf '%s\n' "$cidr"
 }
 
-apply_docker_bridge_rules() {
-    [[ "${DOCKER_MODE,,}" != "off" ]] || return 0
-
-    "$IPT4" -t filter -N "$FWD_CHAIN" 2>/dev/null || true
-    "$IPT4" -t filter -F "$FWD_CHAIN"
-    "$IPT4" -t nat -N "$MASQ_CHAIN" 2>/dev/null || true
-    "$IPT4" -t nat -F "$MASQ_CHAIN"
-
-    local bridges_found=0
-    local detected_ifaces=()
-    local iface cidr net_cidr
-    while read -r iface cidr; do
-        [[ -n "$iface" && -n "$cidr" ]] || continue
-        bridges_found=1
-        detected_ifaces+=("$iface")
-        net_cidr="$(_normalize_ipv4_cidr "$cidr")"
-        "$IPT4" -t filter -A "$FWD_CHAIN" -i "$iface" -o "$TUN_IFACE" -j ACCEPT
-        "$IPT4" -t filter -A "$FWD_CHAIN" -i "$TUN_IFACE" -o "$iface" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-        "$IPT4" -t nat -A "$MASQ_CHAIN" -s "$net_cidr" -o "$TUN_IFACE" -j MASQUERADE
-    done < <(detect_docker_bridges)
-
-    if [[ "$bridges_found" -eq 0 && "${DOCKER_MODE,,}" == "tunnel" ]]; then
-        # Proactive wildcard rules if Docker starts after vpn-ctl init
-        for iface in docker0 "br-+" "podman+"; do
-            "$IPT4" -t filter -A "$FWD_CHAIN" -i "$iface" -o "$TUN_IFACE" -j ACCEPT
-            "$IPT4" -t filter -A "$FWD_CHAIN" -i "$TUN_IFACE" -o "$iface" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-        done
-        "$IPT4" -t nat -A "$MASQ_CHAIN" -s 172.16.0.0/12 -o "$TUN_IFACE" -j MASQUERADE
-        bridges_found=1
+# D6 / CTL-10: Strict private-only VPN_LAN_ALLOW_CIDRS parser (no globbing; rejects /0, public, metadata overlaps)
+_parse_validated_lan_cidrs() {
+    local family="$1" # v4 | v6
+    if [[ -z "$LAN_ALLOW_CIDRS_RAW" ]]; then
+        if [[ "$family" == "v4" ]]; then
+            printf '%s\n' "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "169.254.0.0/16"
+        else
+            printf '%s\n' "fe80::/10" "fc00::/7"
+        fi
+        return 0
     fi
 
-    if [[ "$bridges_found" -eq 1 ]]; then
-        _unlink_jump "$IPT4" filter FORWARD "$FWD_CHAIN"
-        "$IPT4" -t filter -I FORWARD 1 -j "$FWD_CHAIN"
-        _unlink_jump "$IPT4" nat POSTROUTING "$MASQ_CHAIN"
-        "$IPT4" -t nat -I POSTROUTING 1 -j "$MASQ_CHAIN"
-        # ST-G7 + W4.2: loose reverse-path filtering (rp_filter=2) across all/default/TUN/bridges prevents
-        # kernel martian drops when existing or newly created Docker/Podman bridges forward into sing-tun.
-        if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] && command -v sysctl >/dev/null 2>&1; then
-            sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1 || true
-            sysctl -w "net.ipv4.conf.${TUN_IFACE}.rp_filter=2" >/dev/null 2>&1 || true
-            local br_if
-            for br_if in "${detected_ifaces[@]}"; do
-                [[ "$br_if" == *"+"* ]] && continue
-                sysctl -w "net.ipv4.conf.${br_if}.rp_filter=2" >/dev/null 2>&1 || true
+    # Split safely without pathname expansion (globbing)
+    local old_noglob=0
+    [[ -o noglob ]] && old_noglob=1
+    set -f
+    local raw_items=()
+    IFS=',' read -r -a raw_items <<< "$LAN_ALLOW_CIDRS_RAW"
+    (( old_noglob == 0 )) && set +f
+
+    python3 -E -s -S -c '
+import ipaddress, sys
+family = sys.argv[1]
+items = sys.argv[2:]
+allowed_v4 = [
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+]
+allowed_v6 = [
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fc00::/7"),
+]
+meta_v4 = [
+    ipaddress.ip_network("169.254.169.254/32"),
+    ipaddress.ip_network("169.254.170.2/32"),
+    ipaddress.ip_network("169.254.169.250/32"),
+    ipaddress.ip_network("169.254.169.253/32"),
+    ipaddress.ip_network("100.100.100.200/32"),
+]
+meta_v6 = [
+    ipaddress.ip_network("fd00:ec2::254/128"),
+]
+seen = set()
+for raw in items:
+    tok = raw.strip()
+    if not tok:
+        continue
+    try:
+        net = ipaddress.ip_network(tok, strict=False)
+    except ValueError:
+        sys.stderr.write(f"[vpn-ctl] WARNING: Rejecting invalid VPN_LAN_ALLOW_CIDRS entry {tok!r}\n")
+        continue
+    if family == "v4":
+        if net.version != 4:
+            continue
+        if net.prefixlen == 0 or not any(net.subnet_of(p) for p in allowed_v4):
+            sys.stderr.write(f"[vpn-ctl] WARNING: Rejecting non-private/broad VPN_LAN_ALLOW_CIDRS entry {tok!r}\n")
+            continue
+        if any(net.overlaps(m) for m in meta_v4):
+            sys.stderr.write(f"[vpn-ctl] WARNING: Rejecting metadata-overlapping VPN_LAN_ALLOW_CIDRS entry {tok!r}\n")
+            continue
+    else:
+        if net.version != 6:
+            continue
+        if net.prefixlen == 0 or not any(net.subnet_of(p) for p in allowed_v6):
+            sys.stderr.write(f"[vpn-ctl] WARNING: Rejecting non-private/broad VPN_LAN_ALLOW_CIDRS entry {tok!r}\n")
+            continue
+        if any(net.overlaps(m) for m in meta_v6):
+            sys.stderr.write(f"[vpn-ctl] WARNING: Rejecting metadata-overlapping VPN_LAN_ALLOW_CIDRS entry {tok!r}\n")
+            continue
+    s = str(net)
+    if s not in seen:
+        seen.add(s)
+        print(s)
+' "$family" "${raw_items[@]}"
+}
+
+_is_public_ipv4() {
+    local candidate="${1:-}"
+    _is_valid_ipv4 "$candidate" || return 1
+    python3 -E -s -S -c '
+import ipaddress, sys
+ip = ipaddress.IPv4Address(sys.argv[1])
+cgnat = ipaddress.ip_network("100.64.0.0/10")
+if (
+    ip.is_private or ip.is_loopback or ip.is_link_local
+    or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    or ip in cgnat
+):
+    sys.exit(1)
+' "$candidate" 2>/dev/null
+}
+
+_is_valid_rfc1123_hostname() {
+    local h="${1:-}"
+    [[ -n "$h" && ${#h} -le 253 ]] || return 1
+    [[ "$h" != .* && "$h" != *. && "$h" != *..* ]] || return 1
+    case "$h" in
+        localhost|*.localhost|localhost.localdomain|*.localdomain|ip6-localhost|ip6-loopback)
+            return 1
+            ;;
+    esac
+    local old_noglob=0
+    [[ -o noglob ]] && old_noglob=1
+    set -f
+    local labels=()
+    IFS='.' read -r -a labels <<< "$h"
+    (( old_noglob == 0 )) && set +f
+    [[ ${#labels[@]} -ge 1 ]] || return 1
+    local label
+    for label in "${labels[@]}"; do
+        [[ -n "$label" && ${#label} -le 63 ]] || return 1
+        [[ "$label" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 1
+    done
+    return 0
+}
+
+_on_killswitch_err() {
+    local last_rc=$?
+    local lineno="${1:-?}"
+    local rc="${2:-$last_rc}"
+    [[ "$rc" -eq 0 ]] && rc=1
+    echo "[vpn-ctl] CRITICAL: Kill-switch rule application failed (rc=${rc}, line=${lineno})." >&2
+    write_file_atomic "${RUN_VPN_DIR}/state" "KILLSWITCH_ERROR" || true
+    write_status_snapshot "" "KILLSWITCH_ERROR" "" "false" || true
+    notify_desktop_user \
+        "host-vpn: Kill-Switch Error" \
+        "Firewall update failed (rc=${rc}); inspect 'sudo vpn-ctl diag'." \
+        "critical" 15000 || true
+}
+
+_build_strict_v4_rules() {
+    local flush_bs="$1"
+    local has_tailscale="$2"
+    local br_v4_ifaces=() br_v4_cidrs=() lan_v4_cidrs=()
+    local iface cidr meta
+
+    while read -r iface cidr; do
+        [[ -n "$iface" && -n "$cidr" ]] || continue
+        [[ "$cidr" == *:* ]] && continue
+        br_v4_ifaces+=("$iface")
+        br_v4_cidrs+=("$(_normalize_ipv4_cidr "$cidr")")
+    done < <(detect_docker_bridges)
+
+    if [[ "$ALLOW_LAN_BOOL" -eq 1 ]]; then
+        while read -r cidr; do
+            [[ -n "$cidr" ]] && lan_v4_cidrs+=("$cidr")
+        done < <(_parse_validated_lan_cidrs v4)
+    fi
+
+    cat <<EOF
+*filter
+:${OUT_CHAIN} - [0:0]
+:${BS_CHAIN} - [0:0]
+:${FWD_CHAIN} - [0:0]
+-F ${OUT_CHAIN}
+EOF
+    if [[ "$flush_bs" -eq 1 ]]; then
+        printf -- '-F %s\n' "$BS_CHAIN"
+    fi
+
+    # 1. ALL IPv4 metadata REJECT rules strictly ABOVE fwmark 0xff, BS, LAN, and Tailscale
+    for meta in "${METADATA_V4_CIDRS[@]}"; do
+        printf -- '-A %s -d %s -j REJECT --reject-with icmp-admin-prohibited\n' "$OUT_CHAIN" "$meta"
+    done
+
+    # 2. Tunnel egress & sing-box/updater marked packets (fwmark 0xff)
+    printf -- '-A %s -o %s -j ACCEPT\n' "$OUT_CHAIN" "$TUN_IFACE"
+    printf -- '-A %s -m mark --mark %s -j ACCEPT\n' "$OUT_CHAIN" "$FWMARK"
+
+    # 3. Loopback (Clash API, status dashboard, mixed proxy, dns-in :1053, systemd-resolved stub)
+    printf -- '-A %s -o lo -j ACCEPT\n' "$OUT_CHAIN"
+
+    # 4. DHCP client renewal
+    printf -- '-A %s -p udp --sport 68 --dport 67 -j ACCEPT\n' "$OUT_CHAIN"
+
+    # 5. Temporary cold-start bootstrap chain (MUST precede :53/:853 REJECT; flushed unless live lock)
+    printf -- '-A %s -j %s\n' "$OUT_CHAIN" "$BS_CHAIN"
+
+    # 6. Block direct ISP/LAN cleartext DNS (:53) and DoT (:853) BEFORE LAN allow rules
+    printf -- '-A %s -p udp --dport 53 -j REJECT --reject-with icmp-admin-prohibited\n' "$OUT_CHAIN"
+    printf -- '-A %s -p tcp --dport 53 -j REJECT --reject-with icmp-admin-prohibited\n' "$OUT_CHAIN"
+    printf -- '-A %s -p tcp --dport 853 -j REJECT --reject-with icmp-admin-prohibited\n' "$OUT_CHAIN"
+    printf -- '-A %s -p udp --dport 853 -j REJECT --reject-with icmp-admin-prohibited\n' "$OUT_CHAIN"
+
+    # 7. Validated private LAN/SSH access when VPN_ALLOW_LAN is truthy
+    if [[ "$ALLOW_LAN_BOOL" -eq 1 ]]; then
+        for cidr in "${lan_v4_cidrs[@]}"; do
+            printf -- '-A %s -d %s -j ACCEPT\n' "$OUT_CHAIN" "$cidr"
+        done
+    fi
+
+    # 8. Tailscale CGNAT coexistence ONLY when tailscale* is UP and scoped to -o tailscale+
+    if [[ "$has_tailscale" -eq 1 ]]; then
+        printf -- '-A %s -o tailscale+ -d 100.64.0.0/10 -j ACCEPT\n' "$OUT_CHAIN"
+    fi
+
+    # 9. Fail-closed catch-all
+    printf -- '-A %s -j REJECT --reject-with icmp-admin-prohibited\n' "$OUT_CHAIN"
+
+    # --- DEVINFRA_FWD (ALWAYS fail-closed, even with 0 bridges at boot) ---
+    printf -- '-F %s\n' "$FWD_CHAIN"
+    for meta in "${METADATA_V4_CIDRS[@]}"; do
+        printf -- '-A %s -d %s -j REJECT --reject-with icmp-admin-prohibited\n' "$FWD_CHAIN" "$meta"
+    done
+    local i
+    if [[ "${DOCKER_MODE,,}" != "off" ]]; then
+        for ((i = 0; i < ${#br_v4_ifaces[@]}; i++)); do
+            printf -- '-A %s -i %s -o %s -j ACCEPT\n' "$FWD_CHAIN" "${br_v4_ifaces[$i]}" "$TUN_IFACE"
+            printf -- '-A %s -i %s -o %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' "$FWD_CHAIN" "$TUN_IFACE" "${br_v4_ifaces[$i]}"
+        done
+        if [[ ${#br_v4_ifaces[@]} -eq 0 && "${DOCKER_MODE,,}" == "tunnel" ]]; then
+            for iface in docker0 "br-+" "podman+" "cni+" "virbr+" "lxdbr+" "incusbr+" "lxcbr+" "vboxnet+" "vmnet+" "mpqemubr+"; do
+                printf -- '-A %s -i %s -o %s -j ACCEPT\n' "$FWD_CHAIN" "$iface" "$TUN_IFACE"
+                printf -- '-A %s -i %s -o %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' "$FWD_CHAIN" "$TUN_IFACE" "$iface"
             done
         fi
     fi
+    printf -- '-A %s -j REJECT --reject-with icmp-admin-prohibited\n' "$FWD_CHAIN"
+    printf 'COMMIT\n'
+
+    # --- nat table: DNS redirect & bridge masquerade ---
+    cat <<EOF
+*nat
+:${DNS_NAT_CHAIN} - [0:0]
+:${MASQ_CHAIN} - [0:0]
+-F ${DNS_NAT_CHAIN}
+-A ${DNS_NAT_CHAIN} -m mark --mark ${FWMARK} -j RETURN
+-A ${DNS_NAT_CHAIN} -o ${TUN_IFACE} -j RETURN
+-A ${DNS_NAT_CHAIN} -d 127.0.0.1 -j RETURN
+-A ${DNS_NAT_CHAIN} -p udp --dport 53 -j REDIRECT --to-ports ${DNS_LISTEN_PORT}
+-A ${DNS_NAT_CHAIN} -p tcp --dport 53 -j REDIRECT --to-ports ${DNS_LISTEN_PORT}
+-F ${MASQ_CHAIN}
+EOF
+    if [[ "${DOCKER_MODE,,}" != "off" ]]; then
+        for ((i = 0; i < ${#br_v4_cidrs[@]}; i++)); do
+            printf -- '-A %s -s %s -o %s -j MASQUERADE\n' "$MASQ_CHAIN" "${br_v4_cidrs[$i]}" "$TUN_IFACE"
+        done
+        if [[ ${#br_v4_ifaces[@]} -eq 0 && "${DOCKER_MODE,,}" == "tunnel" ]]; then
+            printf -- '-A %s -s 172.16.0.0/12 -o %s -j MASQUERADE\n' "$MASQ_CHAIN" "$TUN_IFACE"
+        fi
+    fi
+    printf 'COMMIT\n'
+
+    # --- mangle table: TCP MSS clamp on TUN ---
+    cat <<EOF
+*mangle
+:${MSS_CHAIN} - [0:0]
+-F ${MSS_CHAIN}
+-A ${MSS_CHAIN} -o ${TUN_IFACE} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+COMMIT
+EOF
 }
 
-apply_dns_nat_redirect() {
-    # Transparently redirect host-originated cleartext :53 queries to sing-box dns-in (127.0.0.1:1053).
-    # Docker container DNS enters sing-tun via FORWARD and is handled by tun-in hijack-dns (never PREROUTING DNAT to lo).
-    "$IPT4" -t nat -N "$DNS_NAT_CHAIN" 2>/dev/null || true
-    "$IPT4" -t nat -F "$DNS_NAT_CHAIN"
-    "$IPT4" -t nat -A "$DNS_NAT_CHAIN" -m mark --mark "$FWMARK" -j RETURN
-    "$IPT4" -t nat -A "$DNS_NAT_CHAIN" -o "$TUN_IFACE" -j RETURN
-    "$IPT4" -t nat -A "$DNS_NAT_CHAIN" -d 127.0.0.1 -j RETURN
-    "$IPT4" -t nat -A "$DNS_NAT_CHAIN" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_LISTEN_PORT"
-    "$IPT4" -t nat -A "$DNS_NAT_CHAIN" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_LISTEN_PORT"
+_build_strict_v6_rules() {
+    local has_tailscale="$1"
+    local br_v6_ifaces=() lan_v6_cidrs=()
+    local iface cidr meta
 
-    _unlink_jump "$IPT4" nat OUTPUT "$DNS_NAT_CHAIN"
-    "$IPT4" -t nat -I OUTPUT 1 -j "$DNS_NAT_CHAIN"
+    while read -r iface cidr; do
+        [[ -n "$iface" && -n "$cidr" ]] || continue
+        [[ "$cidr" == *:* ]] || continue
+        br_v6_ifaces+=("$iface")
+    done < <(detect_docker_bridges)
+
+    if [[ "$ALLOW_LAN_BOOL" -eq 1 ]]; then
+        while read -r cidr; do
+            [[ -n "$cidr" ]] && lan_v6_cidrs+=("$cidr")
+        done < <(_parse_validated_lan_cidrs v6)
+    fi
+
+    cat <<EOF
+*filter
+:${OUT6_CHAIN} - [0:0]
+:${FWD6_CHAIN} - [0:0]
+-F ${OUT6_CHAIN}
+EOF
+    # 1. IPv6 metadata REJECT strictly FIRST
+    for meta in "${METADATA_V6_CIDRS[@]}"; do
+        printf -- '-A %s -d %s -j REJECT --reject-with icmp6-adm-prohibited\n' "$OUT6_CHAIN" "$meta"
+    done
+
+    if [[ "$IPV6_MODE" == "tunnel" ]]; then
+        printf -- '-A %s -o %s -j ACCEPT\n' "$OUT6_CHAIN" "$TUN_IFACE"
+        printf -- '-A %s -m mark --mark %s -j ACCEPT\n' "$OUT6_CHAIN" "$FWMARK"
+    fi
+
+    printf -- '-A %s -o lo -j ACCEPT\n' "$OUT6_CHAIN"
+
+    # Reject direct IPv6 DNS / DoT before any LAN rules
+    printf -- '-A %s -p udp --dport 53 -j REJECT --reject-with icmp6-adm-prohibited\n' "$OUT6_CHAIN"
+    printf -- '-A %s -p tcp --dport 53 -j REJECT --reject-with icmp6-adm-prohibited\n' "$OUT6_CHAIN"
+    printf -- '-A %s -p tcp --dport 853 -j REJECT --reject-with icmp6-adm-prohibited\n' "$OUT6_CHAIN"
+    printf -- '-A %s -p udp --dport 853 -j REJECT --reject-with icmp6-adm-prohibited\n' "$OUT6_CHAIN"
+
+    if [[ "$IPV6_MODE" == "tunnel" ]]; then
+        printf -- '-A %s -p ipv6-icmp --icmpv6-type 133 -j ACCEPT\n' "$OUT6_CHAIN"
+        printf -- '-A %s -p ipv6-icmp --icmpv6-type 134 -j ACCEPT\n' "$OUT6_CHAIN"
+        printf -- '-A %s -p ipv6-icmp --icmpv6-type 135 -j ACCEPT\n' "$OUT6_CHAIN"
+        printf -- '-A %s -p ipv6-icmp --icmpv6-type 136 -j ACCEPT\n' "$OUT6_CHAIN"
+        printf -- '-A %s -p udp --sport 546 --dport 547 -j ACCEPT\n' "$OUT6_CHAIN"
+    fi
+
+    if [[ "$ALLOW_LAN_BOOL" -eq 1 ]]; then
+        for cidr in "${lan_v6_cidrs[@]}"; do
+            printf -- '-A %s -d %s -j ACCEPT\n' "$OUT6_CHAIN" "$cidr"
+        done
+    fi
+
+    if [[ "$has_tailscale" -eq 1 ]]; then
+        printf -- '-A %s -o tailscale+ -d fd7a:115c:a1e0::/48 -j ACCEPT\n' "$OUT6_CHAIN"
+    fi
+
+    # Fail-fast reject (D2: tcp-reset + icmp6-adm-prohibited)
+    printf -- '-A %s -p tcp -j REJECT --reject-with tcp-reset\n' "$OUT6_CHAIN"
+    printf -- '-A %s -j REJECT --reject-with icmp6-adm-prohibited\n' "$OUT6_CHAIN"
+
+    # --- DEVINFRA_FWD6 (ALWAYS fail-closed from boot) ---
+    printf -- '-F %s\n' "$FWD6_CHAIN"
+    for meta in "${METADATA_V6_CIDRS[@]}"; do
+        printf -- '-A %s -d %s -j REJECT --reject-with icmp6-adm-prohibited\n' "$FWD6_CHAIN" "$meta"
+    done
+    if [[ "$IPV6_MODE" == "tunnel" && "${DOCKER_MODE,,}" != "off" ]]; then
+        for iface in "${br_v6_ifaces[@]}"; do
+            printf -- '-A %s -i %s -o %s -j ACCEPT\n' "$FWD6_CHAIN" "$iface" "$TUN_IFACE"
+            printf -- '-A %s -i %s -o %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' "$FWD6_CHAIN" "$TUN_IFACE" "$iface"
+        done
+    fi
+    printf -- '-A %s -p tcp -j REJECT --reject-with tcp-reset\n' "$FWD6_CHAIN"
+    printf -- '-A %s -j REJECT --reject-with icmp6-adm-prohibited\n' "$FWD6_CHAIN"
+    printf 'COMMIT\n'
+
+    if [[ "$IPV6_MODE" == "tunnel" ]]; then
+        cat <<EOF
+*mangle
+:${MSS6_CHAIN} - [0:0]
+-F ${MSS6_CHAIN}
+-A ${MSS6_CHAIN} -o ${TUN_IFACE} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+COMMIT
+EOF
+    fi
+}
+
+_apply_v4_rules_fallback() {
+    local flush_bs="$1"
+    local has_tailscale="$2"
+    local br_v4_ifaces=() br_v4_cidrs=() lan_v4_cidrs=()
+    local iface cidr meta i
+
+    while read -r iface cidr; do
+        [[ -n "$iface" && -n "$cidr" ]] || continue
+        [[ "$cidr" == *:* ]] && continue
+        br_v4_ifaces+=("$iface")
+        br_v4_cidrs+=("$(_normalize_ipv4_cidr "$cidr")")
+    done < <(detect_docker_bridges)
+
+    if [[ "$ALLOW_LAN_BOOL" -eq 1 ]]; then
+        while read -r cidr; do
+            [[ -n "$cidr" ]] && lan_v4_cidrs+=("$cidr")
+        done < <(_parse_validated_lan_cidrs v4)
+    fi
+
+    "$IPT4" -w 5 -t filter -N "$BS_CHAIN" 2>/dev/null || true
+    [[ "$flush_bs" -eq 1 ]] && "$IPT4" -w 5 -t filter -F "$BS_CHAIN"
+    "$IPT4" -w 5 -t filter -N "$OUT_CHAIN" 2>/dev/null || true
+    "$IPT4" -w 5 -t filter -F "$OUT_CHAIN"
+
+    for meta in "${METADATA_V4_CIDRS[@]}"; do
+        "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -d "$meta" -j REJECT --reject-with icmp-admin-prohibited
+    done
+    "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -o "$TUN_IFACE" -j ACCEPT
+    "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -m mark --mark "$FWMARK" -j ACCEPT
+    "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -o lo -j ACCEPT
+    "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -p udp --sport 68 --dport 67 -j ACCEPT
+    "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -j "$BS_CHAIN"
+    "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -p udp --dport 53 -j REJECT --reject-with icmp-admin-prohibited
+    "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -p tcp --dport 53 -j REJECT --reject-with icmp-admin-prohibited
+    "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -p tcp --dport 853 -j REJECT --reject-with icmp-admin-prohibited
+    "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -p udp --dport 853 -j REJECT --reject-with icmp-admin-prohibited
+    if [[ "$ALLOW_LAN_BOOL" -eq 1 ]]; then
+        for cidr in "${lan_v4_cidrs[@]}"; do
+            "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -d "$cidr" -j ACCEPT
+        done
+    fi
+    if [[ "$has_tailscale" -eq 1 ]]; then
+        "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -o tailscale+ -d 100.64.0.0/10 -j ACCEPT
+    fi
+    "$IPT4" -w 5 -t filter -A "$OUT_CHAIN" -j REJECT --reject-with icmp-admin-prohibited
+
+    # FWD (ALWAYS fail-closed from boot)
+    "$IPT4" -w 5 -t filter -N "$FWD_CHAIN" 2>/dev/null || true
+    "$IPT4" -w 5 -t filter -F "$FWD_CHAIN"
+    for meta in "${METADATA_V4_CIDRS[@]}"; do
+        "$IPT4" -w 5 -t filter -A "$FWD_CHAIN" -d "$meta" -j REJECT --reject-with icmp-admin-prohibited
+    done
+    if [[ "${DOCKER_MODE,,}" != "off" ]]; then
+        for ((i = 0; i < ${#br_v4_ifaces[@]}; i++)); do
+            "$IPT4" -w 5 -t filter -A "$FWD_CHAIN" -i "${br_v4_ifaces[$i]}" -o "$TUN_IFACE" -j ACCEPT
+            "$IPT4" -w 5 -t filter -A "$FWD_CHAIN" -i "$TUN_IFACE" -o "${br_v4_ifaces[$i]}" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        done
+        if [[ ${#br_v4_ifaces[@]} -eq 0 && "${DOCKER_MODE,,}" == "tunnel" ]]; then
+            for iface in docker0 "br-+" "podman+" "cni+" "virbr+" "lxdbr+" "incusbr+" "lxcbr+" "vboxnet+" "vmnet+" "mpqemubr+"; do
+                "$IPT4" -w 5 -t filter -A "$FWD_CHAIN" -i "$iface" -o "$TUN_IFACE" -j ACCEPT
+                "$IPT4" -w 5 -t filter -A "$FWD_CHAIN" -i "$TUN_IFACE" -o "$iface" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+            done
+        fi
+    fi
+    "$IPT4" -w 5 -t filter -A "$FWD_CHAIN" -j REJECT --reject-with icmp-admin-prohibited
+
+    # NAT DNS & MASQ
+    "$IPT4" -w 5 -t nat -N "$DNS_NAT_CHAIN" 2>/dev/null || true
+    "$IPT4" -w 5 -t nat -F "$DNS_NAT_CHAIN"
+    "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -m mark --mark "$FWMARK" -j RETURN
+    "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -o "$TUN_IFACE" -j RETURN
+    "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -d 127.0.0.1 -j RETURN
+    "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_LISTEN_PORT"
+    "$IPT4" -w 5 -t nat -A "$DNS_NAT_CHAIN" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_LISTEN_PORT"
+
+    "$IPT4" -w 5 -t nat -N "$MASQ_CHAIN" 2>/dev/null || true
+    "$IPT4" -w 5 -t nat -F "$MASQ_CHAIN"
+    if [[ "${DOCKER_MODE,,}" != "off" ]]; then
+        for ((i = 0; i < ${#br_v4_cidrs[@]}; i++)); do
+            "$IPT4" -w 5 -t nat -A "$MASQ_CHAIN" -s "${br_v4_cidrs[$i]}" -o "$TUN_IFACE" -j MASQUERADE
+        done
+        if [[ ${#br_v4_ifaces[@]} -eq 0 && "${DOCKER_MODE,,}" == "tunnel" ]]; then
+            "$IPT4" -w 5 -t nat -A "$MASQ_CHAIN" -s 172.16.0.0/12 -o "$TUN_IFACE" -j MASQUERADE
+        fi
+    fi
+
+    # Mangle MSS clamp
+    "$IPT4" -w 5 -t mangle -N "$MSS_CHAIN" 2>/dev/null || true
+    "$IPT4" -w 5 -t mangle -F "$MSS_CHAIN"
+    "$IPT4" -w 5 -t mangle -A "$MSS_CHAIN" -o "$TUN_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+}
+
+_apply_v6_rules_fallback() {
+    local has_tailscale="$1"
+    local br_v6_ifaces=() lan_v6_cidrs=()
+    local iface cidr meta
+
+    while read -r iface cidr; do
+        [[ -n "$iface" && -n "$cidr" ]] || continue
+        [[ "$cidr" == *:* ]] || continue
+        br_v6_ifaces+=("$iface")
+    done < <(detect_docker_bridges)
+
+    if [[ "$ALLOW_LAN_BOOL" -eq 1 ]]; then
+        while read -r cidr; do
+            [[ -n "$cidr" ]] && lan_v6_cidrs+=("$cidr")
+        done < <(_parse_validated_lan_cidrs v6)
+    fi
+
+    "$IPT6" -w 5 -t filter -N "$OUT6_CHAIN" 2>/dev/null || true
+    "$IPT6" -w 5 -t filter -F "$OUT6_CHAIN"
+    for meta in "${METADATA_V6_CIDRS[@]}"; do
+        "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -d "$meta" -j REJECT --reject-with icmp6-adm-prohibited
+    done
+    if [[ "$IPV6_MODE" == "tunnel" ]]; then
+        "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -o "$TUN_IFACE" -j ACCEPT
+        "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -m mark --mark "$FWMARK" -j ACCEPT
+    fi
+    "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -o lo -j ACCEPT
+    "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -p udp --dport 53 -j REJECT --reject-with icmp6-adm-prohibited
+    "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -p tcp --dport 53 -j REJECT --reject-with icmp6-adm-prohibited
+    "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -p tcp --dport 853 -j REJECT --reject-with icmp6-adm-prohibited
+    "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -p udp --dport 853 -j REJECT --reject-with icmp6-adm-prohibited
+    if [[ "$IPV6_MODE" == "tunnel" ]]; then
+        "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -p ipv6-icmp --icmpv6-type 133 -j ACCEPT
+        "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -p ipv6-icmp --icmpv6-type 134 -j ACCEPT
+        "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -p ipv6-icmp --icmpv6-type 135 -j ACCEPT
+        "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -p ipv6-icmp --icmpv6-type 136 -j ACCEPT
+        "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -p udp --sport 546 --dport 547 -j ACCEPT
+    fi
+    if [[ "$ALLOW_LAN_BOOL" -eq 1 ]]; then
+        for cidr in "${lan_v6_cidrs[@]}"; do
+            "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -d "$cidr" -j ACCEPT
+        done
+    fi
+    if [[ "$has_tailscale" -eq 1 ]]; then
+        "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -o tailscale+ -d fd7a:115c:a1e0::/48 -j ACCEPT
+    fi
+    "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -p tcp -j REJECT --reject-with tcp-reset
+    "$IPT6" -w 5 -t filter -A "$OUT6_CHAIN" -j REJECT --reject-with icmp6-adm-prohibited
+
+    "$IPT6" -w 5 -t filter -N "$FWD6_CHAIN" 2>/dev/null || true
+    "$IPT6" -w 5 -t filter -F "$FWD6_CHAIN"
+    for meta in "${METADATA_V6_CIDRS[@]}"; do
+        "$IPT6" -w 5 -t filter -A "$FWD6_CHAIN" -d "$meta" -j REJECT --reject-with icmp6-adm-prohibited
+    done
+    if [[ "$IPV6_MODE" == "tunnel" && "${DOCKER_MODE,,}" != "off" ]]; then
+        for iface in "${br_v6_ifaces[@]}"; do
+            "$IPT6" -w 5 -t filter -A "$FWD6_CHAIN" -i "$iface" -o "$TUN_IFACE" -j ACCEPT
+            "$IPT6" -w 5 -t filter -A "$FWD6_CHAIN" -i "$TUN_IFACE" -o "$iface" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        done
+    fi
+    "$IPT6" -w 5 -t filter -A "$FWD6_CHAIN" -p tcp -j REJECT --reject-with tcp-reset
+    "$IPT6" -w 5 -t filter -A "$FWD6_CHAIN" -j REJECT --reject-with icmp6-adm-prohibited
+
+    if [[ "$IPV6_MODE" == "tunnel" ]]; then
+        "$IPT6" -w 5 -t mangle -N "$MSS6_CHAIN" 2>/dev/null || true
+        "$IPT6" -w 5 -t mangle -F "$MSS6_CHAIN"
+        "$IPT6" -w 5 -t mangle -A "$MSS6_CHAIN" -o "$TUN_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    fi
 }
 
 apply_strict_rules() {
     ensure_backend_or_fail
+
+    # D2: Fail loudly if IPv6 is active on the host (or tunnel mode requested) and ip6tables is unavailable
+    if [[ -z "$IPT6" ]] && { [[ "$IPV6_MODE" == "tunnel" ]] || [[ -s /proc/net/if_inet6 && "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]]; }; then
+        echo "[vpn-ctl] CRITICAL: ip6tables backend unavailable while IPv6 is enabled/requested (VPN_IPV6_MODE=${IPV6_MODE})." >&2
+        write_file_atomic "${RUN_VPN_DIR}/state" "KILLSWITCH_ERROR" || true
+        write_status_snapshot "" "KILLSWITCH_ERROR" "" "false" || true
+        notify_desktop_user \
+            "host-vpn: Kill-Switch Error" \
+            "ip6tables unavailable; refusing fail-open IPv6 state." \
+            "critical" 15000 || true
+        exit 1
+    fi
+
+    set -E
+    trap '_on_killswitch_err $LINENO' ERR
+
     ensure_fwmark_routing
 
-    # --- IPv4 filter OUTPUT (dedicated chain DEVINFRA_OUT; NEVER flushes host OUTPUT) ---
-    "$IPT4" -t filter -N "$BS_CHAIN" 2>/dev/null || true
-    "$IPT4" -t filter -N "$OUT_CHAIN" 2>/dev/null || true
-    "$IPT4" -t filter -F "$OUT_CHAIN"
-
-    # 1. Tunnel egress & sing-box/updater marked packets (fwmark 0xff)
-    "$IPT4" -t filter -A "$OUT_CHAIN" -o "$TUN_IFACE" -j ACCEPT
-    "$IPT4" -t filter -A "$OUT_CHAIN" -m mark --mark "$FWMARK" -j ACCEPT
-
-    # 2. Loopback (Clash API, status dashboard, mixed proxy, dns-in :1053, systemd-resolved stub)
-    "$IPT4" -t filter -A "$OUT_CHAIN" -o lo -j ACCEPT
-
-    # 3. DHCP client renewal so Wi-Fi/Ethernet leases never expire under strict kill-switch
-    "$IPT4" -t filter -A "$OUT_CHAIN" -p udp --sport 68 --dport 67 -j ACCEPT
-
-    # 4. Temporary cold-start bootstrap chain (ST-G3: MUST precede :53/:853 REJECT; empty during normal operation)
-    "$IPT4" -t filter -A "$OUT_CHAIN" -j "$BS_CHAIN"
-
-    # 5. Block direct ISP/LAN cleartext DNS (:53) and DoT (:853) BEFORE LAN allow rules
-    "$IPT4" -t filter -A "$OUT_CHAIN" -p udp --dport 53 -j REJECT --reject-with icmp-admin-prohibited
-    "$IPT4" -t filter -A "$OUT_CHAIN" -p tcp --dport 53 -j REJECT --reject-with icmp-admin-prohibited
-    "$IPT4" -t filter -A "$OUT_CHAIN" -p tcp --dport 853 -j REJECT --reject-with icmp-admin-prohibited
-    "$IPT4" -t filter -A "$OUT_CHAIN" -p udp --dport 853 -j REJECT --reject-with icmp-admin-prohibited
-
-    # 6. Local LAN & SSH access (RFC1918 + link-local) when VPN_ALLOW_LAN=1
-    if [[ "$ALLOW_LAN" == "1" ]]; then
-        "$IPT4" -t filter -A "$OUT_CHAIN" -d 10.0.0.0/8 -j ACCEPT
-        "$IPT4" -t filter -A "$OUT_CHAIN" -d 172.16.0.0/12 -j ACCEPT
-        "$IPT4" -t filter -A "$OUT_CHAIN" -d 192.168.0.0/16 -j ACCEPT
-        "$IPT4" -t filter -A "$OUT_CHAIN" -d 169.254.0.0/16 -j ACCEPT
+    # V3-NEW-03: Flush stale DEVINFRA_BS unless a valid non-expired bootstrap.lock is active
+    local flush_bs=1
+    if _is_bootstrap_lock_active; then
+        flush_bs=0
+    elif [[ -e "$BOOTSTRAP_LOCK_FILE" ]]; then
+        rm -f -- "$BOOTSTRAP_LOCK_FILE" 2>/dev/null || true
     fi
 
-    # 7. Tailscale CGNAT coexistence (D5) when detected & VPN_COEXIST_VPN=safe
+    local has_tailscale=0
     if [[ "${COEXIST_VPN,,}" == "safe" ]]; then
         if detect_foreign_vpns | grep -q '^tailscale'; then
-            "$IPT4" -t filter -A "$OUT_CHAIN" -d 100.64.0.0/10 -j ACCEPT
+            has_tailscale=1
         fi
     fi
 
-    # 8. Fail-closed reject for all remaining non-VPN IPv4 egress
-    "$IPT4" -t filter -A "$OUT_CHAIN" -j REJECT --reject-with icmp-admin-prohibited
+    # CTL-05: Prefer atomic iptables-restore / ip6tables-restore --noflush -w 5.
+    # Explicit failure checks are mandatory because callers under `with_ctl_lock`
+    # invoke functions on the left side of `||`, which disables Bash `set -e`/ERR traps.
+    local ks_rc=0
+    if [[ -n "$IPT4_RESTORE" ]]; then
+        _build_strict_v4_rules "$flush_bs" "$has_tailscale" | "$IPT4_RESTORE" --noflush -w 5 || ks_rc=$?
+    else
+        _apply_v4_rules_fallback "$flush_bs" "$has_tailscale" || ks_rc=$?
+    fi
+    if [[ "$ks_rc" -ne 0 ]]; then
+        trap - ERR
+        set +E
+        _on_killswitch_err "$LINENO" "$ks_rc"
+        exit 1
+    fi
 
-    _unlink_jump "$IPT4" filter OUTPUT "$OUT_CHAIN"
-    "$IPT4" -t filter -I OUTPUT 1 -j "$OUT_CHAIN"
+    # Insert-before-delete jumps at pos 1 (zero fail-open window)
+    _ensure_jump_pos1 "$IPT4" filter OUTPUT "$OUT_CHAIN" || ks_rc=$?
+    [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT4" filter FORWARD "$FWD_CHAIN" || ks_rc=$?; }
+    [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT4" nat OUTPUT "$DNS_NAT_CHAIN" || ks_rc=$?; }
+    [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT4" mangle FORWARD "$MSS_CHAIN" || ks_rc=$?; }
+    if [[ "$ks_rc" -eq 0 && "${DOCKER_MODE,,}" != "off" ]]; then
+        _ensure_jump_pos1 "$IPT4" nat POSTROUTING "$MASQ_CHAIN" || ks_rc=$?
+    fi
+    if [[ "$ks_rc" -ne 0 ]]; then
+        trap - ERR
+        set +E
+        _on_killswitch_err "$LINENO" "$ks_rc"
+        exit 1
+    fi
 
-    # --- IPv6 filter OUTPUT (zero IPv6 leak mirror) ---
+    # IPv6 fail-closed mirror (atomic restore when available)
     if [[ -n "$IPT6" ]]; then
-        "$IPT6" -t filter -N "$OUT6_CHAIN" 2>/dev/null || true
-        "$IPT6" -t filter -F "$OUT6_CHAIN"
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -o "$TUN_IFACE" -j ACCEPT
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -m mark --mark "$FWMARK" -j ACCEPT
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -o lo -j ACCEPT
-        # Neighbor Discovery & DHCPv6
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -p ipv6-icmp --icmpv6-type 133 -j ACCEPT
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -p ipv6-icmp --icmpv6-type 134 -j ACCEPT
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -p ipv6-icmp --icmpv6-type 135 -j ACCEPT
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -p ipv6-icmp --icmpv6-type 136 -j ACCEPT
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -p udp --sport 546 --dport 547 -j ACCEPT
-        # Block direct IPv6 DNS / DoT before LAN rules
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -p udp --dport 53 -j REJECT --reject-with icmp6-adm-prohibited
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -p tcp --dport 53 -j REJECT --reject-with icmp6-adm-prohibited
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -p tcp --dport 853 -j REJECT --reject-with icmp6-adm-prohibited
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -p udp --dport 853 -j REJECT --reject-with icmp6-adm-prohibited
-        if [[ "$ALLOW_LAN" == "1" ]]; then
-            "$IPT6" -t filter -A "$OUT6_CHAIN" -d fe80::/10 -j ACCEPT
-            "$IPT6" -t filter -A "$OUT6_CHAIN" -d fc00::/7 -j ACCEPT
+        if [[ -n "$IPT6_RESTORE" ]]; then
+            _build_strict_v6_rules "$has_tailscale" | "$IPT6_RESTORE" --noflush -w 5 || ks_rc=$?
+        else
+            _apply_v6_rules_fallback "$has_tailscale" || ks_rc=$?
         fi
-        "$IPT6" -t filter -A "$OUT6_CHAIN" -j REJECT --reject-with icmp6-adm-prohibited
-
-        _unlink_jump "$IPT6" filter OUTPUT "$OUT6_CHAIN"
-        "$IPT6" -t filter -I OUTPUT 1 -j "$OUT6_CHAIN"
+        [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT6" filter OUTPUT "$OUT6_CHAIN" || ks_rc=$?; }
+        [[ "$ks_rc" -eq 0 ]] && { _ensure_jump_pos1 "$IPT6" filter FORWARD "$FWD6_CHAIN" || ks_rc=$?; }
+        if [[ "$ks_rc" -eq 0 && "$IPV6_MODE" == "tunnel" ]]; then
+            _ensure_jump_pos1 "$IPT6" mangle FORWARD "$MSS6_CHAIN" || ks_rc=$?
+        fi
+        if [[ "$ks_rc" -ne 0 ]]; then
+            trap - ERR
+            set +E
+            _on_killswitch_err "$LINENO" "$ks_rc"
+            exit 1
+        fi
     fi
 
-    # Transparent local DNS redirect + Docker bridge forwarding + DnsAdapter
-    apply_dns_nat_redirect
-    apply_docker_bridge_rules
-    dns_activate_tun "$TUN_IFACE" "1.1.1.1"
+    # Save original rp_filter once, then apply loose rp_filter=2 for bridge/TUN forwarding
+    local detected_ifaces=()
+    local _if _cidr
+    while read -r _if _cidr; do
+        [[ -n "$_if" && "$_cidr" != *:* ]] && detected_ifaces+=("$_if")
+    done < <(detect_docker_bridges)
+    if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" && "${DOCKER_MODE,,}" != "off" ]] && command -v sysctl >/dev/null 2>&1; then
+        _save_rp_filter_once "${detected_ifaces[@]}"
+        sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
+        sysctl -w net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1 || true
+        sysctl -w "net.ipv4.conf.${TUN_IFACE}.rp_filter=2" >/dev/null 2>&1 || true
+        local br_if
+        for br_if in "${detected_ifaces[@]}"; do
+            [[ "$br_if" == *"+"* ]] && continue
+            sysctl -w "net.ipv4.conf.${br_if}.rp_filter=2" >/dev/null 2>&1 || true
+        done
+    fi
+
+    dns_activate_tun "$TUN_IFACE" "1.1.1.1" || echo "[vpn-ctl] WARNING: dns_activate_tun returned non-zero for ${TUN_IFACE}." >&2
+
+    trap - ERR
+    set +E
+}
+
+_flush_conntrack() {
+    [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] || return 0
+    if command -v conntrack >/dev/null 2>&1; then
+        conntrack -F >/dev/null 2>&1 || true
+    fi
 }
 
 close_clash_connections() {
@@ -454,11 +1540,11 @@ close_clash_connections() {
 }
 
 clear_singbox_cache() {
-    rm -f "${STATE_DIR}/cache.db" "${STATE_DIR}/cache.db-wal" "${STATE_DIR}/cache.db-shm" 2>/dev/null || true
+    rm -f -- "${STATE_DIR}/cache.db" "${STATE_DIR}/cache.db-wal" "${STATE_DIR}/cache.db-shm" 2>/dev/null || true
 }
 
 flush_host_dns_cache() {
-    [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] || return 0
+    is_truthy "${VPN_ADAPTER_DRY_RUN:-0}" && return 0
     if command -v resolvectl >/dev/null 2>&1; then
         resolvectl flush-caches >/dev/null 2>&1 || true
     elif command -v systemd-resolve >/dev/null 2>&1; then
@@ -494,18 +1580,39 @@ set_config_default_node() {
     uvpn_ctl set-default-node "$active_cfg" "$target"
 }
 
+_read_prev_node_from_active_cfg() {
+    local active_cfg="${STATE_DIR}/config.active.json"
+    [[ -r "$active_cfg" ]] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 -E -s -S -c '
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+    for ob in (cfg.get("outbounds") or []):
+        if isinstance(ob, dict) and ob.get("tag") == "proxy-select":
+            d = str(ob.get("default") or "").strip()
+            if d and d.lower() != "direct":
+                print(d)
+                sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+' "$active_cfg" 2>/dev/null
+}
+
 write_status_env() {
-    # ST-G4: export strictly non-secret runtime settings for unprivileged vpnstatus dashboard
-    mkdir -p "$RUN_VPN_DIR"
+    # ST-G4 / NET-M02: export strictly non-secret runtime settings (incl. VPN_STATUS_BIND)
+    _ensure_run_dir
     local tmp="${RUN_VPN_DIR}/status.env.tmp.$$"
     cat > "$tmp" <<EOF
+VPN_STATUS_BIND=${STATUS_BIND}
 VPN_STATUS_PORT=${STATUS_PORT}
 VPN_CLASH_PORT=${CLASH_PORT}
 VPN_TUN_IFACE=${TUN_IFACE}
 HOST_VPN_SINGBOX_UNIT=${HOST_VPN_SINGBOX_UNIT}
 EOF
     chmod 644 "$tmp"
-    mv -f "$tmp" "${RUN_VPN_DIR}/status.env"
+    mv -f -- "$tmp" "${RUN_VPN_DIR}/status.env"
 }
 
 sync_active_config_runtime() {
@@ -516,14 +1623,16 @@ sync_active_config_runtime() {
     [[ -r "$active_cfg" ]] || return 0
     command -v python3 >/dev/null 2>&1 || return 0
     uvpn_ctl sync-runtime "$active_cfg" "$secret_file" "$DNS_LISTEN_PORT" 2>/dev/null || true
+    _enforce_clash_secret_perms
     if [[ -f "$UPDATER_BIN" ]]; then
-        python3 "$UPDATER_BIN" --sync-meta >/dev/null 2>&1 || true
+        uvpn_updater --sync-meta >/dev/null 2>&1 || true
     fi
 }
 
 cmd_init() {
     require_root "init"
-    mkdir -p "$RUN_VPN_DIR" "$STATE_DIR"
+    _ensure_run_dir
+    _ensure_state_dir
     write_status_env
     sync_active_config_runtime
     local mode prev_state
@@ -535,10 +1644,12 @@ cmd_init() {
         strict)
             apply_strict_rules
             flush_host_dns_cache
-            if [[ "$prev_state" == "UP" ]] && init_is_singbox_running && command -v ip >/dev/null 2>&1 && ip link show "$TUN_IFACE" >/dev/null 2>&1; then
+            if [[ "$prev_state" == "UP" ]] && init_is_singbox_running && command -v ip >/dev/null 2>&1 && ip link show -- "$TUN_IFACE" >/dev/null 2>&1; then
                 write_file_atomic "${RUN_VPN_DIR}/state" "UP"
+                write_status_snapshot "strict" "UP" "" "true"
             else
                 write_file_atomic "${RUN_VPN_DIR}/state" "STARTING"
+                write_status_snapshot "strict" "STARTING" "" "false"
             fi
             echo "[vpn-ctl] Host kill-switch initialized in STRICT mode (backend: ${IPT4})"
             ;;
@@ -546,22 +1657,26 @@ cmd_init() {
             clear_killswitch_rules
             ensure_fwmark_routing
             write_file_atomic "${RUN_VPN_DIR}/state" "FALLBACK"
+            write_status_snapshot "fallback" "FALLBACK" "" "true"
             echo "[vpn-ctl] Initialized in FALLBACK mode"
             ;;
         proxy)
             clear_killswitch_rules
             write_file_atomic "${RUN_VPN_DIR}/state" "PROXY_ONLY"
+            write_status_snapshot "proxy" "PROXY_ONLY" "" "true"
             echo "[vpn-ctl] Initialized in PROXY mode (127.0.0.1:${MIXED_PORT}, no TUN)"
             ;;
         direct)
             clear_killswitch_rules
             write_file_atomic "${RUN_VPN_DIR}/state" "DIRECT"
+            write_status_snapshot "direct" "DIRECT" "" "false"
             echo "[vpn-ctl] Initialized in DIRECT mode (VPN bypassed)"
             ;;
         *)
             write_file_atomic "${RUN_VPN_DIR}/mode" "strict"
             apply_strict_rules
             write_file_atomic "${RUN_VPN_DIR}/state" "STARTING"
+            write_status_snapshot "strict" "STARTING" "" "false"
             echo "[vpn-ctl] Unknown mode '${mode}'; defaulted to STRICT"
             ;;
     esac
@@ -569,14 +1684,15 @@ cmd_init() {
 
 cmd_sync_config() {
     require_root "sync-config"
-    mkdir -p "$RUN_VPN_DIR" "$STATE_DIR"
+    _ensure_run_dir
+    _ensure_state_dir
     write_status_env
     sync_active_config_runtime
 }
 
 cmd_post_start() {
     # ST-G15: Wait up to 3s for sing-tun to appear after sing-box forks before applying
-    # per-interface rp_filter=2 and systemd-resolved TUN DNS; abort early if sing-box exited.
+    # per-interface rp_filter=2 and TUN DNS; abort early if sing-box exited.
     require_root "post-start"
     local mode
     mode="$(read_state_file "${RUN_VPN_DIR}/mode" "${VPN_FAIL_MODE:-strict}")"
@@ -584,57 +1700,139 @@ cmd_post_start() {
 
     local i
     for ((i = 0; i < 15; i++)); do
-        if [[ "${VPN_ADAPTER_DRY_RUN:-0}" == "1" ]] || (command -v ip >/dev/null 2>&1 && ip link show "$TUN_IFACE" >/dev/null 2>&1); then
+        if is_truthy "${VPN_ADAPTER_DRY_RUN:-0}" || (command -v ip >/dev/null 2>&1 && ip link show -- "$TUN_IFACE" >/dev/null 2>&1); then
             break
         fi
         # Abort immediately if sing-box already died (prevents crash-loop iptables spam)
-        if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] && command -v pgrep >/dev/null 2>&1 && ! pgrep -x sing-box >/dev/null 2>&1; then
+        if ! is_truthy "${VPN_ADAPTER_DRY_RUN:-0}" && ! init_is_singbox_running; then
             return 0
         fi
         sleep 0.2
     done
 
-    if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] && command -v sysctl >/dev/null 2>&1 && ip link show "$TUN_IFACE" >/dev/null 2>&1; then
+    if ! is_truthy "${VPN_ADAPTER_DRY_RUN:-0}" && command -v sysctl >/dev/null 2>&1 && ip link show -- "$TUN_IFACE" >/dev/null 2>&1; then
+        _save_rp_filter_once
         sysctl -w "net.ipv4.conf.${TUN_IFACE}.rp_filter=2" >/dev/null 2>&1 || true
     fi
-    dns_activate_tun "$TUN_IFACE" "1.1.1.1"
+    dns_activate_tun "$TUN_IFACE" "1.1.1.1" || true
+}
+
+_stop_updater_timer() {
+    if ! is_truthy "${VPN_ADAPTER_DRY_RUN:-0}" && [[ "$(detect_init_backend)" == "systemd" ]]; then
+        systemctl stop devinfra-vpn-updater.timer 2>/dev/null || true
+    fi
 }
 
 cmd_teardown() {
     require_root "teardown"
+    # CTL-11: Write mode=direct / state=TEARDOWN BEFORE removing chains so hooks/watchdog stay inert
+    write_file_atomic "${RUN_VPN_DIR}/mode" "direct"
+    write_file_atomic "${RUN_VPN_DIR}/state" "TEARDOWN"
+    write_status_snapshot "direct" "TEARDOWN" "" "false"
+    _flush_conntrack
     clear_killswitch_rules
     echo "[vpn-ctl] Dedicated host-vpn firewall chains & DNS rules removed cleanly."
 }
 
 cmd_strict() {
     require_root "strict"
+    local prev_mode
+    prev_mode="$(read_state_file "${RUN_VPN_DIR}/mode" "strict")"
     write_file_atomic "${RUN_VPN_DIR}/mode" "strict"
     apply_strict_rules
-    init_restart_singbox || true
-    dns_activate_tun "$TUN_IFACE" "1.1.1.1"
+
+    # CTL-03: Rebuild tun-in when transitioning from proxy -> strict (otherwise blackholes!)
+    if [[ "$prev_mode" == "proxy" && -f "$UPDATER_BIN" ]]; then
+        if ! VPN_FAIL_MODE="strict" uvpn_updater --once; then
+            write_file_atomic "${RUN_VPN_DIR}/state" "KILLSWITCH_ERROR"
+            write_status_snapshot "strict" "KILLSWITCH_ERROR" "" "false"
+            echo "[vpn-ctl] ERROR: Failed to rebuild config with tun-in for STRICT mode; kill-switch remains armed." >&2
+            exit 1
+        fi
+    fi
+
+    close_clash_connections
+    _flush_conntrack
+    clear_singbox_cache
+    flush_host_dns_cache
+
+    if ! init_restart_singbox; then
+        write_file_atomic "${RUN_VPN_DIR}/state" "STARTING"
+        write_status_snapshot "strict" "STARTING" "" "false"
+        echo "[vpn-ctl] ERROR: Failed to restart sing-box in STRICT mode; kill-switch remains armed." >&2
+        exit 1
+    fi
+    if [[ "$(detect_init_backend)" != "systemd" ]]; then
+        cmd_post_start || true
+    fi
+    dns_activate_tun "$TUN_IFACE" "1.1.1.1" || true
     write_file_atomic "${RUN_VPN_DIR}/state" "UP"
+    write_status_snapshot "strict" "UP" "" "true"
     notify_desktop_user "host-vpn: STRICT Mode Active" "Kill-switch armed; all host traffic routed via VPN." "normal" 6000
     echo "[vpn-ctl] Switched to STRICT mode (kill-switch armed)."
 }
 
 cmd_fallback() {
     require_root "fallback"
+    local prev_mode
+    prev_mode="$(read_state_file "${RUN_VPN_DIR}/mode" "strict")"
+
+    # CTL-03: Rebuild tun-in BEFORE dropping kill-switch on proxy -> fallback (prevents 100% leak!)
+    if [[ "$prev_mode" == "proxy" && -f "$UPDATER_BIN" ]]; then
+        if ! VPN_FAIL_MODE="fallback" uvpn_updater --once; then
+            echo "[vpn-ctl] ERROR: Failed to rebuild config with tun-in for FALLBACK mode; aborting transition." >&2
+            exit 1
+        fi
+    fi
+
     write_file_atomic "${RUN_VPN_DIR}/mode" "fallback"
+    close_clash_connections
+    _flush_conntrack
     clear_killswitch_rules
     ensure_fwmark_routing
-    init_restart_singbox || true
+    clear_singbox_cache
+    flush_host_dns_cache
+
+    if ! init_restart_singbox; then
+        write_file_atomic "${RUN_VPN_DIR}/state" "STARTING"
+        write_status_snapshot "fallback" "STARTING" "" "false"
+        echo "[vpn-ctl] ERROR: Failed to restart sing-box in FALLBACK mode." >&2
+        exit 1
+    fi
+    if [[ "$(detect_init_backend)" != "systemd" ]]; then
+        cmd_post_start || true
+    fi
     write_file_atomic "${RUN_VPN_DIR}/state" "FALLBACK"
+    write_status_snapshot "fallback" "FALLBACK" "" "true"
     notify_desktop_user "host-vpn: FALLBACK Mode" "Kill-switch disabled; direct ISP fallback allowed if VPN drops." "normal" 8000
     echo "[vpn-ctl] Switched to FALLBACK mode."
 }
 
 cmd_proxy() {
     require_root "proxy"
+    # CTL-03: Keep kill-switch armed until proxy-mode config rebuild succeeds!
+    if [[ -f "$UPDATER_BIN" ]]; then
+        if ! VPN_FAIL_MODE="proxy" uvpn_updater --once; then
+            echo "[vpn-ctl] ERROR: Failed to rebuild config for PROXY mode; keeping previous mode & kill-switch intact." >&2
+            exit 1
+        fi
+    fi
+
     write_file_atomic "${RUN_VPN_DIR}/mode" "proxy"
+    close_clash_connections
+    _flush_conntrack
     clear_killswitch_rules
-    python3 "$UPDATER_BIN" --once || true
-    init_restart_singbox || true
+    clear_singbox_cache
+    flush_host_dns_cache
+
+    if ! init_restart_singbox; then
+        write_file_atomic "${RUN_VPN_DIR}/state" "STARTING"
+        write_status_snapshot "proxy" "STARTING" "" "false"
+        echo "[vpn-ctl] ERROR: Failed to restart sing-box in PROXY mode." >&2
+        exit 1
+    fi
     write_file_atomic "${RUN_VPN_DIR}/state" "PROXY_ONLY"
+    write_status_snapshot "proxy" "PROXY_ONLY" "" "true"
     notify_desktop_user "host-vpn: PROXY-ONLY Mode" "TUN disabled; local proxy listening on 127.0.0.1:${MIXED_PORT}." "normal" 8000
     echo "[vpn-ctl] Switched to PROXY mode (127.0.0.1:${MIXED_PORT})."
 }
@@ -642,9 +1840,13 @@ cmd_proxy() {
 cmd_direct() {
     require_root "direct"
     write_file_atomic "${RUN_VPN_DIR}/mode" "direct"
+    _stop_updater_timer
+    close_clash_connections
     init_stop_singbox || true
+    _flush_conntrack
     clear_killswitch_rules
     write_file_atomic "${RUN_VPN_DIR}/state" "DIRECT"
+    write_status_snapshot "direct" "DIRECT" "" "false"
     notify_desktop_user \
         "host-vpn: DIRECT ISP Egress Active" \
         "VPN is bypassed and kill-switch is OFF. Re-enable with: sudo vpn-ctl strict" \
@@ -663,15 +1865,22 @@ cmd_start() {
     # stack so ExecStartPre cold-start updater can acquire ctl.lock without deadlocking PID 1.
     with_ctl_lock cmd_init
     init_start_stack || init_start_singbox
+    if [[ "$(detect_init_backend)" != "systemd" ]]; then
+        cmd_post_start || true
+    fi
     echo "[vpn-ctl] Host VPN stack started."
 }
 
 cmd_stop() {
     require_root "stop"
+    _stop_updater_timer
+    close_clash_connections
     init_stop_stack || init_stop_singbox || true
+    _flush_conntrack
     clear_killswitch_rules
     write_file_atomic "${RUN_VPN_DIR}/mode" "direct"
     write_file_atomic "${RUN_VPN_DIR}/state" "DIRECT"
+    write_status_snapshot "direct" "DIRECT" "" "false"
     notify_desktop_user \
         "host-vpn: VPN Stopped (Direct ISP)" \
         "Host VPN stack stopped intentionally. Direct ISP internet is active." \
@@ -681,22 +1890,41 @@ cmd_stop() {
 
 cmd_restart() {
     require_root "restart"
+    local cur_mode
+    cur_mode="$(read_state_file "${RUN_VPN_DIR}/mode" "strict")"
+    # CTL-03 / OPS-11: Never restart sing-box or re-arm kill-switch when intentionally in DIRECT mode
+    if [[ "$cur_mode" == "direct" ]]; then
+        echo "[vpn-ctl] NOTE: VPN is in DIRECT mode; skipping restart (run 'sudo vpn-ctl strict' to re-enable)."
+        return 0
+    fi
+
     write_status_env
     sync_active_config_runtime
     close_clash_connections
+    _flush_conntrack
     clear_singbox_cache
     flush_host_dns_cache
-    init_restart_singbox || true
-    local cur_mode
-    cur_mode="$(read_state_file "${RUN_VPN_DIR}/mode" "strict")"
+    if ! init_restart_singbox; then
+        write_file_atomic "${RUN_VPN_DIR}/state" "STARTING"
+        write_status_snapshot "$cur_mode" "STARTING" "" "false"
+        echo "[vpn-ctl] ERROR: Failed to restart sing-box." >&2
+        exit 1
+    fi
     if [[ "$cur_mode" == "strict" ]]; then
         apply_strict_rules
+        write_status_snapshot "strict" "UP" "" "true"
     elif [[ "$cur_mode" == "fallback" ]]; then
         ensure_fwmark_routing
-        dns_activate_tun "$TUN_IFACE" "1.1.1.1"
+        dns_activate_tun "$TUN_IFACE" "1.1.1.1" || true
+        write_status_snapshot "fallback" "FALLBACK" "" "true"
+    else
+        write_status_snapshot "$cur_mode" "PROXY_ONLY" "" "true"
+    fi
+    if [[ "$(detect_init_backend)" != "systemd" ]]; then
+        cmd_post_start || true
     fi
     # ST-G14: also restart/start dashboard & watchdog under systemd so upgrades reload updated code cleanly
-    if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" && "$(detect_init_backend)" == "systemd" ]]; then
+    if ! is_truthy "${VPN_ADAPTER_DRY_RUN:-0}" && [[ "$(detect_init_backend)" == "systemd" ]]; then
         systemctl restart devinfra-vpn-status.service devinfra-vpn-watchdog.service 2>/dev/null || true
     fi
     echo "[vpn-ctl] Restarted sing-box & host-vpn helpers cleanly."
@@ -704,7 +1932,7 @@ cmd_restart() {
 
 cmd_update() {
     require_root "update"
-    python3 "$UPDATER_BIN" --once
+    uvpn_updater --once
 }
 
 cmd_list() {
@@ -724,19 +1952,26 @@ cmd_list() {
             --sort) sort_results=1 ;;
             --source=*) source_filter="${arg#--source=}" ;;
             --source)
-                if [[ $# -gt 0 ]]; then
-                    source_filter="$1"
-                    shift
+                if [[ $# -eq 0 || "$1" == -* ]]; then
+                    echo "[vpn-ctl] ERROR: --source requires a non-flag source name." >&2
+                    exit 1
                 fi
+                source_filter="$1"
+                shift
                 ;;
             --filter=*) filter_text="${arg#--filter=}" ;;
             --filter)
-                if [[ $# -gt 0 ]]; then
-                    filter_text="$1"
-                    shift
+                if [[ $# -eq 0 || "$1" == -* ]]; then
+                    echo "[vpn-ctl] ERROR: --filter requires a non-flag filter value." >&2
+                    exit 1
                 fi
+                filter_text="$1"
+                shift
                 ;;
-            -*) ;;
+            -*)
+                echo "[vpn-ctl] ERROR: Unknown list option '${arg}'." >&2
+                exit 1
+                ;;
             *) [[ -z "$filter_text" ]] && filter_text="$arg" ;;
         esac
     done
@@ -754,12 +1989,12 @@ cmd_list() {
             exit 1
         fi
         local py_args=(--list)
-        [[ -n "$filter_text" ]] && py_args+=(--filter "$filter_text")
-        [[ -n "$source_filter" ]] && py_args+=(--source "$source_filter")
+        [[ -n "$filter_text" ]] && py_args+=("--filter=${filter_text}")
+        [[ -n "$source_filter" ]] && py_args+=("--source=${source_filter}")
         [[ "$no_lte" -eq 1 ]] && py_args+=(--no-lte)
         [[ "$clean_only" -eq 1 ]] && py_args+=(--clean)
         [[ "$sort_results" -eq 1 ]] && py_args+=(--sort)
-        python3 "$UPDATER_BIN" "${py_args[@]}"
+        uvpn_updater "${py_args[@]}"
         return $?
     fi
 
@@ -781,7 +2016,8 @@ cmd_urltest() {
     local no_lte=0
     local clean_only=0
     local tcp_only=0
-    local deep_ip=0
+    local deep_ip=""
+    local deep_ip_set=0
     local arg
     while [[ $# -gt 0 ]]; do
         arg="$1"
@@ -792,24 +2028,34 @@ cmd_urltest() {
             --tcp-only) tcp_only=1 ;;
             --source=*) source_filter="${arg#--source=}" ;;
             --source)
-                if [[ $# -gt 0 ]]; then
-                    source_filter="$1"
-                    shift
+                if [[ $# -eq 0 || "$1" == -* ]]; then
+                    echo "[vpn-ctl] ERROR: --source requires a non-flag source name." >&2
+                    exit 1
                 fi
+                source_filter="$1"
+                shift
                 ;;
-            --deep-ip=*) deep_ip="${arg#--deep-ip=}" ;;
+            --deep-ip=*)
+                deep_ip="${arg#--deep-ip=}"
+                deep_ip_set=1
+                ;;
             --deep-ip)
-                if [[ $# -gt 0 ]]; then
-                    deep_ip="$1"
-                    shift
+                if [[ $# -eq 0 || "$1" == -* ]]; then
+                    echo "[vpn-ctl] ERROR: --deep-ip requires a positive integer." >&2
+                    exit 1
                 fi
+                deep_ip="$1"
+                deep_ip_set=1
+                shift
                 ;;
             --filter=*) filter_text="${arg#--filter=}" ;;
             --filter)
-                if [[ $# -gt 0 ]]; then
-                    filter_text="$1"
-                    shift
+                if [[ $# -eq 0 || "$1" == -* ]]; then
+                    echo "[vpn-ctl] ERROR: --filter requires a non-flag filter value." >&2
+                    exit 1
                 fi
+                filter_text="$1"
+                shift
                 ;;
             -*)
                 echo "[vpn-ctl] ERROR: Unknown urltest option '${arg}'." >&2
@@ -821,16 +2067,83 @@ cmd_urltest() {
         esac
     done
 
+    if [[ "$deep_ip_set" -eq 1 && ! "$deep_ip" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[vpn-ctl] ERROR: Invalid --deep-ip value '${deep_ip}' (must be a positive integer)." >&2
+        exit 1
+    fi
+
     local py_args=(--urltest)
-    [[ -n "$filter_text" ]] && py_args+=(--filter "$filter_text")
-    [[ -n "$source_filter" ]] && py_args+=(--source "$source_filter")
+    [[ -n "$filter_text" ]] && py_args+=("--filter=${filter_text}")
+    [[ -n "$source_filter" ]] && py_args+=("--source=${source_filter}")
     [[ "$no_lte" -eq 1 ]] && py_args+=(--no-lte)
     [[ "$clean_only" -eq 1 ]] && py_args+=(--clean)
     [[ "$tcp_only" -eq 1 ]] && py_args+=(--tcp-only)
-    if [[ "$deep_ip" =~ ^[0-9]+$ ]] && [[ "$deep_ip" -gt 0 ]]; then
-        py_args+=(--deep-ip "$deep_ip")
+    [[ "$deep_ip_set" -eq 1 ]] && py_args+=("--deep-ip=${deep_ip}")
+    uvpn_updater "${py_args[@]}"
+}
+
+_rollback_select_node() {
+    # V3-NEW-18 / CTL-06: unified rollback helper for both --force and normal select failures
+    local prev_node="$1"
+    local prev_mode="$2"
+    local used_catalog="$3"
+    local target="$4"
+    local reason="$5"
+
+    echo "[vpn-ctl] WARNING: Node '${target}' ${reason}; rolling back to '${prev_node}'..." >&2
+    local rb_rc=0
+    if [[ "$used_catalog" -eq 1 ]]; then
+        VPN_CTL_SKIP_VALIDATE="0" uvpn_updater --activate="$prev_node" >/dev/null 2>&1 || rb_rc=$?
+    else
+        if ! set_config_default_node "$prev_node"; then
+            set_config_default_node "auto-proxy" || rb_rc=$?
+            prev_node="auto-proxy"
+        fi
+        write_file_atomic "${RUN_VPN_DIR}/selected_node" "$prev_node" "644" || rb_rc=$?
+        _ensure_state_dir
+        write_file_atomic "${STATE_DIR}/selected_node" "$prev_node" "600" || rb_rc=$?
     fi
-    python3 "$UPDATER_BIN" "${py_args[@]}"
+
+    local restart_rc=0
+    if [[ "$prev_mode" == "direct" ]]; then
+        echo "[vpn-ctl] Restoring previous DIRECT mode cleanly..." >&2
+        cmd_direct >/dev/null 2>&1 || restart_rc=$?
+    else
+        close_clash_connections
+        _flush_conntrack
+        clear_singbox_cache
+        flush_host_dns_cache
+        init_restart_singbox || restart_rc=$?
+        if [[ "$restart_rc" -eq 0 && "$(detect_init_backend)" != "systemd" ]]; then
+            cmd_post_start || true
+        fi
+    fi
+
+    if [[ "$rb_rc" -eq 0 && "$restart_rc" -eq 0 ]]; then
+        local rb_state="UP"
+        local rb_clash="true"
+        case "$prev_mode" in
+            direct)   rb_state="DIRECT"; rb_clash="false" ;;
+            fallback) rb_state="FALLBACK" ;;
+            proxy)    rb_state="PROXY_ONLY" ;;
+        esac
+        write_file_atomic "${RUN_VPN_DIR}/state" "$rb_state" || true
+        write_status_snapshot "$prev_mode" "$rb_state" "$prev_node" "$rb_clash" || true
+        notify_desktop_user \
+            "host-vpn: Node Rolled Back" \
+            "Selected node '${target}' ${reason}; restored '${prev_node}'." \
+            "normal" 8000
+    else
+        local fail_state="KILLSWITCH_ERROR"
+        [[ "$prev_mode" != "strict" ]] && fail_state="STARTING"
+        write_file_atomic "${RUN_VPN_DIR}/state" "$fail_state" || true
+        write_status_snapshot "$prev_mode" "$fail_state" "$prev_node" "false" || true
+        echo "[vpn-ctl] CRITICAL: Rollback to '${prev_node}' failed (activate_rc=${rb_rc}, restart_rc=${restart_rc})." >&2
+        notify_desktop_user \
+            "host-vpn: Rollback Failed" \
+            "Node '${target}' failed AND rollback to '${prev_node}' failed; check 'sudo vpn-ctl diag'." \
+            "critical" 15000
+    fi
 }
 
 cmd_select() {
@@ -870,33 +2183,46 @@ cmd_select() {
                 list_flag_seen=1
                 ;;
             --filter)
-                if [[ $# -gt 0 ]]; then
-                    filter_text="$1"
-                    shift
+                if [[ $# -eq 0 || "$1" == -* ]]; then
+                    echo "[vpn-ctl] ERROR: --filter requires a non-flag filter value." >&2
+                    exit 1
                 fi
+                filter_text="$1"
+                shift
                 list_flag_seen=1
                 ;;
             --source=*)
                 source_filter="${tok#--source=}"
                 ;;
             --source)
-                if [[ $# -gt 0 ]]; then
-                    source_filter="$1"
-                    shift
+                if [[ $# -eq 0 || "$1" == -* ]]; then
+                    echo "[vpn-ctl] ERROR: --source requires a non-flag source name." >&2
+                    exit 1
                 fi
+                source_filter="$1"
+                shift
                 ;;
             -*)
-                list_flag_seen=1
+                echo "[vpn-ctl] ERROR: Unknown select option '${tok}'." >&2
+                exit 1
                 ;;
             *)
                 if [[ "$best_mode" -eq 1 && -z "$filter_text" ]]; then
                     filter_text="$tok"
                 elif [[ -z "$sel_target" ]]; then
                     sel_target="$tok"
+                else
+                    echo "[vpn-ctl] ERROR: Unexpected extra argument '${tok}'." >&2
+                    exit 1
                 fi
                 ;;
         esac
     done
+
+    if [[ "$best_mode" -eq 1 && "$force_select" -eq 1 ]]; then
+        echo "[vpn-ctl] ERROR: Cannot combine --best with --force." >&2
+        exit 1
+    fi
 
     if [[ "$best_mode" -eq 0 && ( -z "$sel_target" || "$list_flag_seen" -eq 1 ) ]]; then
         cmd_list "${orig_args[@]}"
@@ -911,8 +2237,10 @@ cmd_select() {
         exit 1
     fi
 
+    # CTL-06: Read prev_node from config.active.json first (source of truth), then fallback state files
     local prev_node prev_mode
-    prev_node="$(read_state_file "${RUN_VPN_DIR}/selected_node" "")"
+    prev_node="$(_read_prev_node_from_active_cfg || true)"
+    [[ -n "$prev_node" ]] || prev_node="$(read_state_file "${RUN_VPN_DIR}/selected_node" "")"
     [[ -n "$prev_node" ]] || prev_node="$(read_state_file "${STATE_DIR}/selected_node" "auto-proxy")"
     prev_mode="$(read_state_file "${RUN_VPN_DIR}/mode" "strict")"
 
@@ -928,20 +2256,19 @@ cmd_select() {
         local best_args=(--select-best)
         [[ "$no_lte" -eq 1 ]] && best_args+=(--no-lte)
         [[ "$clean_only" -eq 1 ]] && best_args+=(--clean)
-        [[ -n "$source_filter" ]] && best_args+=(--source "$source_filter")
-        [[ -n "$filter_text" ]] && best_args+=(--filter "$filter_text")
+        [[ -n "$source_filter" ]] && best_args+=("--source=${source_filter}")
+        [[ -n "$filter_text" ]] && best_args+=("--filter=${filter_text}")
         used_catalog=1
-        target="$(VPN_CTL_SKIP_VALIDATE="${VPN_CTL_SKIP_VERIFY:-0}" VPN_PREV_NODE="$prev_node" python3 "$UPDATER_BIN" "${best_args[@]}")" || exit 1
+        target="$(VPN_CTL_SKIP_VALIDATE="${VPN_CTL_SKIP_VERIFY:-0}" VPN_PREV_NODE="$prev_node" uvpn_updater "${best_args[@]}")" || exit 1
     elif [[ -f "$catalog_file" ]]; then
         local src_args=()
-        [[ -n "$source_filter" ]] && src_args=(--source "$source_filter")
-        # W3.3: Single-process zero-downtime preflight + atomic activation (eliminates redundant Python cold starts
-        # and duplicate nodes.catalog.json loads while rejecting dead servers in <= 3.5s with 0ms VPN downtime).
+        [[ -n "$source_filter" ]] && src_args=("--source=${source_filter}")
+        # W3.3: Single-process zero-downtime preflight + atomic activation
         used_catalog=1
         if [[ "$force_select" -eq 0 && "${VPN_CTL_SKIP_VERIFY:-0}" != "1" && "${arg,,}" != "auto-proxy" ]]; then
-            target="$(VPN_CTL_SKIP_VALIDATE="0" VPN_PREV_NODE="$prev_node" python3 "$UPDATER_BIN" --preflight "$arg" --activate "$arg" "${src_args[@]}")" || exit 1
+            target="$(VPN_CTL_SKIP_VALIDATE="0" VPN_PREV_NODE="$prev_node" uvpn_updater --preflight="$arg" --activate="$arg" "${src_args[@]}")" || exit 1
         else
-            target="$(VPN_CTL_SKIP_VALIDATE="${VPN_CTL_SKIP_VERIFY:-0}" python3 "$UPDATER_BIN" --activate "$arg" "${src_args[@]}")" || exit 1
+            target="$(VPN_CTL_SKIP_VALIDATE="${VPN_CTL_SKIP_VERIFY:-0}" uvpn_updater --activate="$arg" "${src_args[@]}")" || exit 1
             if [[ "$force_select" -eq 1 ]]; then
                 echo "[vpn-ctl] Force mode (--force): skipping synthetic generate_204 preflight; validated config for '${target}'." >&2
             fi
@@ -961,12 +2288,10 @@ cmd_select() {
             echo "[vpn-ctl] ERROR: 'direct' is blocked inside proxy-select." >&2
             exit 1
         fi
-        set_config_default_node "$target"
-        write_file_atomic "${RUN_VPN_DIR}/selected_node" "$target"
-        mkdir -p "$STATE_DIR"
-        printf '%s\n' "$target" > "${STATE_DIR}/selected_node.tmp.$$"
-        chmod 600 "${STATE_DIR}/selected_node.tmp.$$"
-        mv -f "${STATE_DIR}/selected_node.tmp.$$" "${STATE_DIR}/selected_node"
+        set_config_default_node "$target" || exit 1
+        write_file_atomic "${RUN_VPN_DIR}/selected_node" "$target" "644" || exit 1
+        _ensure_state_dir
+        write_file_atomic "${STATE_DIR}/selected_node" "$target" "600" || exit 1
     fi
 
     # ST-G17: never start sing-box without fwmark 0xff -> main rule (avoids routing loop when coming from direct mode)
@@ -980,76 +2305,56 @@ cmd_select() {
 
     # Hard clean session & DNS flush before starting the new server (prevents stale sockets/DNS bleed-through)
     close_clash_connections
+    _flush_conntrack
     clear_singbox_cache
     flush_host_dns_cache
-    init_restart_singbox
+    if ! init_restart_singbox; then
+        _rollback_select_node "$prev_node" "$prev_mode" "$used_catalog" "$target" "failed to restart sing-box"
+        exit 1
+    fi
+    if [[ "$(detect_init_backend)" != "systemd" ]]; then
+        cmd_post_start || true
+    fi
 
     if [[ "${VPN_CTL_SKIP_VERIFY:-0}" != "1" ]]; then
         if [[ "$force_select" -eq 1 ]]; then
             wait_for_clash_api 15 || true
-            if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" && "${VPN_INIT_BACKEND:-}" != "none" ]] && ! init_is_singbox_running; then
-                echo "[vpn-ctl] ERROR: sing-box failed to stay running on '${target}' (--force); rolling back to '${prev_node}'..." >&2
-                if [[ "$used_catalog" -eq 1 ]]; then
-                    VPN_CTL_SKIP_VALIDATE="0" python3 "$UPDATER_BIN" --activate "$prev_node" >/dev/null 2>&1 || true
-                else
-                    set_config_default_node "$prev_node" || set_config_default_node "auto-proxy" || true
-                    write_file_atomic "${RUN_VPN_DIR}/selected_node" "$prev_node"
-                fi
-                if [[ "$prev_mode" == "direct" ]]; then
-                    cmd_direct >/dev/null 2>&1 || true
-                else
-                    init_restart_singbox || true
-                fi
+            if ! is_truthy "${VPN_ADAPTER_DRY_RUN:-0}" && [[ "${VPN_INIT_BACKEND:-}" != "none" ]] && ! init_is_singbox_running; then
+                _rollback_select_node "$prev_node" "$prev_mode" "$used_catalog" "$target" "failed to stay running (--force)"
                 exit 1
             fi
         else
             wait_for_clash_api 30 || true
             if ! probe_live_egress; then
-                echo "[vpn-ctl] WARNING: Node '${target}' failed live L7 HTTPS check; rolling back to '${prev_node}'..." >&2
-                if [[ "$used_catalog" -eq 1 ]]; then
-                    VPN_CTL_SKIP_VALIDATE="0" python3 "$UPDATER_BIN" --activate "$prev_node" >/dev/null 2>&1 || true
-                else
-                    set_config_default_node "$prev_node" || set_config_default_node "auto-proxy" || true
-                    write_file_atomic "${RUN_VPN_DIR}/selected_node" "$prev_node"
-                fi
-                if [[ "$prev_mode" == "direct" ]]; then
-                    echo "[vpn-ctl] Restoring previous DIRECT mode cleanly..." >&2
-                    cmd_direct >/dev/null 2>&1 || true
-                else
-                    close_clash_connections
-                    clear_singbox_cache
-                    flush_host_dns_cache
-                    init_restart_singbox || true
-                fi
-                notify_desktop_user \
-                    "host-vpn: Node Rolled Back" \
-                    "Selected node '${target}' failed live check; restored '${prev_node}'." \
-                    "normal" 8000
+                _rollback_select_node "$prev_node" "$prev_mode" "$used_catalog" "$target" "failed live L7 HTTPS check"
                 exit 1
             fi
         fi
-        # Measure live L7 latency & explicit exit-IP VPN/Proxy flags IN PARALLEL (~1-1.5s total),
-        # persist into nodes.metrics.json, and print BOTH metrics right next to the active server name.
+        # Measure live L7 latency & explicit exit-IP VPN/Proxy flags IN PARALLEL (~1-1.5s total)
         local live_metric_json=""
         live_metric_json="$(uvpn_ctl live-metric "$target" 2>/dev/null || true)"
         if [[ -n "$live_metric_json" ]]; then
-            python3 "$UPDATER_BIN" --record-metric "$live_metric_json" >/dev/null 2>&1 || true
+            uvpn_updater --record-metric="$live_metric_json" >/dev/null 2>&1 || true
             printf '%s' "$live_metric_json" | uvpn_ctl print-live-metric 2>/dev/null || true
         fi
         # Bust status dashboard GeoIP cache asynchronously so CLI returns immediately
-        if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]]; then
-            (curl -fsS --connect-timeout 1 --max-time 4 "${VPN_STATUS_URL}/api/status?refresh=1&bust=1" </dev/null >/dev/null 2>&1 &) || true
+        if ! is_truthy "${VPN_ADAPTER_DRY_RUN:-0}"; then
+            curl -fsS --connect-timeout 1 --max-time 4 "${VPN_STATUS_URL}/api/status?refresh=1&bust=1" </dev/null >/dev/null 2>&1 &
+            disown "$!" 2>/dev/null || true
         fi
     fi
 
     local cur_mode_after
     cur_mode_after="$(read_state_file "${RUN_VPN_DIR}/mode" "strict")"
+    local final_state="UP"
     case "$cur_mode_after" in
-        fallback) write_file_atomic "${RUN_VPN_DIR}/state" "FALLBACK" ;;
-        proxy)    write_file_atomic "${RUN_VPN_DIR}/state" "PROXY_ONLY" ;;
-        *)        write_file_atomic "${RUN_VPN_DIR}/state" "UP" ;;
+        fallback) final_state="FALLBACK" ;;
+        proxy)    final_state="PROXY_ONLY" ;;
+        *)        final_state="UP" ;;
     esac
-    echo "[vpn-ctl] Pinned active node cleanly to '${target}' (auto-failover is $([[ "${VPN_AUTO_FAILOVER:-0}" == "1" ]] && echo ON || echo OFF))."
+    write_file_atomic "${RUN_VPN_DIR}/state" "$final_state"
+    write_status_snapshot "$cur_mode_after" "$final_state" "$target" "true"
+    echo "[vpn-ctl] Pinned active node cleanly to '${target}' (auto-failover is $([[ "$AUTO_FAILOVER_BOOL" -eq 1 ]] && echo ON || echo OFF))."
 }
 
 cmd_auto() {
@@ -1102,6 +2407,13 @@ cmd_status() {
     curl -fsS --max-time 8 "${VPN_STATUS_URL}/api/status?fast=1" 2>/dev/null || true
 }
 
+_cleanup_bootstrap_on_error() {
+    rm -f -- "$BOOTSTRAP_LOCK_FILE" 2>/dev/null || true
+    if [[ -n "$IPT4" ]]; then
+        "$IPT4" -w 5 -t filter -F "$BS_CHAIN" 2>/dev/null || true
+    fi
+}
+
 cmd_bootstrap_allow() {
     require_root "bootstrap-allow"
     if [[ $# -eq 0 ]]; then
@@ -1115,7 +2427,13 @@ cmd_bootstrap_allow() {
     for raw_h in "$@"; do
         h="${raw_h,,}"
         [[ -n "$h" ]] || continue
-        if [[ ! "$h" =~ ^[a-zA-Z0-9.-]+$ ]] || [[ "$h" == .* || "$h" == *. || "$h" == *..* ]]; then
+        # V3-NEW-03 / CTL-13: strict public IPv4 or RFC 1123 hostname (no leading/trailing '-', no SSRF)
+        if _is_valid_ipv4 "$h"; then
+            if ! _is_public_ipv4 "$h"; then
+                echo "[vpn-ctl] ERROR: Refusing non-public bootstrap IP '${raw_h}'." >&2
+                exit 1
+            fi
+        elif ! _is_valid_rfc1123_hostname "$h"; then
             echo "[vpn-ctl] ERROR: Invalid bootstrap hostname '${raw_h}'." >&2
             exit 1
         fi
@@ -1131,42 +2449,83 @@ cmd_bootstrap_allow() {
     fi
 
     ensure_backend_or_fail
-    "$IPT4" -t filter -N "$BS_CHAIN" 2>/dev/null || true
-    "$IPT4" -t filter -F "$BS_CHAIN"
+    _reap_stale_bootstrap_lock
 
-    # Scoped strictly to UID 0 (root updater) -> HTTPS/HTTP to resolved IPs (or DNS bootstrap)
-    "$IPT4" -t filter -A "$BS_CHAIN" -m owner --uid-owner 0 -d 1.1.1.1 -p udp --dport 53 -j ACCEPT
-    "$IPT4" -t filter -A "$BS_CHAIN" -m owner --uid-owner 0 -d 8.8.8.8 -p udp --dport 53 -j ACCEPT
-    "$IPT4" -t filter -A "$BS_CHAIN" -m owner --uid-owner 0 -d 1.1.1.1 -p tcp --dport 443 -j ACCEPT
+    # F-P0-03 / V3-NEW-03: ensure cleanup on any failure or INT/TERM before armed rules finish
+    local _bs_armed=0
+    trap 'if [[ "$_bs_armed" -eq 0 ]]; then _cleanup_bootstrap_on_error; fi' EXIT
+    trap 'if [[ "$_bs_armed" -eq 0 ]]; then _cleanup_bootstrap_on_error; fi; exit 130' INT
+    trap 'if [[ "$_bs_armed" -eq 0 ]]; then _cleanup_bootstrap_on_error; fi; exit 143' TERM
 
     local all_ips=""
     local host ips
     for host in "${valid_hosts[@]}"; do
-        ips=""
-        # ST-G3: resolve via marked UDP DNS (SO_MARK=255) so DEVINFRA_DNS_NAT never hijacks cold-start lookup
+        # ST-G3 / V3-NEW-03: resolve strictly via marked UDP DNS (SO_MARK=255); NO unmarked getent fallback!
         ips="$(uvpn_ctl resolve-marked "$host" 2>/dev/null || true)"
-        if [[ -z "$ips" ]] && command -v getent >/dev/null 2>&1; then
-            ips="$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u || true)"
-        fi
         [[ -n "$ips" ]] && all_ips="${all_ips}"$'\n'"${ips}"
     done
 
-    local ip_addr
-    local seen_ips=" "
+    local valid_ips=()
+    local ip_addr seen_ips=" "
     for ip_addr in $all_ips; do
-        if [[ "$ip_addr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$seen_ips" != *" ${ip_addr} "* ]]; then
+        if _is_public_ipv4 "$ip_addr" && [[ "$seen_ips" != *" ${ip_addr} "* ]]; then
             seen_ips="${seen_ips}${ip_addr} "
-            "$IPT4" -t filter -A "$BS_CHAIN" -m owner --uid-owner 0 -d "$ip_addr" -p tcp --dport 443 -j ACCEPT
-            "$IPT4" -t filter -A "$BS_CHAIN" -m owner --uid-owner 0 -d "$ip_addr" -p tcp --dport 80 -j ACCEPT
+            valid_ips+=("$ip_addr")
         fi
     done
-    echo "[vpn-ctl] Scoped bootstrap-allow armed for '${valid_hosts[*]}' (UID 0 only)."
+
+    if [[ "${#valid_ips[@]}" -eq 0 ]]; then
+        echo "[vpn-ctl] ERROR: Could not resolve any valid public IPv4 for '${valid_hosts[*]}'." >&2
+        exit 1
+    fi
+
+    # Record 3-field bootstrap.lock (PID epoch ttl) with 0600 before arming rules
+    _write_bootstrap_lock "${PPID:-$$}" "$BOOTSTRAP_TTL" || {
+        echo "[vpn-ctl] ERROR: Failed to write ${BOOTSTRAP_LOCK_FILE}." >&2
+        exit 1
+    }
+
+    # NO hardcoded 1.1.1.1:53 / 8.8.8.8:53 / 1.1.1.1:443!
+    # Strictly UID 0 -> resolved public IPs tcp/443 (plus tcp/80 ONLY when VPN_ALLOW_HTTP_SUB is truthy).
+    local bs_rc=0
+    if [[ -n "$IPT4_RESTORE" ]]; then
+        {
+            printf '*filter\n:%s - [0:0]\n-F %s\n' "$BS_CHAIN" "$BS_CHAIN"
+            for ip_addr in "${valid_ips[@]}"; do
+                printf -- '-A %s -m owner --uid-owner 0 -d %s -p tcp --dport 443 -j ACCEPT\n' "$BS_CHAIN" "$ip_addr"
+                if [[ "$ALLOW_HTTP_SUB_BOOL" -eq 1 ]]; then
+                    printf -- '-A %s -m owner --uid-owner 0 -d %s -p tcp --dport 80 -j ACCEPT\n' "$BS_CHAIN" "$ip_addr"
+                fi
+            done
+            printf 'COMMIT\n'
+        } | "$IPT4_RESTORE" --noflush -w 5 || bs_rc=$?
+    else
+        "$IPT4" -w 5 -t filter -N "$BS_CHAIN" 2>/dev/null || true
+        "$IPT4" -w 5 -t filter -F "$BS_CHAIN" || bs_rc=$?
+        if [[ "$bs_rc" -eq 0 ]]; then
+            for ip_addr in "${valid_ips[@]}"; do
+                "$IPT4" -w 5 -t filter -A "$BS_CHAIN" -m owner --uid-owner 0 -d "$ip_addr" -p tcp --dport 443 -j ACCEPT || { bs_rc=$?; break; }
+                if [[ "$ALLOW_HTTP_SUB_BOOL" -eq 1 ]]; then
+                    "$IPT4" -w 5 -t filter -A "$BS_CHAIN" -m owner --uid-owner 0 -d "$ip_addr" -p tcp --dport 80 -j ACCEPT || { bs_rc=$?; break; }
+                fi
+            done
+        fi
+    fi
+    if [[ "$bs_rc" -ne 0 ]]; then
+        echo "[vpn-ctl] ERROR: Failed to arm ${BS_CHAIN} rules (rc=${bs_rc})." >&2
+        exit 1
+    fi
+
+    _bs_armed=1
+    trap - EXIT INT TERM
+    echo "[vpn-ctl] Scoped bootstrap-allow armed for '${valid_hosts[*]}' (UID 0 only, TTL=${BOOTSTRAP_TTL}s)."
 }
 
 cmd_bootstrap_revoke() {
     require_root "bootstrap-revoke"
     ensure_backend_or_fail
-    "$IPT4" -t filter -F "$BS_CHAIN" 2>/dev/null || true
+    "$IPT4" -w 5 -t filter -F "$BS_CHAIN" 2>/dev/null || true
+    rm -f -- "$BOOTSTRAP_LOCK_FILE" 2>/dev/null || true
     echo "[vpn-ctl] Scoped bootstrap-allow revoked."
 }
 
@@ -1179,6 +2538,27 @@ cmd_diag() {
         echo "[vpn-ctl] ERROR: Diagnostic script not found at ${DIAG_BIN}" >&2
         exit 1
     fi
+}
+
+_default_saved_log_path() {
+    # V3-NEW-19: Save logs outside diag-* prefix so keep_last=10 never evicts diagnostic bundles.
+    local save_dir=""
+    if [[ -n "${XDG_STATE_HOME:-}" ]]; then
+        save_dir="${XDG_STATE_HOME}/ubuntu-vpn/logs"
+    elif [[ "$(id -u)" -eq 0 && -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+        local sudo_home=""
+        sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+        if [[ -n "$sudo_home" ]]; then
+            save_dir="${sudo_home}/.local/state/ubuntu-vpn/logs"
+        else
+            save_dir="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}/saved-logs"
+        fi
+    elif [[ "$(id -u)" -eq 0 ]]; then
+        save_dir="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}/saved-logs"
+    else
+        save_dir="${HOME:-/tmp}/.local/state/ubuntu-vpn/logs"
+    fi
+    printf '%s/vpn-logs-%s.txt\n' "$save_dir" "$(date -u +%Y%m%dT%H%M%SZ)"
 }
 
 cmd_logs() {
@@ -1273,26 +2653,37 @@ cmd_logs() {
         jctl_args+=(--no-pager)
     fi
 
+    if [[ "$save_logs" -eq 1 && -z "$out_path" ]]; then
+        out_path="$(_default_saved_log_path)"
+    fi
+
     if command -v journalctl >/dev/null 2>&1; then
         if [[ "$save_logs" -eq 1 ]]; then
-            local fin_args=(--finalize-diag)
-            [[ -n "$out_path" ]] && fin_args+=(--diag-out "$out_path")
-            { journalctl "${jctl_args[@]}" 2>&1 || true; } | python3 "$UPDATER_BIN" "${fin_args[@]}"
+            { journalctl "${jctl_args[@]}" 2>&1 || true; } | uvpn_updater --finalize-diag --diag-out="$out_path"
         else
-            journalctl "${jctl_args[@]}" 2>&1 | python3 "$UPDATER_BIN" --redact-stream
+            journalctl "${jctl_args[@]}" 2>&1 | uvpn_updater --redact-stream
         fi
     else
         local log_dir="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
         local tail_args=(-n "$lines")
         [[ "$follow" -eq 1 ]] && tail_args+=(-f)
+        local old_nullglob=0
+        shopt -q nullglob && old_nullglob=1
+        shopt -s nullglob
+        local log_files=("${log_dir}"/*.log)
+        (( old_nullglob == 0 )) && shopt -u nullglob
         if [[ "$save_logs" -eq 1 ]]; then
-            local fin_args=(--finalize-diag)
-            [[ -n "$out_path" ]] && fin_args+=(--diag-out "$out_path")
-            { tail "${tail_args[@]}" "${log_dir}"/*.log 2>&1 || echo "[vpn-ctl] journalctl and ${log_dir}/*.log unavailable"; } \
-                | python3 "$UPDATER_BIN" "${fin_args[@]}"
+            if [[ ${#log_files[@]} -gt 0 ]]; then
+                { tail "${tail_args[@]}" -- "${log_files[@]}" 2>&1 || true; } | uvpn_updater --finalize-diag --diag-out="$out_path"
+            else
+                printf '[vpn-ctl] journalctl and %s/*.log unavailable\n' "$log_dir" | uvpn_updater --finalize-diag --diag-out="$out_path"
+            fi
         else
-            { tail "${tail_args[@]}" "${log_dir}"/*.log 2>&1 || echo "[vpn-ctl] journalctl and ${log_dir}/*.log unavailable"; } \
-                | python3 "$UPDATER_BIN" --redact-stream
+            if [[ ${#log_files[@]} -gt 0 ]]; then
+                { tail "${tail_args[@]}" -- "${log_files[@]}" 2>&1 || true; } | uvpn_updater --redact-stream
+            else
+                printf '[vpn-ctl] journalctl and %s/*.log unavailable\n' "$log_dir" | uvpn_updater --redact-stream
+            fi
         fi
     fi
 }
@@ -1304,7 +2695,7 @@ cmd_export_sfa() {
         echo "Usage: sudo vpn-ctl export-sfa <output.json>" >&2
         exit 1
     fi
-    python3 "$UPDATER_BIN" --export-sfa "$out_path"
+    uvpn_updater --export-sfa="$out_path"
 }
 
 cmd_export_uris() {
@@ -1319,8 +2710,23 @@ cmd_export_uris() {
                 shift
                 ;;
             --source)
-                source_filter="${2:?--source requires a source name}"
+                if [[ $# -lt 2 || "$2" == -* ]]; then
+                    echo "[vpn-ctl] ERROR: --source requires a non-flag source name." >&2
+                    exit 1
+                fi
+                source_filter="$2"
                 shift 2
+                ;;
+            -)
+                if [[ "$out_set" -eq 0 ]]; then
+                    out_path="-"
+                    out_set=1
+                fi
+                shift
+                ;;
+            -*)
+                echo "[vpn-ctl] ERROR: Unknown export-uris option '$1'." >&2
+                exit 1
                 ;;
             *)
                 if [[ "$out_set" -eq 0 ]]; then
@@ -1331,14 +2737,14 @@ cmd_export_uris() {
                 ;;
         esac
     done
-    local py_args=(--export-uris "$out_path")
-    [[ -n "$source_filter" ]] && py_args+=(--source "$source_filter")
-    python3 "$UPDATER_BIN" "${py_args[@]}"
+    local py_args=("--export-uris=${out_path}")
+    [[ -n "$source_filter" ]] && py_args+=("--source=${source_filter}")
+    uvpn_updater "${py_args[@]}"
 }
 
 cmd_hwid() {
     require_root "hwid"
-    python3 "$UPDATER_BIN" --show-hwid
+    uvpn_updater --show-hwid
 }
 
 usage() {
@@ -1377,6 +2783,53 @@ Administrative commands (sudo):
 EOF
 }
 
+_select_needs_lock() {
+    # V3-NEW-17: Exact token-based dispatch (fixes substring *"--best"* bug)
+    local has_best=0 has_list=0 has_target=0 expect_val=0 tok
+    for tok in "$@"; do
+        if [[ "$expect_val" -eq 1 ]]; then
+            expect_val=0
+            continue
+        fi
+        case "$tok" in
+            --best)
+                has_best=1
+                ;;
+            --force|--no-preflight)
+                ;;
+            --clean|--sort|--no-lte)
+                has_list=1
+                ;;
+            --filter)
+                has_list=1
+                expect_val=1
+                ;;
+            --filter=*)
+                has_list=1
+                ;;
+            --source)
+                expect_val=1
+                ;;
+            --source=*)
+                ;;
+            -*)
+                # Let cmd_select reject unknown flags cleanly without grabbing ctl.lock
+                return 1
+                ;;
+            *)
+                has_target=1
+                ;;
+        esac
+    done
+    if [[ "$has_best" -eq 1 ]]; then
+        return 0
+    fi
+    if [[ "$has_target" -eq 0 || "$has_list" -eq 1 ]]; then
+        return 1
+    fi
+    return 0
+}
+
 CMD="${1:-status}"
 shift || true
 
@@ -1384,7 +2837,7 @@ case "$CMD" in
     status)           cmd_status "$@" ;;
     check-ip)         cmd_check_ip "$@" ;;
     init)             with_ctl_lock cmd_init "$@" ;;
-    sync-config)      cmd_sync_config "$@" ;;
+    sync-config)      with_sync_config_safe "$@" ;;
     post-start)       cmd_post_start "$@" ;;
     teardown)         with_ctl_lock cmd_teardown "$@" ;;
     strict)           with_ctl_lock cmd_strict "$@" ;;
@@ -1398,20 +2851,18 @@ case "$CMD" in
     list)             cmd_list "$@" ;;
     urltest|bench)    cmd_urltest "$@" ;;
     select)
-        if [[ "$*" == *"--best"* ]]; then
+        if _select_needs_lock "$@"; then
             with_ctl_lock cmd_select "$@"
-        elif [[ -z "${1:-}" ]] || [[ "$*" == *"--clean"* || "$*" == *"--sort"* || "$*" == *"--no-lte"* || "$*" == *"--filter"* ]] || [[ "$#" -eq 2 && "$1" == "--source" ]] || [[ "$#" -eq 1 && "$1" == --source=* ]]; then
-            cmd_select "$@"
         else
-            with_ctl_lock cmd_select "$@"
+            cmd_select "$@"
         fi
         ;;
     auto)             with_ctl_lock cmd_auto "$@" ;;
     retest)           cmd_retest "$@" ;;
     hwid)             cmd_hwid "$@" ;;
     export-uris)      cmd_export_uris "$@" ;;
-    bootstrap-allow)  cmd_bootstrap_allow "$@" ;;
-    bootstrap-revoke) cmd_bootstrap_revoke "$@" ;;
+    bootstrap-allow)  with_fw_bootstrap_lock cmd_bootstrap_allow "$@" ;;
+    bootstrap-revoke) with_fw_bootstrap_lock cmd_bootstrap_revoke "$@" ;;
     diag)             cmd_diag "$@" ;;
     logs)             cmd_logs "$@" ;;
     export-sfa)       cmd_export_sfa "$@" ;;

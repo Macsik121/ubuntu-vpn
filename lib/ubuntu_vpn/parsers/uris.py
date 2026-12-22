@@ -170,6 +170,15 @@ def _apply_ws_early_data(transport: Dict[str, Any], raw_path: str, explicit_ed: 
         transport["early_data_header_name"] = "Sec-WebSocket-Protocol"
 
 
+def _has_ctrl(val: str) -> bool:
+    return any(ch in ("\x00", "\r", "\n") for ch in (val or ""))
+
+
+def _is_meaningful_pin(val: str) -> bool:
+    low = (val or "").strip().lower()
+    return bool(low) and low not in {"none", "null", "false", "0"} and not _has_ctrl(val)
+
+
 def parse_vless_uri(
     uri: str,
     allow_insecure: bool,
@@ -185,12 +194,12 @@ def parse_vless_uri(
     uuid = urllib.parse.unquote(parsed.username or "").strip()
     host = parsed.hostname or ""
     try:
-        port = parsed.port or 443
+        port = 443 if parsed.port is None else parsed.port
     except ValueError:
         stats["skipped_invalid"] += 1
         return None
 
-    if not uuid or not host or not (1 <= port <= 65535):
+    if not uuid or not host or not (1 <= port <= 65535) or _has_ctrl(uuid) or _has_ctrl(host) or any(ch.isspace() for ch in uuid):
         stats["skipped_invalid"] += 1
         return None
     if is_ssrf_host(host):
@@ -215,8 +224,17 @@ def parse_vless_uri(
     vcn = (q.get("vcn") or q.get("verifyPeerCertByName") or "").strip()
     service_name = (q.get("serviceName") or q.get("path") or "").strip()
 
+    if any(_has_ctrl(x) for x in (raw_sni, pbk, sid, alpn_raw, flow)):
+        stats["skipped_invalid"] += 1
+        return None
+
+    # SUB-05: reject plaintext VLESS when VPN_ALLOW_INSECURE=0
+    if security not in {"tls", "reality"} and not allow_insecure:
+        stats["skipped_insecure"] += 1
+        return None
+
     raw_insecure = is_truthy(q.get("allowInsecure")) or is_truthy(q.get("insecure"))
-    has_pin_override = security == "tls" and bool(pcs or vcn)
+    has_pin_override = security == "tls" and (_is_meaningful_pin(pcs) or _is_meaningful_pin(vcn))
     need_insecure_compat = False
     if has_pin_override:
         if allow_pinned_tls_compat or allow_insecure:
@@ -322,12 +340,12 @@ def parse_hysteria2_uri(
         password = f"{password}:{urllib.parse.unquote(parsed.password)}"
     host = parsed.hostname or ""
     try:
-        port = parsed.port or 443
+        port = 443 if parsed.port is None else parsed.port
     except ValueError:
         stats["skipped_invalid"] += 1
         return None
 
-    if not password or not host or not (1 <= port <= 65535):
+    if not password or not host or not (1 <= port <= 65535) or _has_ctrl(password) or _has_ctrl(host):
         stats["skipped_invalid"] += 1
         return None
     if is_ssrf_host(host):
@@ -335,7 +353,11 @@ def parse_hysteria2_uri(
         return None
 
     q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
-    sni = _resolve_tls_sni(q.get("sni") or "", host)
+    raw_sni = q.get("sni") or ""
+    if _has_ctrl(raw_sni) or _has_ctrl(q.get("obfs-password") or ""):
+        stats["skipped_invalid"] += 1
+        return None
+    sni = _resolve_tls_sni(raw_sni, host)
     alpn_raw = (q.get("alpn") or "").strip()
     obfs_type = (q.get("obfs") or "").strip()
     obfs_pass = (q.get("obfs-password") or "").strip()
@@ -387,12 +409,12 @@ def parse_trojan_uri(
         password = f"{password}:{urllib.parse.unquote(parsed.password)}"
     host = parsed.hostname or ""
     try:
-        port = parsed.port or 443
+        port = 443 if parsed.port is None else parsed.port
     except ValueError:
         stats["skipped_invalid"] += 1
         return None
 
-    if not password or not host or not (1 <= port <= 65535):
+    if not password or not host or not (1 <= port <= 65535) or _has_ctrl(password) or _has_ctrl(host):
         stats["skipped_invalid"] += 1
         return None
     if is_ssrf_host(host):
@@ -400,14 +422,18 @@ def parse_trojan_uri(
         return None
 
     q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
-    sni = _resolve_tls_sni(q.get("sni") or q.get("peer") or "", host)
+    raw_sni = q.get("sni") or q.get("peer") or ""
+    if _has_ctrl(raw_sni):
+        stats["skipped_invalid"] += 1
+        return None
+    sni = _resolve_tls_sni(raw_sni, host)
     fp = _normalize_utls_fingerprint(q.get("fp") or "")
     alpn_raw = (q.get("alpn") or "").strip()
     net_type = (q.get("type") or "tcp").strip().lower()
     pcs = (q.get("pcs") or q.get("pinnedPeerCertSha256") or "").strip()
     vcn = (q.get("vcn") or q.get("verifyPeerCertByName") or "").strip()
     raw_insecure = is_truthy(q.get("allowInsecure")) or is_truthy(q.get("insecure"))
-    has_pin_override = bool(pcs or vcn)
+    has_pin_override = _is_meaningful_pin(pcs) or _is_meaningful_pin(vcn)
     need_insecure_compat = False
     if has_pin_override:
         if allow_pinned_tls_compat or allow_insecure:
@@ -564,7 +590,7 @@ def parse_vmess_uri(
     host = str(data.get("add") or "").strip()
     port = safe_port(str(data.get("port") or ""), 0)
     uuid = str(data.get("id") or "").strip()
-    if not host or not uuid or not (1 <= port <= 65535):
+    if not host or not uuid or not (1 <= port <= 65535) or any(_has_ctrl(x) for x in (host, uuid, str(data.get("sni") or ""), str(data.get("host") or ""))):
         stats["skipped_invalid"] += 1
         return None
     if is_ssrf_host(host):
@@ -651,7 +677,7 @@ def parse_tuic_uri(
         stats["skipped_invalid"] += 1
         return None
 
-    if not uuid_part or not host or not (1 <= port <= 65535):
+    if not uuid_part or not host or not (1 <= port <= 65535) or _has_ctrl(uuid_part) or _has_ctrl(pwd_part) or _has_ctrl(host):
         stats["skipped_invalid"] += 1
         return None
     if is_ssrf_host(host):
@@ -712,7 +738,7 @@ def parse_wireguard_uri(
     priv_key = urllib.parse.unquote(parsed.username or "").strip().replace(" ", "+")
     host = parsed.hostname or ""
     try:
-        port = parsed.port or 51820
+        port = 51820 if parsed.port is None else parsed.port
     except ValueError:
         stats["skipped_invalid"] += 1
         return None
@@ -725,9 +751,9 @@ def parse_wireguard_uri(
     addr_raw = (q.get("address") or q.get("ip") or "10.7.0.2/32").strip()
     addrs = [a.strip() for a in addr_raw.split(",") if a.strip()]
     addrs = [(a if "/" in a else (f"{a}/128" if ":" in a else f"{a}/32")) for a in addrs] or ["10.7.0.2/32"]
-    wg_mtu = max(1200, min(1500, safe_port(q.get("mtu"), 1280)))
+    wg_mtu = max(1200, min(1420, safe_port(q.get("mtu"), 1280)))
 
-    if not priv_key or not pub_key or not host or not (1 <= port <= 65535):
+    if not priv_key or not pub_key or not host or not (1 <= port <= 65535) or any(_has_ctrl(x) for x in (priv_key, pub_key, psk, host)):
         stats["skipped_invalid"] += 1
         return None
     if is_ssrf_host(host):

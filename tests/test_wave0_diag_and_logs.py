@@ -357,10 +357,12 @@ class TestWave0DiagRedactionAndBundle(unittest.TestCase):
             for sec in canaries:
                 self.assertNotIn(sec, r_save.stdout)
 
-            latest = user_state / "ubuntu-vpn" / "diag" / "latest" / "diag-report.txt"
-            self.assertTrue(latest.is_file(), f"Expected saved log report; stdout={r_save.stdout}")
-            self.assertEqual(stat.S_IMODE(latest.stat().st_mode), 0o600)
-            saved_txt = latest.read_text(encoding="utf-8")
+            # V3-NEW-19: saved logs live in logs/vpn-logs-*.txt outside diag-* prefix
+            saved_logs = sorted((user_state / "ubuntu-vpn" / "logs").glob("vpn-logs-*.txt"))
+            self.assertEqual(len(saved_logs), 1, f"Expected 1 saved log file; stdout={r_save.stdout}")
+            self.assertFalse((user_state / "ubuntu-vpn" / "diag" / "latest").exists())
+            self.assertEqual(stat.S_IMODE(saved_logs[0].stat().st_mode), 0o600)
+            saved_txt = saved_logs[0].read_text(encoding="utf-8")
             for sec in canaries:
                 self.assertNotIn(sec, saved_txt)
 

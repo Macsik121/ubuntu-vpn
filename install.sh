@@ -20,7 +20,10 @@ SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 SING_BOX_VERSION="1.12.8"
 SING_BOX_SHA256_AMD64="b41d9ae438a4367e5fd5c4aa36fe040d0c1bfe5f91f96a072eef31f61d46670c"
 SING_BOX_SHA256_ARM64="67191d65fbabf2510a1becf865315f7592dd13dfeb07ad990dcb8455975167f5"
-SING_BOX_BIN_SHA256_AMD64="${VPN_SINGBOX_BIN_SHA256_OVERRIDE:-89126dde6342a6847254ae6062d3fcc5f509f89c10d35ab08da3c9a2a4c89dc8}"
+SING_BOX_BIN_SHA256_AMD64="89126dde6342a6847254ae6062d3fcc5f509f89c10d35ab08da3c9a2a4c89dc8"
+# Pin extracted arm64 binary SHA256 here once measured from the verified arm64 release tarball.
+# While empty, existing arm64 binaries fail closed and must be extracted from the verified tarball.
+SING_BOX_BIN_SHA256_ARM64=""
 
 ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
 LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
@@ -32,6 +35,17 @@ SYSTEMD_DIR="${HOST_VPN_SYSTEMD_DIR:-/etc/systemd/system}"
 POLKIT_DIR="${HOST_VPN_POLKIT_DIR:-/usr/share/polkit-1/actions}"
 NM_HOOK_DIR="${HOST_VPN_NM_HOOK_DIR:-/etc/NetworkManager/dispatcher.d}"
 SLEEP_HOOK_DIR="${HOST_VPN_SLEEP_HOOK_DIR:-/usr/lib/systemd/system-sleep}"
+
+SYSTEMD_UNITS=(
+    devinfra-vpn.target
+    devinfra-vpn-killswitch.service
+    devinfra-vpn-killswitch-failclosed.service
+    devinfra-sing-box.service
+    devinfra-vpn-updater.service
+    devinfra-vpn-updater.timer
+    devinfra-vpn-watchdog.service
+    devinfra-vpn-status.service
+)
 
 DRY_RUN=0
 NO_ENABLE=0
@@ -47,7 +61,7 @@ Usage: sudo ./install.sh [OPTIONS]
 Options:
   --dry-run                  Run preflight & print installation plan without modifying system
   --no-enable                Install binaries/units without enabling or starting systemd services
-  --skip-singbox-download    Reuse existing sing-box binary at ${LIB_DIR}/sing-box (offline install)
+  --skip-singbox-download    Reuse SHA256-verified sing-box binary at ${LIB_DIR}/sing-box (offline install)
   --singbox-tarball <path>   Install sing-box from a local .tar.gz file (SHA256 verified)
   --singbox-url <url>        Download sing-box tarball from a custom URL/mirror (SHA256 verified)
   --proxy <url>              Use an HTTP/SOCKS5 proxy for the sing-box download (e.g. socks5h://127.0.0.1:2080)
@@ -66,6 +80,14 @@ while [[ $# -gt 0 ]]; do
         -h|--help)               usage; exit 0 ;;
         *)                       echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
     esac
+done
+
+# Validate path overrides contain no newlines or control characters (safe templating)
+for _p in "$ETC_DIR" "$LIB_DIR" "$BIN_DIR" "$STATE_DIR" "$RUN_DIR" "$LOG_DIR" "$SYSTEMD_DIR" "$POLKIT_DIR" "$NM_HOOK_DIR" "$SLEEP_HOOK_DIR"; do
+    if [[ "$_p" != /* || "$_p" == *$'\n'* || "$_p" == *$'\r'* ]]; then
+        echo "[install] ERROR: Invalid installation path override (must be single-line absolute path)." >&2
+        exit 1
+    fi
 done
 
 # shellcheck source=/dev/null
@@ -91,8 +113,8 @@ fi
 
 ARCH_RAW="$(uname -m)"
 case "$ARCH_RAW" in
-    x86_64|amd64)  ARCH="amd64"; EXPECTED_SHA="$SING_BOX_SHA256_AMD64" ;;
-    aarch64|arm64) ARCH="arm64"; EXPECTED_SHA="$SING_BOX_SHA256_ARM64" ;;
+    x86_64|amd64)  ARCH="amd64"; EXPECTED_SHA="$SING_BOX_SHA256_AMD64"; EXPECTED_BIN_SHA="$SING_BOX_BIN_SHA256_AMD64" ;;
+    aarch64|arm64) ARCH="arm64"; EXPECTED_SHA="$SING_BOX_SHA256_ARM64"; EXPECTED_BIN_SHA="$SING_BOX_BIN_SHA256_ARM64" ;;
     *)
         echo "[install] ERROR: Unsupported Linux architecture '${ARCH_RAW}' (supported: amd64, arm64)." >&2
         exit 1
@@ -113,12 +135,45 @@ echo "[preflight] NotifyAdapter    : ${NOTIFY_BACKEND}"
 if [[ ! -c /dev/net/tun ]]; then
     echo "[preflight] WARNING: /dev/net/tun device not found; kernel TUN module (modprobe tun) is required." >&2
 fi
-if [[ "$FW_BACKEND" == "none" ]]; then
-    echo "[preflight] ERROR: Neither iptables-nft, iptables-legacy, nor nftables found." >&2
-    [[ "$DRY_RUN" -eq 0 ]] && exit 1
+
+# D3 honest preflight guards: reject unsupported nftables-only, missing matching ip6tables*, and non-systemd hosts
+case "$FW_BACKEND" in
+    nftables|nftables-only)
+        echo "[preflight] ERROR: nftables-only backend is not yet supported (planned for Stage 3). Install iptables-nft or iptables-legacy with matching ip6tables*." >&2
+        [[ "$DRY_RUN" -eq 0 ]] && exit 1
+        ;;
+    none)
+        echo "[preflight] ERROR: Neither iptables-nft nor iptables-legacy found." >&2
+        [[ "$DRY_RUN" -eq 0 ]] && exit 1
+        ;;
+    *iptables-nft|*iptables-legacy|*iptables)
+        _expected_ip6=""
+        case "$FW_BACKEND" in
+            *iptables-nft)    _expected_ip6="${FW_BACKEND/iptables-nft/ip6tables-nft}" ;;
+            *iptables-legacy) _expected_ip6="${FW_BACKEND/iptables-legacy/ip6tables-legacy}" ;;
+            *)                _expected_ip6="ip6tables" ;;
+        esac
+        if ! command -v "$_expected_ip6" >/dev/null 2>&1; then
+            echo "[preflight] ERROR: Matching IPv6 firewall tool '${_expected_ip6}' not found for '${FW_BACKEND}' (required for zero-IPv6-leak kill-switch)." >&2
+            [[ "$DRY_RUN" -eq 0 && "$ALLOW_STAGE_NONROOT" -ne 1 ]] && exit 1
+        fi
+        ;;
+    *)
+        echo "[preflight] ERROR: Unsupported firewall backend '${FW_BACKEND}' (Stage 2 supports iptables-nft/iptables-legacy/iptables; nftables planned for Stage 3)." >&2
+        [[ "$DRY_RUN" -eq 0 ]] && exit 1
+        ;;
+esac
+
+if [[ "$INIT_BACKEND" != "systemd" ]]; then
+    if [[ "$DRY_RUN" -eq 0 && "$ALLOW_STAGE_NONROOT" -ne 1 ]]; then
+        echo "[preflight] ERROR: Init backend '${INIT_BACKEND}' is not yet supported (non-systemd templates planned for Stage 3; systemd is currently required)." >&2
+        exit 1
+    elif [[ "$ALLOW_STAGE_NONROOT" -ne 1 ]]; then
+        echo "[preflight] WARNING: Non-systemd init ('${INIT_BACKEND}') is not yet supported until Stage 3." >&2
+    fi
 fi
 
-for cmd in python3 curl ip; do
+for cmd in python3 curl ip sha256sum; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "[preflight] ERROR: Required dependency '${cmd}' not found." >&2
         [[ "$DRY_RUN" -eq 0 ]] && exit 1
@@ -145,30 +200,84 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  - sing-box ${SING_BOX_VERSION} (${ARCH}, sha256=${EXPECTED_SHA:0:12}...) -> ${LIB_DIR}/sing-box"
     echo "  - scripts, adapters & ubuntu_vpn package -> ${LIB_DIR}/ + symlink ${BIN_DIR}/vpn-ctl"
     echo "  - config template    -> ${ETC_DIR}/vpn.env (0600 root:root)"
-    echo "  - Polkit policy      -> ${POLKIT_DIR}/io.devinfra.vpn.policy"
+    echo "  - log isolation      -> ${LOG_DIR}/sing-box.log (0640 root:vpnstatus, no systemd-journal)"
+    echo "  - Polkit policy      -> ${POLKIT_DIR}/io.devinfra.vpn.policy (templated exec.path)"
     echo "  - systemd units      -> ${SYSTEMD_DIR}/devinfra-vpn* (init=${INIT_BACKEND})"
     echo "  - roaming/sleep hooks-> ${NM_HOOK_DIR} & ${SLEEP_HOOK_DIR}"
     exit 0
 fi
 
-# 2. Create unprivileged vpnstatus service user (read-only status dashboard)
+# 2. Create unprivileged vpnstatus service user (strictly isolated: NEVER in systemd-journal!)
 if [[ "$(id -u)" -eq 0 ]]; then
     if ! id -u vpnstatus >/dev/null 2>&1; then
-        useradd -r -s /usr/sbin/nologin -d /nonexistent vpnstatus 2>/dev/null \
-            || adduser -S -D -H -s /sbin/nologin vpnstatus 2>/dev/null || true
+        if ! getent group vpnstatus >/dev/null 2>&1; then
+            if command -v groupadd >/dev/null 2>&1; then
+                groupadd -r vpnstatus
+            elif command -v addgroup >/dev/null 2>&1; then
+                addgroup -S vpnstatus
+            else
+                echo "[install] ERROR: Neither groupadd nor addgroup available to create vpnstatus group." >&2
+                exit 1
+            fi
+        fi
+        if command -v useradd >/dev/null 2>&1; then
+            useradd -r -g vpnstatus -s /usr/sbin/nologin -d /nonexistent vpnstatus
+        elif command -v adduser >/dev/null 2>&1; then
+            adduser -S -D -H -G vpnstatus -s /sbin/nologin vpnstatus
+        else
+            echo "[install] ERROR: Neither useradd nor adduser available to create vpnstatus user." >&2
+            exit 1
+        fi
     fi
-    # ST-G4: grant read-only journal access to vpnstatus if systemd-journal group exists
-    if getent group systemd-journal >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
-        usermod -aG systemd-journal vpnstatus 2>/dev/null || true
+    if ! id -u vpnstatus >/dev/null 2>&1 || ! getent group vpnstatus >/dev/null 2>&1; then
+        echo "[install] ERROR: Failed to verify unprivileged vpnstatus user/group." >&2
+        exit 1
+    fi
+    # D4: actively revoke systemd-journal membership from legacy upgrades (vpnstatus reads sing-box.log only)
+    if id -nG vpnstatus 2>/dev/null | tr ' ' '\n' | grep -qx 'systemd-journal'; then
+        if command -v gpasswd >/dev/null 2>&1; then
+            gpasswd -d vpnstatus systemd-journal
+            echo "[install] Removed vpnstatus from systemd-journal group (D4 log isolation)."
+        else
+            echo "[install] ERROR: gpasswd not found; cannot remove vpnstatus from systemd-journal." >&2
+            exit 1
+        fi
     fi
 fi
 
-# 3. Create FHS directories with least-privilege permissions
+# 3. Create FHS directories with least-privilege permissions (D4: log dir 0750 root:vpnstatus)
 install -d -m 0750 "$ETC_DIR"
-install -d -m 0755 "$LIB_DIR" "$BIN_DIR" "$RUN_DIR" "$LOG_DIR"
+install -d -m 0755 "$LIB_DIR" "$BIN_DIR" "$RUN_DIR"
 install -d -m 0700 "$STATE_DIR"
+if [[ "$(id -u)" -eq 0 ]]; then
+    install -d -o root -g vpnstatus -m 0750 "$LOG_DIR"
+else
+    install -d -m 0750 "$LOG_DIR"
+fi
 
-# 3b. Pre-upgrade backup of LIB_DIR and STATE_DIR state files with automatic rollback on failure (W4.1)
+# Pre-create sing-box.log (0640 root:vpnstatus, refuse symlink)
+SINGBOX_LOG="${LOG_DIR}/sing-box.log"
+if [[ -L "$SINGBOX_LOG" ]]; then
+    echo "[install] ERROR: Refusing symlink at ${SINGBOX_LOG}." >&2
+    exit 1
+fi
+python3 -E -s -c '
+import os, sys
+p = sys.argv[1]
+flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(p, flags, 0o640)
+try:
+    os.fchmod(fd, 0o640)
+finally:
+    os.close(fd)
+' "$SINGBOX_LOG"
+if [[ "$(id -u)" -eq 0 ]]; then
+    chown root:vpnstatus "$SINGBOX_LOG"
+fi
+chmod 0640 "$SINGBOX_LOG"
+
+# 3b. Unified EXIT cleanup & full upgrade backup/rollback (OPS-09)
+SINGBOX_TMPDIR=""
 UPGRADE_BACKUP_DIR=""
 UPGRADE_COMMITTED=0
 STATE_BACKUP_FILES=(
@@ -183,76 +292,175 @@ STATE_BACKUP_FILES=(
     hwid
     nodes.uris.txt
 )
+ETC_BACKUP_FILES=(
+    vpn.env
+    subscriptions.conf
+    vpn.env.example
+    config.json.example
+    subscriptions.conf.example
+)
+BIN_BACKUP_FILES=(
+    vpn-ctl
+    vpn-diag
+)
+
+_backup_one_file() {
+    local src="$1"
+    local dst_rel="$2"
+    if [[ -e "$src" || -L "$src" ]]; then
+        local dst="${UPGRADE_BACKUP_DIR}/files/${dst_rel}"
+        mkdir -p "$(dirname "$dst")"
+        cp -a "$src" "$dst"
+        printf 'EX|%s|%s\n' "$src" "$dst_rel" >> "${UPGRADE_BACKUP_DIR}/manifest"
+    else
+        printf 'NEW|%s|%s\n' "$src" "$dst_rel" >> "${UPGRADE_BACKUP_DIR}/manifest"
+    fi
+}
 
 cleanup_or_rollback_upgrade() {
     local exit_rc=$?
+    if [[ -n "${SINGBOX_TMPDIR:-}" && -d "$SINGBOX_TMPDIR" ]]; then
+        rm -rf "$SINGBOX_TMPDIR" 2>/dev/null || true
+    fi
     if [[ -n "${UPGRADE_BACKUP_DIR:-}" && -d "$UPGRADE_BACKUP_DIR" ]]; then
         if [[ "$UPGRADE_COMMITTED" -ne 1 ]]; then
-            echo "[install] ERROR: Upgrade failed (rc=${exit_rc}) — executing automatic rollback of ${LIB_DIR} and ${STATE_DIR}..." >&2
+            echo "[install] ERROR: Upgrade failed (rc=${exit_rc}) — executing automatic rollback..." >&2
             if [[ -d "${UPGRADE_BACKUP_DIR}/lib" ]]; then
                 find "$LIB_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
                 cp -a "${UPGRADE_BACKUP_DIR}/lib/." "${LIB_DIR}/" 2>/dev/null || true
             fi
-            if [[ -d "${UPGRADE_BACKUP_DIR}/state" ]]; then
-                local sf
-                for sf in "${STATE_BACKUP_FILES[@]}"; do
-                    if [[ -e "${UPGRADE_BACKUP_DIR}/state/${sf}" ]]; then
-                        cp -a "${UPGRADE_BACKUP_DIR}/state/${sf}" "${STATE_DIR}/${sf}" 2>/dev/null || true
+            if [[ -f "${UPGRADE_BACKUP_DIR}/manifest" ]]; then
+                local kind target rel
+                while IFS='|' read -r kind target rel; do
+                    [[ -n "$kind" && -n "$target" ]] || continue
+                    if [[ "$kind" == "EX" && ( -e "${UPGRADE_BACKUP_DIR}/files/${rel}" || -L "${UPGRADE_BACKUP_DIR}/files/${rel}" ) ]]; then
+                        rm -rf "$target" 2>/dev/null || true
+                        mkdir -p "$(dirname "$target")" 2>/dev/null || true
+                        cp -a "${UPGRADE_BACKUP_DIR}/files/${rel}" "$target" 2>/dev/null || true
+                    elif [[ "$kind" == "NEW" ]]; then
+                        rm -f "$target" 2>/dev/null || true
                     fi
-                done
+                done < "${UPGRADE_BACKUP_DIR}/manifest"
             fi
-            echo "[install] Rollback complete: previous library and state files restored." >&2
+            echo "[install] Rollback complete: previous library, state, env, bins, hooks, Polkit, and units restored." >&2
         fi
         rm -rf "$UPGRADE_BACKUP_DIR" 2>/dev/null || true
     fi
     return "$exit_rc"
 }
 
-if [[ -f "${LIB_DIR}/vpn-ctl.sh" || -f "${LIB_DIR}/sing-box" || -f "${STATE_DIR}/config.active.json" ]]; then
+trap cleanup_or_rollback_upgrade EXIT
+
+_NEED_BACKUP=0
+if [[ -f "${LIB_DIR}/vpn-ctl.sh" || -f "${LIB_DIR}/sing-box" || -f "${STATE_DIR}/config.active.json" || -f "${ETC_DIR}/vpn.env" || -f "${POLKIT_DIR}/io.devinfra.vpn.policy" ]]; then
+    _NEED_BACKUP=1
+fi
+for _u in "${SYSTEMD_UNITS[@]}"; do
+    [[ -e "${SYSTEMD_DIR}/${_u}" ]] && _NEED_BACKUP=1
+done
+
+if [[ "$_NEED_BACKUP" -eq 1 ]]; then
     UPGRADE_BACKUP_DIR="$(mktemp -d "${STATE_DIR}/.upgrade-backup.XXXXXX")"
     chmod 0700 "$UPGRADE_BACKUP_DIR"
-    mkdir -p "${UPGRADE_BACKUP_DIR}/lib" "${UPGRADE_BACKUP_DIR}/state"
+    mkdir -p "${UPGRADE_BACKUP_DIR}/lib" "${UPGRADE_BACKUP_DIR}/files"
+    : > "${UPGRADE_BACKUP_DIR}/manifest"
+
+    # Never swallow backup copy errors: fail before modifying the system!
     cp -al "${LIB_DIR}/." "${UPGRADE_BACKUP_DIR}/lib/" 2>/dev/null \
-        || cp -a "${LIB_DIR}/." "${UPGRADE_BACKUP_DIR}/lib/" 2>/dev/null || true
+        || cp -a "${LIB_DIR}/." "${UPGRADE_BACKUP_DIR}/lib/"
+
     for _sf in "${STATE_BACKUP_FILES[@]}"; do
-        if [[ -e "${STATE_DIR}/${_sf}" ]]; then
-            cp -a "${STATE_DIR}/${_sf}" "${UPGRADE_BACKUP_DIR}/state/${_sf}" 2>/dev/null || true
-        fi
+        _backup_one_file "${STATE_DIR}/${_sf}" "state/${_sf}"
     done
-    trap cleanup_or_rollback_upgrade EXIT
+    for _ef in "${ETC_BACKUP_FILES[@]}"; do
+        _backup_one_file "${ETC_DIR}/${_ef}" "etc/${_ef}"
+    done
+    for _bf in "${BIN_BACKUP_FILES[@]}"; do
+        _backup_one_file "${BIN_DIR}/${_bf}" "bin/${_bf}"
+    done
+    _backup_one_file "${POLKIT_DIR}/io.devinfra.vpn.policy" "polkit/io.devinfra.vpn.policy"
+    _backup_one_file "${NM_HOOK_DIR}/90-devinfra-vpn" "hooks/90-devinfra-vpn"
+    _backup_one_file "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep" "hooks/devinfra-vpn-sleep"
+    for _u in "${SYSTEMD_UNITS[@]}"; do
+        _backup_one_file "${SYSTEMD_DIR}/${_u}" "systemd/${_u}"
+    done
 fi
 
-# 4. Install pinned sing-box 1.12.8 with mandatory SHA256 verification
+# Helper: atomic XML/path-templated file installation via Python literal replacement (no sed injection)
+install_templated_file() {
+    local src="$1"
+    local dst="$2"
+    local mode="$3"
+    local xml_escape="${4:-0}"
+    if [[ ! -d "$(dirname "$dst")" ]]; then
+        return 0
+    fi
+    local tmp_dst
+    tmp_dst="$(mktemp "$(dirname "$dst")/.$(basename "$dst").tmp.XXXXXX")"
+    python3 -E -s - "$src" "$tmp_dst" "$xml_escape" \
+        "$LIB_DIR" "$BIN_DIR" "$ETC_DIR" "$STATE_DIR" "$RUN_DIR" "$LOG_DIR" <<'PY'
+import sys
+from xml.sax.saxutils import escape as xml_escape_fn
+
+src, dst, do_xml, lib_dir, bin_dir, etc_dir, state_dir, run_dir, log_dir = sys.argv[1:10]
+with open(src, "r", encoding="utf-8") as f:
+    text = f.read()
+
+replacements = [
+    ("/usr/local/lib/devinfra-vpn", lib_dir),
+    ("/usr/local/bin", bin_dir),
+    ("/etc/devinfra-vpn", etc_dir),
+    ("/var/lib/devinfra-vpn", state_dir),
+    ("/run/devinfra-vpn", run_dir),
+    ("/var/log/devinfra-vpn", log_dir),
+]
+for old, new in replacements:
+    rep = xml_escape_fn(new, {'"': "&quot;", "'": "&apos;"}) if do_xml == "1" else new
+    text = text.replace(old, rep)
+
+with open(dst, "w", encoding="utf-8", newline="\n") as f:
+    f.write(text)
+PY
+    chmod "$mode" "$tmp_dst"
+    if [[ "$(id -u)" -eq 0 ]]; then
+        chown root:root "$tmp_dst"
+    fi
+    mv -f "$tmp_dst" "$dst"
+}
+
+# 4. Install pinned sing-box 1.12.8 with mandatory SHA256 verification BEFORE execution (OPS-09)
 verify_existing_singbox_binary() {
     local bin="$1"
-    [[ -x "$bin" ]] || return 1
-    "$bin" version 2>/dev/null | grep -q "${SING_BOX_VERSION}" || return 1
+    [[ -f "$bin" && ! -L "$bin" && -x "$bin" ]] || return 1
+
+    if [[ -z "$EXPECTED_BIN_SHA" ]]; then
+        echo "[install] WARNING: No pinned extracted sing-box binary SHA256 for linux/${ARCH}; refusing to execute unverified ${bin}." >&2
+        return 1
+    fi
+
+    # Verify SHA256 strictly BEFORE executing the binary!
     local actual_sha=""
     actual_sha="$(sha256sum "$bin" 2>/dev/null | awk '{print $1}')"
-    [[ -n "$actual_sha" ]] || return 1
-
-    local expected_bin_sha=""
-    if [[ "$ARCH" == "amd64" ]]; then
-        expected_bin_sha="$SING_BOX_BIN_SHA256_AMD64"
-    elif [[ -r "${LIB_DIR}/.sing-box.sha256" ]]; then
-        expected_bin_sha="$(awk '{print $1}' "${LIB_DIR}/.sing-box.sha256" 2>/dev/null || true)"
+    if [[ -z "$actual_sha" || "$actual_sha" != "$EXPECTED_BIN_SHA" ]]; then
+        return 1
     fi
-    [[ -n "$expected_bin_sha" && "$actual_sha" == "$expected_bin_sha" ]] || return 1
-    printf '%s  %s\n' "$actual_sha" "$bin" > "${LIB_DIR}/.sing-box.sha256" 2>/dev/null || true
-    chmod 0644 "${LIB_DIR}/.sing-box.sha256" 2>/dev/null || true
+
+    "$bin" version 2>/dev/null | grep -q "${SING_BOX_VERSION}" || return 1
+    printf '%s  %s\n' "$actual_sha" "$bin" > "${LIB_DIR}/.sing-box.sha256"
+    chmod 0644 "${LIB_DIR}/.sing-box.sha256"
     echo "[install] Verified existing sing-box ${SING_BOX_VERSION} SHA256 (${actual_sha:0:12}...) at ${bin}"
     return 0
 }
 
 install_singbox() {
     local target="${LIB_DIR}/sing-box"
-    if [[ -z "$SINGBOX_TARBALL" && -x "$target" ]]; then
+    if [[ -z "$SINGBOX_TARBALL" && -e "$target" ]]; then
         if verify_existing_singbox_binary "$target"; then
             return 0
         fi
         if [[ "$SKIP_SINGBOX_DOWNLOAD" -eq 1 ]]; then
-            echo "[install] Reusing existing sing-box binary at ${target} (--skip-singbox-download)"
-            return 0
+            echo "[install] ERROR: --skip-singbox-download specified, but existing ${target} failed SHA256 verification." >&2
+            return 1
         fi
         echo "[install] WARNING: Existing ${target} failed SHA256 verification; reinstalling clean sing-box ${SING_BOX_VERSION}..." >&2
     elif [[ "$SKIP_SINGBOX_DOWNLOAD" -eq 1 ]]; then
@@ -260,12 +468,10 @@ install_singbox() {
         return 1
     fi
 
-    local tmpdir
-    tmpdir="$(mktemp -d)"
-    trap 'rm -rf "${tmpdir:-}"' RETURN
+    SINGBOX_TMPDIR="$(mktemp -d)"
 
     local tarball="sing-box-${SING_BOX_VERSION}-linux-${ARCH}.tar.gz"
-    local archive_path="${tmpdir}/${tarball}"
+    local archive_path="${SINGBOX_TMPDIR}/${tarball}"
     local default_url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${tarball}"
     local url="${SINGBOX_URL:-$default_url}"
 
@@ -325,11 +531,15 @@ install_singbox() {
     echo "[install] Verifying SHA256 checksum..."
     echo "${EXPECTED_SHA}  ${archive_path}" | sha256sum -c -
 
-    tar -xzf "$archive_path" -C "$tmpdir"
-    install -m 0755 "${OWNER_ARGS[@]}" "${tmpdir}/sing-box-${SING_BOX_VERSION}-linux-${ARCH}/sing-box" "$target"
-    sha256sum "$target" > "${LIB_DIR}/.sing-box.sha256" 2>/dev/null || true
-    chmod 0644 "${LIB_DIR}/.sing-box.sha256" 2>/dev/null || true
+    tar -xzf "$archive_path" -C "$SINGBOX_TMPDIR"
+    local extracted="${SINGBOX_TMPDIR}/sing-box-${SING_BOX_VERSION}-linux-${ARCH}/sing-box"
+    install -m 0755 "${OWNER_ARGS[@]}" "$extracted" "$target"
+    sha256sum "$target" > "${LIB_DIR}/.sing-box.sha256"
+    chmod 0644 "${LIB_DIR}/.sing-box.sha256"
     "$target" version
+
+    rm -rf "$SINGBOX_TMPDIR"
+    SINGBOX_TMPDIR=""
 }
 
 install_singbox
@@ -387,10 +597,10 @@ else
     echo "[install] Preserved existing ${ETC_DIR}/vpn.env (enforced 0600 root:root)."
 fi
 
-# 7. Install Polkit policy for password-protected pkexec emergency bypass (D3)
+# 7. Install Polkit policy with atomically templated exec.path (V3-NEW-23)
 if [[ -d "$(dirname "$POLKIT_DIR")" ]]; then
     install -d -m 0755 "$POLKIT_DIR"
-    install -m 0644 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/polkit/io.devinfra.vpn.policy" "${POLKIT_DIR}/io.devinfra.vpn.policy"
+    install_templated_file "${SCRIPT_DIR}/polkit/io.devinfra.vpn.policy" "${POLKIT_DIR}/io.devinfra.vpn.policy" 0644 1
 fi
 
 # 8. Install roaming & sleep hooks
@@ -408,6 +618,7 @@ HOST_VPN_ETC_DIR="$ETC_DIR" \
 HOST_VPN_LIB_DIR="$LIB_DIR" \
 HOST_VPN_STATE_DIR="$STATE_DIR" \
 HOST_VPN_RUN_DIR="$RUN_DIR" \
+HOST_VPN_LOG_DIR="$LOG_DIR" \
     "${LIB_DIR}/vpn-ctl.sh" sync-config
 
 if "${LIB_DIR}/sing-box" check -h >/dev/null 2>&1; then
@@ -424,21 +635,15 @@ if [[ "${VPN_INSTALL_VERIFY_INIT:-0}" == "1" ]] || [[ "$(id -u)" -eq 0 && "$NO_E
     HOST_VPN_LIB_DIR="$LIB_DIR" \
     HOST_VPN_STATE_DIR="$STATE_DIR" \
     HOST_VPN_RUN_DIR="$RUN_DIR" \
+    HOST_VPN_LOG_DIR="$LOG_DIR" \
     SING_BOX_BIN="${LIB_DIR}/sing-box" \
         "${LIB_DIR}/vpn-ctl.sh" init
 fi
 
-# 10. Install & optionally enable systemd units
+# 10. Install (with atomically templated FHS paths) & optionally enable systemd units (OPS-15)
 if [[ "$INIT_BACKEND" == "systemd" && -d "$SYSTEMD_DIR" ]]; then
-    for unit in \
-        devinfra-vpn.target \
-        devinfra-vpn-killswitch.service \
-        devinfra-sing-box.service \
-        devinfra-vpn-updater.service \
-        devinfra-vpn-updater.timer \
-        devinfra-vpn-watchdog.service \
-        devinfra-vpn-status.service; do
-        install -m 0644 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/systemd/${unit}" "${SYSTEMD_DIR}/${unit}"
+    for unit in "${SYSTEMD_UNITS[@]}"; do
+        install_templated_file "${SCRIPT_DIR}/systemd/${unit}" "${SYSTEMD_DIR}/${unit}" 0644 0
     done
     systemctl daemon-reload
     if [[ "$NO_ENABLE" -eq 0 ]]; then
@@ -446,7 +651,7 @@ if [[ "$INIT_BACKEND" == "systemd" && -d "$SYSTEMD_DIR" ]]; then
         echo "[install] Enabled systemd autostart (devinfra-vpn.target + Before=network-pre.target kill-switch)."
     fi
 else
-    echo "[install] Non-systemd init (${INIT_BACKEND}) detected; systemd unit templates left in ${SCRIPT_DIR}/systemd/."
+    echo "[install] Staging/non-systemd mode (${INIT_BACKEND}); systemd unit templates left in ${SCRIPT_DIR}/systemd/."
 fi
 
 UPGRADE_COMMITTED=1

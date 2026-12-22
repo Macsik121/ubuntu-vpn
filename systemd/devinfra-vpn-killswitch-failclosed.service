@@ -1,0 +1,11 @@
+[Unit]
+Description=devinfra-vpn — Emergency Fail-Closed Kill-Switch Fallback
+DefaultDependencies=no
+Before=network-pre.target ufw.service systemd-resolved.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Emergency host-safe lockdown using dedicated DEVINFRA_* chains only (never flushes host OUTPUT).
+ExecStart=/bin/sh -c 'IPT4=""; for b in iptables-nft iptables-legacy iptables; do command -v "$b" >/dev/null 2>&1 && { IPT4="$b"; break; }; done; if [ -n "$IPT4" ]; then "$IPT4" -w 5 -t filter -N DEVINFRA_OUT 2>/dev/null || true; "$IPT4" -w 5 -t filter -F DEVINFRA_OUT; "$IPT4" -w 5 -t filter -A DEVINFRA_OUT -o lo -j ACCEPT; "$IPT4" -w 5 -t filter -A DEVINFRA_OUT -p udp --sport 68 --dport 67 -j ACCEPT; "$IPT4" -w 5 -t filter -A DEVINFRA_OUT -j REJECT --reject-with icmp-admin-prohibited; "$IPT4" -w 5 -t filter -I OUTPUT 1 -j DEVINFRA_OUT; fi; IPT6=""; case "$IPT4" in *iptables-nft) IPT6="${IPT4%%iptables-nft}ip6tables-nft" ;; *iptables-legacy) IPT6="${IPT4%%iptables-legacy}ip6tables-legacy" ;; *) IPT6="ip6tables" ;; esac; if command -v "$IPT6" >/dev/null 2>&1; then "$IPT6" -w 5 -t filter -N DEVINFRA_OUT6 2>/dev/null || true; "$IPT6" -w 5 -t filter -F DEVINFRA_OUT6; "$IPT6" -w 5 -t filter -A DEVINFRA_OUT6 -o lo -j ACCEPT; for t in 133 134 135 136; do "$IPT6" -w 5 -t filter -A DEVINFRA_OUT6 -p ipv6-icmp --icmpv6-type "$t" -j ACCEPT; done; "$IPT6" -w 5 -t filter -A DEVINFRA_OUT6 -p udp --sport 546 --dport 547 -j ACCEPT; "$IPT6" -w 5 -t filter -A DEVINFRA_OUT6 -j REJECT --reject-with icmp6-adm-prohibited; "$IPT6" -w 5 -t filter -I OUTPUT 1 -j DEVINFRA_OUT6; fi; mkdir -p /run/devinfra-vpn && printf "KILLSWITCH_ERROR\\n" > /run/devinfra-vpn/state && chmod 644 /run/devinfra-vpn/state'

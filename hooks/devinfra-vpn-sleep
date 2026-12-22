@@ -1,24 +1,163 @@
 #!/usr/bin/env bash
 # systemd-sleep hook (/usr/lib/systemd/system-sleep/devinfra-vpn-sleep)
 # Cleanly recovers sing-box sockets, fwmark 0xff, DEVINFRA_* chains, and DNS after suspend/hibernate resume
-# while strictly preserving the user's pinned selected_node.
+# while strictly preserving the user's pinned selected_node and gating NTP on verified live kill-switch.
 set -euo pipefail
+
+export HOST_VPN_SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}"
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+if [[ ! -r "${LIB_DIR}/adapters.sh" && -r "${SCRIPT_DIR}/../lib/adapters.sh" ]]; then
+    LIB_DIR="$(cd "${SCRIPT_DIR}/../lib" && pwd)"
+fi
+
+log_err() {
+    local msg="$*"
+    printf '[devinfra-vpn-sleep] %s\n' "$msg" >&2
+    if command -v logger >/dev/null 2>&1; then
+        logger -t devinfra-vpn -p daemon.err "[sleep-hook] ${msg}" || true
+    fi
+}
+
+if [[ -r "${LIB_DIR}/adapters.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${LIB_DIR}/adapters.sh"
+    sanitize_proxy_env
+    load_host_vpn_env "${HOST_VPN_ENV_FILE:-${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}/vpn.env}" \
+        || log_err "Warning: failed to load vpn.env safely; continuing with existing env."
+fi
 
 PHASE="${1:-}"
 RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
 VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
+CLASH_PORT="${VPN_CLASH_PORT:-9090}"
+CLASH_API_URL="${CLASH_API_URL:-http://127.0.0.1:${CLASH_PORT}}"
+
+read_mode() {
+    if [[ -r "${RUN_VPN_DIR}/mode" ]]; then
+        tr -d '\r\n' < "${RUN_VPN_DIR}/mode"
+    else
+        printf '%s' "${VPN_FAIL_MODE:-strict}"
+    fi
+}
+
+read_state() {
+    if [[ -r "${RUN_VPN_DIR}/state" ]]; then
+        tr -d '\r\n' < "${RUN_VPN_DIR}/state"
+    else
+        printf 'UNKNOWN'
+    fi
+}
+
+_first_unconditional_jump() {
+    local bin="$1" table="$2" chain="$3" target="$4"
+    "$bin" -w 5 -t "$table" -S "$chain" 2>/dev/null \
+        | awk -v ch="$chain" '$1 == "-A" && $2 == ch { print; exit }' \
+        | grep -qx -- "-A ${chain} -j ${target}"
+}
+
+verify_live_killswitch() {
+    local st
+    st="$(read_state)"
+    [[ "$st" != "KILLSWITCH_ERROR" ]] || return 1
+
+    local ipt4="" ipt6="" cand
+    if [[ -n "${VPN_IPTABLES_BIN:-}" ]]; then
+        ipt4="$VPN_IPTABLES_BIN"
+    else
+        for cand in iptables-nft iptables-legacy iptables; do
+            command -v "$cand" >/dev/null 2>&1 && { ipt4="$cand"; break; }
+        done
+    fi
+    [[ -n "$ipt4" ]] && command -v "$ipt4" >/dev/null 2>&1 || return 1
+
+    if [[ -n "${VPN_IP6TABLES_BIN:-}" ]]; then
+        ipt6="$VPN_IP6TABLES_BIN"
+    else
+        case "$ipt4" in
+            *iptables-nft)    ipt6="${ipt4/iptables-nft/ip6tables-nft}" ;;
+            *iptables-legacy) ipt6="${ipt4/iptables-legacy/ip6tables-legacy}" ;;
+            *)                ipt6="ip6tables" ;;
+        esac
+    fi
+
+    _first_unconditional_jump "$ipt4" filter OUTPUT DEVINFRA_OUT || return 1
+    if command -v "$ipt6" >/dev/null 2>&1; then
+        _first_unconditional_jump "$ipt6" filter OUTPUT DEVINFRA_OUT6 || return 1
+    fi
+    return 0
+}
+
+flush_resume_connections() {
+    [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] || return 0
+    if command -v conntrack >/dev/null 2>&1; then
+        conntrack -F >/dev/null 2>&1 || log_err "Warning: conntrack -F failed on resume"
+    fi
+    local secret_file="${RUN_VPN_DIR}/clash_secret"
+    if [[ -r "$secret_file" && ! -L "$secret_file" ]] && command -v curl >/dev/null 2>&1; then
+        local secret
+        secret="$(tr -d '[:space:]' < "$secret_file")"
+        if [[ -n "$secret" ]]; then
+            printf 'Authorization: Bearer %s\n' "$secret" | curl -fsS --max-time 2 -X DELETE \
+                -H @- "${CLASH_API_URL}/connections" >/dev/null 2>&1 \
+                || log_err "Warning: Clash connection flush failed on resume"
+        fi
+    fi
+}
 
 if [[ "$PHASE" == "post" ]]; then
-    if [[ -r "${RUN_VPN_DIR}/mode" ]]; then
-        MODE="$(tr -d '\r\n' < "${RUN_VPN_DIR}/mode")"
-        [[ "$MODE" == "direct" ]] && exit 0
+    MODE="$(read_mode)"
+    [[ "$MODE" == "direct" ]] && exit 0
+
+    if [[ ! -x "$VPN_CTL_BIN" ]]; then
+        log_err "ERROR: vpn-ctl binary not executable at ${VPN_CTL_BIN}"
+        exit 1
     fi
-    if [[ -x "$VPN_CTL_BIN" ]]; then
-        VPN_CTL_LOCK_TIMEOUT="${VPN_CTL_LOCK_TIMEOUT:-15}" "$VPN_CTL_BIN" restart >/dev/null 2>&1 || true
+
+    mkdir -p "$RUN_VPN_DIR" 2>/dev/null || true
+    LOCK_FILE="${RUN_VPN_DIR}/hook-sleep.lock"
+    PENDING_FILE="${RUN_VPN_DIR}/hook-sleep.pending"
+
+    # Coalesce rapid suspend/resume notifications
+    if command -v flock >/dev/null 2>&1; then
+        exec 8>>"$LOCK_FILE"
+        if ! flock -n 8; then
+            : > "$PENDING_FILE" 2>/dev/null || true
+            exit 0
+        fi
     fi
-    # Kick systemd-timesyncd non-blockingly after resume so VirtualBox/VM clock drift
-    # does not linger in long NTP backoff and break REALITY / TLS handshakes.
-    if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] && command -v systemctl >/dev/null 2>&1; then
-        systemctl --no-block try-restart systemd-timesyncd.service >/dev/null 2>&1 || true
-    fi
+
+    rc=0
+    while true; do
+        rm -f "$PENDING_FILE" 2>/dev/null || true
+        MODE="$(read_mode)"
+        [[ "$MODE" == "direct" ]] && break
+
+        flush_resume_connections
+
+        restart_rc=0
+        # Invoke cmd_restart while guarding against TOCTOU direct mode (vpn-ctl re-checks under ctl.lock)
+        VPN_CTL_LOCK_TIMEOUT="${VPN_CTL_LOCK_TIMEOUT:-15}" HOST_VPN_SINGBOX_UNIT="$HOST_VPN_SINGBOX_UNIT" "$VPN_CTL_BIN" restart || restart_rc=$?
+        if [[ "$restart_rc" -ne 0 ]]; then
+            rc="$restart_rc"
+            log_err "ERROR: vpn-ctl restart failed (rc=${restart_rc}) after resume"
+        fi
+
+        # Gate systemd-timesyncd try-restart strictly on verified live kill-switch (prevents NTP leak!)
+        MODE_AFTER="$(read_mode)"
+        if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" && "$restart_rc" -eq 0 && "$MODE_AFTER" == "strict" ]] \
+            && command -v systemctl >/dev/null 2>&1; then
+            if verify_live_killswitch; then
+                systemctl --no-block try-restart systemd-timesyncd.service \
+                    || log_err "Warning: failed to trigger systemd-timesyncd.service try-restart"
+            else
+                log_err "Skipping systemd-timesyncd try-restart: live kill-switch not verified after resume."
+            fi
+        fi
+
+        [[ -f "$PENDING_FILE" ]] || break
+    done
+    exit "$rc"
 fi

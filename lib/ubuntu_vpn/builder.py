@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,10 +14,12 @@ from ubuntu_vpn.config import (
     DEFAULT_FWMARK,
     DEFAULT_TUN_ADDRESS,
     DEFAULT_TUN_IFACE,
+    DEFAULT_TUN_IPV6_ADDRESS,
     DEFAULT_TUN_STACK,
     ETC_DIR,
     LAN_EXCLUDE_CIDRS,
     LOOPBACK_EXCLUDE_CIDRS,
+    METADATA_BLOCK_CIDRS,
     RUN_VPN_DIR,
     SINGBOX_UNIT,
     SING_BOX_BIN,
@@ -27,6 +30,9 @@ from ubuntu_vpn.config import (
     compute_route_exclude_addresses,
     ensure_clash_secret,
     file_sha256,
+    get_doh_servers,
+    get_ipv6_mode,
+    get_probe_urls,
     inspect_host_interfaces,
     is_truthy,
     log,
@@ -35,12 +41,42 @@ from ubuntu_vpn.config import (
     read_text_file,
     resolve_agent_policy,
     safe_port,
+    subtract_cidrs,
     tun_cidr_overlaps,
     write_secure_json,
 )
 from ubuntu_vpn.catalog import materialize_node_with_detours
 from ubuntu_vpn.parsers.uris import _node_to_singbox_wireguard_endpoint
 from ubuntu_vpn.sources import load_configured_sources
+
+def _build_doh_servers(doh_servers: Optional[Tuple[str, ...]] = None) -> List[Dict[str, Any]]:
+    srvs = doh_servers if doh_servers else get_doh_servers()
+    out: List[Dict[str, Any]] = []
+    for idx, addr in enumerate(srvs[:2]):
+        suffix = "" if idx == 0 else f"-{idx + 1}"
+        out.append(
+            {
+                "tag": f"dns-remote{suffix}",
+                "type": "https",
+                "server": addr,
+                "server_port": 443,
+                "path": "/dns-query",
+                "detour": "proxy-select",
+            }
+        )
+    for idx, addr in enumerate(srvs[:2]):
+        suffix = "" if idx == 0 else f"-{idx + 1}"
+        out.append(
+            {
+                "tag": f"dns-direct{suffix}",
+                "type": "https",
+                "server": addr,
+                "server_port": 443,
+                "path": "/dns-query",
+            }
+        )
+    return out
+
 
 def build_singbox_config(
     nodes: List[Dict[str, Any]],
@@ -61,15 +97,21 @@ def build_singbox_config(
     allow_domains: str = "",
     extra_exact_domains: Optional[List[str]] = None,
     default_node: str = "auto-proxy",
+    allow_lan: bool = True,
+    ipv6_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build native Linux host sing-box 1.12 configuration preserving all D2-D5 invariants."""
+    """Build native Linux host sing-box 1.12 configuration preserving all D2-D6 invariants."""
     if not nodes:
         raise ValueError("Cannot build sing-box config with zero valid proxy nodes")
 
-    safe_mtu = max(1200, min(1500, int(mtu)))
+    safe_mtu = max(1200, min(1420, int(mtu)))
     safe_stack = (tun_stack or DEFAULT_TUN_STACK).strip().lower()
     if safe_stack not in VALID_TUN_STACKS:
         safe_stack = DEFAULT_TUN_STACK
+    eff_ipv6_mode = (ipv6_mode or get_ipv6_mode()).strip().lower()
+    if eff_ipv6_mode not in {"block", "tunnel"}:
+        eff_ipv6_mode = "block"
+    probe_url = get_probe_urls()[0]
 
     # Copy node dicts, strip internal catalog keys, and materialize any Xray dialerProxy
     # detour chains outside proxy-select / auto-proxy before sing-box serialization.
@@ -116,7 +158,7 @@ def build_singbox_config(
             "type": "urltest",
             "tag": "auto-proxy",
             "outbounds": node_tags,
-            "url": "https://www.gstatic.com/generate_204",
+            "url": probe_url,
             "interval": "10m",
             "tolerance": 200,
             "idle_timeout": "30m",
@@ -137,22 +179,25 @@ def build_singbox_config(
 
     inbounds: List[Dict[str, Any]] = []
     if not proxy_only:
+        tun_addrs = [tun_address]
+        if eff_ipv6_mode == "tunnel":
+            tun_addrs.append(DEFAULT_TUN_IPV6_ADDRESS)
         tun_inbound: Dict[str, Any] = {
             "type": "tun",
             "tag": "tun-in",
             "interface_name": tun_iface or DEFAULT_TUN_IFACE,
-            "address": [tun_address],
+            "address": tun_addrs,
             "mtu": safe_mtu,
             "auto_route": True,
             "strict_route": True,
             "stack": safe_stack,
-            "sniff": True,
         }
-        excludes = (
+        raw_excludes = (
             list(route_exclude_address)
             if route_exclude_address is not None
-            else list(LOOPBACK_EXCLUDE_CIDRS) + list(LAN_EXCLUDE_CIDRS)
+            else (list(LOOPBACK_EXCLUDE_CIDRS) + (list(LAN_EXCLUDE_CIDRS) if allow_lan else []))
         )
+        excludes = subtract_cidrs(raw_excludes, METADATA_BLOCK_CIDRS)
         if excludes:
             tun_inbound["route_exclude_address"] = excludes
         inbounds.append(tun_inbound)
@@ -163,7 +208,6 @@ def build_singbox_config(
             "tag": "mixed-in",
             "listen": "127.0.0.1",
             "listen_port": safe_port(str(mixed_port), 2080),
-            "sniff": True,
         }
     )
     inbounds.append(
@@ -175,31 +219,26 @@ def build_singbox_config(
         }
     )
 
+    route_rules: List[Dict[str, Any]] = [
+        {"action": "sniff"},
+        {"inbound": "dns-in", "action": "hijack-dns"},
+        {"protocol": "dns", "action": "hijack-dns"},
+        {"ip_cidr": list(METADATA_BLOCK_CIDRS), "action": "reject"},
+    ]
+    if eff_ipv6_mode == "block":
+        route_rules.append({"ip_version": 6, "action": "reject"})
+    if allow_lan:
+        route_rules.append({"ip_is_private": True, "outbound": "direct"})
+
     cfg: Dict[str, Any] = {
         "log": {
             "level": "info",
             "timestamp": True,
         },
         "dns": {
-            "servers": [
-                {
-                    "tag": "dns-remote",
-                    "type": "https",
-                    "server": "1.1.1.1",
-                    "server_port": 443,
-                    "path": "/dns-query",
-                    "detour": "proxy-select",
-                },
-                {
-                    "tag": "dns-direct",
-                    "type": "https",
-                    "server": "1.1.1.1",
-                    "server_port": 443,
-                    "path": "/dns-query",
-                },
-            ],
+            "servers": _build_doh_servers(),
             "final": "dns-remote",
-            "strategy": "ipv4_only",
+            "strategy": "ipv4_only" if eff_ipv6_mode == "block" else "prefer_ipv4",
         },
         "inbounds": inbounds,
         "outbounds": outbounds,
@@ -207,20 +246,7 @@ def build_singbox_config(
             "auto_detect_interface": True,
             "default_mark": DEFAULT_FWMARK,
             "default_domain_resolver": "dns-direct",
-            "rules": [
-                {
-                    "inbound": "dns-in",
-                    "action": "hijack-dns",
-                },
-                {
-                    "protocol": "dns",
-                    "action": "hijack-dns",
-                },
-                {
-                    "ip_is_private": True,
-                    "outbound": "direct",
-                },
-            ],
+            "rules": route_rules,
             "final": "proxy-select",
         },
         "experimental": {
@@ -244,36 +270,57 @@ def build_singbox_config(
         custom_domains_raw=allow_domains,
         extra_exact_domains=extra_exact_domains,
     )
-    apply_agent_policy_rules(cfg, policy_info)
+    apply_agent_policy_rules(cfg, policy_info, allow_lan=allow_lan, ipv6_mode=eff_ipv6_mode)
     return cfg
 
 
-def build_sfa_export_config(host_cfg: Dict[str, Any]) -> Dict[str, Any]:
+def build_sfa_export_config(
+    host_cfg: Dict[str, Any],
+    ipv6_mode: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Produce an Android sing-box (SFA) compatible copy from a generated host config:
     removes Linux-only fwmark/dns-in/clash_api fields while keeping the exact same
-    parsed proxy pool, urltest/selector groups, and DoH DNS routing.
+    parsed proxy pool, urltest/selector groups, metadata blocks, IPv6 policy, and DoH DNS routing.
     """
     cfg = json.loads(json.dumps(host_cfg))
+    eff_ipv6_mode = (ipv6_mode or get_ipv6_mode()).strip().lower()
+    if eff_ipv6_mode not in {"block", "tunnel"}:
+        eff_ipv6_mode = "block"
+    tun_addrs = ["172.19.0.1/30"]
+    if eff_ipv6_mode == "tunnel":
+        tun_addrs.append(DEFAULT_TUN_IPV6_ADDRESS)
     cfg["inbounds"] = [
         {
             "type": "tun",
             "tag": "tun-in",
-            "address": ["172.19.0.1/30"],
+            "address": tun_addrs,
             "auto_route": True,
             "strict_route": True,
             "stack": "gvisor",
-            "sniff": True,
         }
     ]
     for ob in cfg.get("outbounds") or []:
         if isinstance(ob, dict):
             ob.pop("routing_mark", None)
-    route = cfg.get("route") or {}
+    route = cfg.setdefault("route", {})
     route.pop("default_mark", None)
-    route["rules"] = [
+    rules = [
         r for r in (route.get("rules") or []) if not (isinstance(r, dict) and r.get("inbound") == "dns-in")
     ]
+    if not any(isinstance(r, dict) and r.get("action") == "sniff" for r in rules):
+        rules.insert(0, {"action": "sniff"})
+    if not any(isinstance(r, dict) and r.get("ip_cidr") == list(METADATA_BLOCK_CIDRS) for r in rules):
+        insert_at = 1
+        while insert_at < len(rules) and isinstance(rules[insert_at], dict) and rules[insert_at].get("action") == "hijack-dns":
+            insert_at += 1
+        rules.insert(insert_at, {"ip_cidr": list(METADATA_BLOCK_CIDRS), "action": "reject"})
+    if eff_ipv6_mode == "block":
+        dns_obj = cfg.setdefault("dns", {})
+        dns_obj["strategy"] = "ipv4_only"
+        if not any(isinstance(r, dict) and r.get("ip_version") == 6 and r.get("action") == "reject" for r in rules):
+            rules.insert(2, {"ip_version": 6, "action": "reject"})
+    route["rules"] = rules
     exp = cfg.get("experimental") or {}
     exp.pop("clash_api", None)
     if "cache_file" in exp and isinstance(exp["cache_file"], dict):
@@ -292,62 +339,169 @@ def harden_static_config(
     agent_policy: str = "open",
     allow_presets: str = "ai,git,pkg",
     allow_domains: str = "",
+    allow_lan: bool = True,
+    ipv6_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """
+    Fail-closed static config hardener (F-P0-05, SB-01, SB-04, D2, D6):
+    - Forces route.final='proxy-select' and dns.final='dns-remote'
+    - Strips ANY type=='direct' outbound (incl. custom-named) from proxy-select/auto-proxy
+    - Guards against empty selector/urltest after stripping
+    - Stamps routing_mark=255 ONLY on canonical tag=='direct'
+    - Enforces auto_route=True, strict_route=True, RFC2544 TUN address, metadata subtraction
+    - Restricts extra non-loopback proxy inbounds to 127.0.0.1
+    - Uses route rule {"action": "sniff"}, metadata reject, and IPv6 reject in 'block' mode
+    """
     cfg = json.loads(json.dumps(raw_cfg))
+    eff_ipv6_mode = (ipv6_mode or get_ipv6_mode()).strip().lower()
+    if eff_ipv6_mode not in {"block", "tunnel"}:
+        eff_ipv6_mode = "block"
+    safe_dns_port = safe_port(str(dns_listen_port), 1053)
 
     inbounds = cfg.get("inbounds", [])
     has_dns_in = False
+    new_inbounds: List[Dict[str, Any]] = []
     if isinstance(inbounds, list):
         for ib in inbounds:
             if not isinstance(ib, dict):
                 continue
+            ib.pop("sniff", None)
+            ib_type = str(ib.get("type") or "").strip().lower()
             if ib.get("tag") == "dns-in":
                 has_dns_in = True
                 ib["listen"] = "127.0.0.1"
-                ib["listen_port"] = safe_port(str(dns_listen_port), 1053)
-            if ib.get("type") == "tun":
-                addrs = ib.get("address") or ([ib["inet4_address"]] if ib.get("inet4_address") else [])
-                if any(str(a).startswith("172.") for a in addrs):
-                    ib["address"] = [tun_address]
+                ib["listen_port"] = safe_dns_port
+                new_inbounds.append(ib)
+                continue
+            if ib_type == "tun":
+                ib["auto_route"] = True
+                ib["strict_route"] = True
+                addrs = ib.get("address") or (
+                    [ib["inet4_address"]] if ib.get("inet4_address") else []
+                )
+                need_addr_migrate = (
+                    not addrs
+                    or bool(ib.get("inet4_address"))
+                    or bool(ib.get("inet6_address"))
+                    or any(not str(a).startswith(("198.18.", "198.19.")) for a in addrs if ":" not in str(a))
+                )
+                if need_addr_migrate:
+                    tun_addrs = [tun_address]
+                    if eff_ipv6_mode == "tunnel":
+                        tun_addrs.append(DEFAULT_TUN_IPV6_ADDRESS)
+                    ib["address"] = tun_addrs
                     ib.pop("inet4_address", None)
-                if route_exclude_address and not ib.get("route_exclude_address"):
-                    ib["route_exclude_address"] = list(route_exclude_address)
-        if not has_dns_in:
-            inbounds.append(
-                {
-                    "type": "direct",
-                    "tag": "dns-in",
-                    "listen": "127.0.0.1",
-                    "listen_port": safe_port(str(dns_listen_port), 1053),
-                }
-            )
+                    ib.pop("inet6_address", None)
+                elif eff_ipv6_mode == "block":
+                    ib["address"] = [str(a) for a in addrs if ":" not in str(a)] or [tun_address]
+                base_excludes = (
+                    list(route_exclude_address)
+                    if route_exclude_address is not None
+                    else (list(LOOPBACK_EXCLUDE_CIDRS) + (list(LAN_EXCLUDE_CIDRS) if allow_lan else []))
+                )
+                ib["route_exclude_address"] = subtract_cidrs(base_excludes, METADATA_BLOCK_CIDRS)
+                new_inbounds.append(ib)
+                continue
+            if ib_type in {"mixed", "socks", "http"}:
+                listen_addr = str(ib.get("listen") or "").strip()
+                if listen_addr not in {"127.0.0.1", "::1"}:
+                    ib["listen"] = "127.0.0.1"
+                new_inbounds.append(ib)
+                continue
+            if ib_type in {"tproxy", "redirect", "direct"}:
+                log(f"Dropping untrusted non-dns-in inbound '{ib.get('tag') or ib_type}' from static config")
+                continue
+            new_inbounds.append(ib)
+    if not has_dns_in:
+        new_inbounds.append(
+            {
+                "type": "direct",
+                "tag": "dns-in",
+                "listen": "127.0.0.1",
+                "listen_port": safe_dns_port,
+            }
+        )
+    cfg["inbounds"] = new_inbounds
 
     outbounds = cfg.get("outbounds", [])
+    cleaned: List[Dict[str, Any]] = []
+    direct_tags: set[str] = {"direct"}
     if isinstance(outbounds, list):
         cleaned = [ob for ob in outbounds if isinstance(ob, dict) and ob.get("tag")]
         for ob in cleaned:
-            if ob.get("type") == "direct":
-                ob["routing_mark"] = DEFAULT_FWMARK
-            elif ob.get("tag") == "proxy-select":
-                ob["outbounds"] = [x for x in (ob.get("outbounds") or []) if x != "direct"]
+            if str(ob.get("type") or "").strip().lower() == "direct":
+                direct_tags.add(str(ob["tag"]))
+        for ob in cleaned:
+            ob_type = str(ob.get("type") or "").strip().lower()
+            ob_tag = str(ob.get("tag") or "")
+            if ob_type == "direct":
+                # F-P0-05: stamp routing_mark=255 ONLY on canonical tag=='direct'
+                if ob_tag == "direct":
+                    ob["routing_mark"] = DEFAULT_FWMARK
+                else:
+                    ob.pop("routing_mark", None)
+            elif ob_tag in {"proxy-select", "auto-proxy"}:
+                filtered = [x for x in (ob.get("outbounds") or []) if x not in direct_tags]
+                if not filtered:
+                    raise ValueError(f"Static config '{ob_tag}' has zero non-direct outbounds after hardening")
+                ob["outbounds"] = filtered
                 ob["interrupt_exist_connections"] = True
-            elif ob.get("tag") == "auto-proxy":
-                ob["interrupt_exist_connections"] = True
+                if ob_tag == "proxy-select":
+                    cur_def = str(ob.get("default") or "")
+                    if not cur_def or cur_def in direct_tags or cur_def not in filtered:
+                        ob["default"] = "auto-proxy" if "auto-proxy" in filtered else filtered[0]
         cfg["outbounds"] = cleaned
+
+    dns_cfg = cfg.setdefault("dns", {})
+    dns_servers = dns_cfg.setdefault("servers", [])
+    if isinstance(dns_servers, list) and not any(
+        isinstance(s, dict) and s.get("tag") == "dns-remote" for s in dns_servers
+    ):
+        dns_servers.insert(
+            0,
+            {
+                "tag": "dns-remote",
+                "type": "https",
+                "server": get_doh_servers()[0],
+                "server_port": 443,
+                "path": "/dns-query",
+                "detour": "proxy-select",
+            },
+        )
+    dns_cfg["final"] = "dns-remote"
+    dns_cfg["strategy"] = "ipv4_only" if eff_ipv6_mode == "block" else "prefer_ipv4"
 
     route = cfg.setdefault("route", {})
     route["auto_detect_interface"] = True
     route["default_mark"] = DEFAULT_FWMARK
-    rules = route.setdefault("rules", [])
-    if isinstance(rules, list) and not any(isinstance(r, dict) and r.get("inbound") == "dns-in" for r in rules):
+    route["final"] = "proxy-select"
+    raw_rules = route.get("rules")
+    rules: List[Dict[str, Any]] = list(raw_rules) if isinstance(raw_rules, list) else []
+    rules = [
+        r
+        for r in rules
+        if not (isinstance(r, dict) and (r.get("outbound") in direct_tags and r.get("ip_is_private") is True and not allow_lan))
+    ]
+    if not any(isinstance(r, dict) and r.get("ip_cidr") == list(METADATA_BLOCK_CIDRS) for r in rules):
+        rules.insert(0, {"ip_cidr": list(METADATA_BLOCK_CIDRS), "action": "reject"})
+    if eff_ipv6_mode == "block" and not any(
+        isinstance(r, dict) and r.get("ip_version") == 6 and r.get("action") == "reject" for r in rules
+    ):
+        rules.insert(1, {"ip_version": 6, "action": "reject"})
+    if not any(isinstance(r, dict) and r.get("protocol") == "dns" and r.get("action") == "hijack-dns" for r in rules):
+        rules.insert(0, {"protocol": "dns", "action": "hijack-dns"})
+    if not any(isinstance(r, dict) and r.get("inbound") == "dns-in" and r.get("action") == "hijack-dns" for r in rules):
         rules.insert(0, {"inbound": "dns-in", "action": "hijack-dns"})
+    if not any(isinstance(r, dict) and r.get("action") == "sniff" for r in rules):
+        rules.insert(0, {"action": "sniff"})
+    route["rules"] = rules
 
     policy_info = resolve_agent_policy(
         policy=agent_policy,
         presets_raw=allow_presets,
         custom_domains_raw=allow_domains,
     )
-    apply_agent_policy_rules(cfg, policy_info)
+    apply_agent_policy_rules(cfg, policy_info, allow_lan=allow_lan, ipv6_mode=eff_ipv6_mode)
 
     exp = cfg.setdefault("experimental", {})
     exp["cache_file"] = {"enabled": True, "path": cache_path}
@@ -373,6 +527,25 @@ def validate_config_with_singbox(config_path: str, sing_box_bin: str = SING_BOX_
         return False, str(exc)
 
 
+def promote_last_good(state_dir: Optional[str] = None) -> bool:
+    """Promote validated config.active.json -> config.last-good.json ONLY after healthy restart (SUB-08)."""
+    base_state = state_dir or STATE_DIR
+    active_path = os.path.join(base_state, "config.active.json")
+    last_good_path = os.path.join(base_state, "config.last-good.json")
+    if not os.path.isfile(active_path):
+        return False
+    try:
+        with open(active_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict) or not cfg.get("outbounds"):
+            return False
+        write_secure_json(last_good_path, cfg)
+        return True
+    except Exception as exc:
+        log(f"Warning: failed to promote config.last-good.json: {exc}")
+        return False
+
+
 def atomic_apply_config(
     cfg: Dict[str, Any],
     state_dir: Optional[str] = None,
@@ -381,29 +554,34 @@ def atomic_apply_config(
 ) -> Tuple[bool, bool, str]:
     base_state = state_dir or STATE_DIR
     sb_bin = sing_box_bin or SING_BOX_BIN
-    new_path = os.path.join(base_state, "config.new.json")
     active_path = os.path.join(base_state, "config.active.json")
     last_good_path = os.path.join(base_state, "config.last-good.json")
 
-    write_secure_json(new_path, cfg)
-    ok, err = validate_config_with_singbox(new_path, sing_box_bin=sb_bin)
-    if not ok:
-        try:
-            os.remove(new_path)
-        except OSError:
-            pass
-        return False, False, err
+    os.makedirs(base_state, exist_ok=True)
+    fd, new_path = tempfile.mkstemp(prefix="config.new.", suffix=".json", dir=base_state)
+    os.close(fd)
+    try:
+        write_secure_json(new_path, cfg)
+        ok, err = validate_config_with_singbox(new_path, sing_box_bin=sb_bin)
+        if not ok:
+            return False, False, err
 
-    old_hash = file_sha256(active_path)
-    new_hash = file_sha256(new_path)
-    changed = old_hash != new_hash
+        old_hash = file_sha256(active_path)
+        new_hash = file_sha256(new_path)
+        changed = old_hash != new_hash
 
-    os.replace(new_path, active_path)
-    os.chmod(active_path, 0o600)
-    if save_last_good:
-        write_secure_json(last_good_path, cfg)
-
-    return True, changed, ""
+        os.replace(new_path, active_path)
+        os.chmod(active_path, 0o600)
+        new_path = ""
+        if save_last_good:
+            write_secure_json(last_good_path, cfg)
+        return True, changed, ""
+    finally:
+        if new_path and os.path.lexists(new_path):
+            try:
+                os.remove(new_path)
+            except OSError:
+                pass
 
 
 DEFAULT_MAX_CACHE_DB_BYTES = 16 * 1024 * 1024  # 16 MiB cap for sing-box cache.db
@@ -450,7 +628,8 @@ def rotate_caches_if_needed(
             pass
 
     cache_rotated = False
-    if max_cache_bytes > 0 and total_cache_sz > max_cache_bytes:
+    # CM-03: skip live cache.db unlink when called without explicit test state_dir
+    if state_dir is not None and max_cache_bytes > 0 and total_cache_sz > max_cache_bytes:
         clear_singbox_cache(base_state)
         cache_rotated = True
 
@@ -500,30 +679,51 @@ def detect_init_restart_cmd() -> Optional[List[str]]:
     return None
 
 
-def restart_singbox() -> None:
-    clear_singbox_cache()
+def restart_singbox() -> bool:
+    """
+    Restart sing-box without unlinking cache.db while sing-box is still running (CM-03).
+    - systemd: ExecStartPre cleans cache.db* right before start.
+    - non-systemd: stop -> clear cache.db* -> start.
+    Returns True on success (or when no init backend is present), False on restart failure.
+    """
     cmd = detect_init_restart_cmd()
     if not cmd:
         log("No supported init backend detected; skipping automatic sing-box restart")
-        return
+        return True
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-        if res.returncode == 0:
-            log(f"Reloaded sing-box cleanly via {' '.join(cmd)} (cleared cache.db)")
+        if cmd[0] != "systemctl" and len(cmd) >= 3:
+            stop_cmd = [cmd[0], cmd[1], "stop"] if cmd[0] == "rc-service" else [cmd[0], "stop", cmd[2]]
+            start_cmd = [cmd[0], cmd[1], "start"] if cmd[0] == "rc-service" else [cmd[0], "start", cmd[2]]
+            subprocess.run(stop_cmd, capture_output=True, text=True, timeout=15)
+            clear_singbox_cache()
+            res = subprocess.run(start_cmd, capture_output=True, text=True, timeout=25)
         else:
-            log(f"{' '.join(cmd)} returned {res.returncode}: {res.stderr.strip()}")
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        if res.returncode == 0:
+            log(f"Reloaded sing-box cleanly via {' '.join(cmd)}")
+            return True
+        log(f"{' '.join(cmd)} returned {res.returncode}: {res.stderr.strip()}")
+        return False
     except Exception as exc:
         log(f"Could not restart sing-box automatically: {exc}")
+        return False
 
 
-def run_bootstrap_cmd(action: str, *hosts: str) -> None:
+def run_bootstrap_cmd(action: str, *hosts: str) -> bool:
+    """Run vpn-ctl bootstrap-allow/revoke and propagate exit status (F-P0-03, F-P0-04)."""
     if not os.path.exists(VPN_CTL_BIN):
-        return
+        log(f"ERROR: {VPN_CTL_BIN} not found for {action}")
+        return False
     cmd = [VPN_CTL_BIN, action, *[h for h in hosts if h]]
     try:
-        subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-    except Exception:
-        pass
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if res.returncode != 0:
+            log(f"ERROR: {action} exited {res.returncode}: {(res.stderr or res.stdout).strip()}")
+            return False
+        return True
+    except Exception as exc:
+        log(f"ERROR: {action} failed: {exc}")
+        return False
 
 
 def heal_active_config(
@@ -624,11 +824,15 @@ def _load_runtime_build_settings() -> Dict[str, Any]:
 
     allow_insecure = is_truthy(os.environ.get("VPN_ALLOW_INSECURE", "0"))
     allow_pinned_tls_compat = is_truthy(os.environ.get("VPN_ALLOW_PINNED_TLS_COMPAT", "1"))
-    probe_enabled = is_truthy(os.environ.get("VPN_PROBE_NODES", "1"))
+    # F-P0-02 / D1: disable direct SO_MARK=255 pre-probing by default
+    no_bootstrap = is_truthy(os.environ.get("VPN_NO_BOOTSTRAP", "0"))
+    probe_enabled = False if no_bootstrap else is_truthy(os.environ.get("VPN_PROBE_NODES", "0"))
     single_node_mode = is_truthy(os.environ.get("VPN_SINGLE_NODE_MODE", "1"))
     exclude_lte = is_truthy(os.environ.get("VPN_EXCLUDE_LTE", "1"))
     auto_failover = is_truthy(os.environ.get("VPN_AUTO_FAILOVER", "0"))
     allow_lan = is_truthy(os.environ.get("VPN_ALLOW_LAN", "1"))
+    lan_allow_cidrs = os.environ.get("VPN_LAN_ALLOW_CIDRS", "").strip()
+    ipv6_mode = get_ipv6_mode()
     docker_mode = os.environ.get("VPN_DOCKER_MODE", "auto").strip().lower() or "auto"
     coexist_vpn = os.environ.get("VPN_COEXIST_VPN", "safe").strip().lower() or "safe"
     upstream_proxy = os.environ.get("VPN_UPSTREAM_PROXY", "").strip()
@@ -649,17 +853,18 @@ def _load_runtime_build_settings() -> Dict[str, Any]:
         docker_mode=docker_mode,
         coexist_vpn=coexist_vpn,
         host_info=host_info,
+        lan_allow_cidrs=lan_allow_cidrs,
     )
 
     protocol_order = [
         p.strip() for p in os.environ.get("VPN_PROTOCOL_ORDER", "vless,hysteria2").split(",")
     ]
     try:
-        max_nodes = int(os.environ.get("VPN_MAX_NODES", "30"))
+        max_nodes = max(1, min(200, int(os.environ.get("VPN_MAX_NODES", "30"))))
     except ValueError:
         max_nodes = 30
     try:
-        mtu = int(os.environ.get("VPN_MTU", "1280"))
+        mtu = max(1200, min(1420, int(os.environ.get("VPN_MTU", "1280"))))
     except ValueError:
         mtu = 1280
 
@@ -697,6 +902,9 @@ def _load_runtime_build_settings() -> Dict[str, Any]:
         "exclude_lte": exclude_lte,
         "auto_failover": auto_failover,
         "allow_lan": allow_lan,
+        "lan_allow_cidrs": lan_allow_cidrs,
+        "ipv6_mode": ipv6_mode,
+        "no_bootstrap": no_bootstrap,
         "docker_mode": docker_mode,
         "coexist_vpn": coexist_vpn,
         "upstream_proxy": upstream_proxy,

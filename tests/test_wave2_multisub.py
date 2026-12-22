@@ -274,8 +274,8 @@ class TestWave2MultiSubscription(unittest.TestCase):
 
             def fake_fetch_run1(url, *, use_fwmark=False, user_agent_override=None, send_hwid=None, **kwargs):
                 nonlocal parallel_overlap_confirmed
-                # Both cold-start fetches must run inside the single batch bootstrap-allow window (use_fwmark=True)
-                self.assertTrue(use_fwmark)
+                # F-P0-03: cold-start fetches inside DEVINFRA_BS bootstrap window MUST keep use_fwmark=False
+                self.assertFalse(use_fwmark)
                 if "happ.example.com" in url:
                     try:
                         barrier.wait()
@@ -343,8 +343,11 @@ class TestWave2MultiSubscription(unittest.TestCase):
                 self.assertEqual(st_data["neko:neko.example.net"]["ua"], "v2rayNG/1.10.0")
                 self.assertEqual(st_data["neko:neko.example.net"]["format"], "uris")
 
-                # Create active config so Run #2 is a warm update
-                (state_dir / "config.active.json").write_text("{}", encoding="utf-8")
+                # Create valid active config so Run #2 is a warm update (SUB-03)
+                (state_dir / "config.active.json").write_text(
+                    json.dumps({"outbounds": [{"type": "direct", "tag": "direct"}]}),
+                    encoding="utf-8",
+                )
 
                 # Run #2: Cached UA ('v2rayNG/1.10.0') must be used on the VERY FIRST request to neko.example.net!
                 neko_uas_run2 = []
