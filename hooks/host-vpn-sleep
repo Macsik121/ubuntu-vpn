@@ -1,0 +1,368 @@
+#!/usr/bin/env bash
+# systemd-sleep hook (/usr/lib/systemd/system-sleep/host-vpn-sleep)
+# Cleanly recovers sing-box sockets, fwmark 0xff, HOSTVPN_* chains, and DNS after suspend/hibernate resume
+# while strictly preserving the user's pinned selected_node and gating NTP on verified live kill-switch.
+set -euo pipefail
+
+export HOST_VPN_SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-host-vpn-sing-box.service}"
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}"
+if [[ ! -r "${LIB_DIR}/adapters.sh" && -r "${SCRIPT_DIR}/../lib/adapters.sh" ]]; then
+    LIB_DIR="$(cd "${SCRIPT_DIR}/../lib" && pwd)"
+fi
+
+log_err() {
+    local msg="$*"
+    printf '[host-vpn-sleep] %s\n' "$msg" >&2
+    if command -v logger >/dev/null 2>&1; then
+        logger -t host-vpn -p daemon.err "[sleep-hook] ${msg}" || true
+    fi
+}
+
+if [[ -r "${LIB_DIR}/adapters.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${LIB_DIR}/adapters.sh"
+    sanitize_proxy_env
+    load_host_vpn_env "${HOST_VPN_ENV_FILE:-${HOST_VPN_ETC_DIR:-/etc/host-vpn}/vpn.env}" \
+        || log_err "Warning: failed to load vpn.env safely; continuing with existing env."
+fi
+
+PHASE="${1:-}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
+CLASH_PORT="${VPN_CLASH_PORT:-9090}"
+CLASH_API_URL="${CLASH_API_URL:-http://127.0.0.1:${CLASH_PORT}}"
+
+read_mode() {
+    if [[ -r "${RUN_VPN_DIR}/mode" ]]; then
+        tr -d '\r\n' < "${RUN_VPN_DIR}/mode"
+    else
+        printf '%s' "${VPN_FAIL_MODE:-strict}"
+    fi
+}
+
+read_state() {
+    if [[ -r "${RUN_VPN_DIR}/state" ]]; then
+        tr -d '\r\n' < "${RUN_VPN_DIR}/state"
+    else
+        printf 'UNKNOWN'
+    fi
+}
+
+_first_unconditional_jump() {
+    local bin="$1" table="$2" chain="$3" target="$4"
+    "$bin" -w 5 -t "$table" -S "$chain" 2>/dev/null \
+        | awk -v ch="$chain" '$1 == "-A" && $2 == ch { print; exit }' \
+        | grep -qx -- "-A ${chain} -j ${target}"
+}
+
+_nft_extract_chain() {
+    local dump="$1"
+    local chain="$2"
+    printf '%s\n' "$dump" | awk -v target="$chain" '
+        function delta_braces(s,   tmp, o, c) {
+            tmp = s; o = gsub(/\{/, "{", tmp)
+            tmp = s; c = gsub(/\}/, "}", tmp)
+            return o - c
+        }
+        function emit_inline(s,   n, i, bdepth, ch, buf) {
+            bdepth = 0
+            buf = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                ch = substr(s, i, 1)
+                if (ch == "{") bdepth++
+                else if (ch == "}" && bdepth > 0) bdepth--
+                if (ch == ";" && bdepth == 0) {
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", buf)
+                    if (buf != "") print buf
+                    buf = ""
+                } else {
+                    buf = buf ch
+                }
+            }
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", buf)
+            if (buf != "") print buf
+        }
+        !in_chain && $0 ~ ("^[[:space:]]*chain[[:space:]]+" target "[[:space:]]*\\{") {
+            pos = index($0, "{")
+            rest = substr($0, pos + 1)
+            d = delta_braces($0)
+            if (d <= 0) {
+                sub(/\}[[:space:]]*$/, "", rest)
+                emit_inline(rest)
+                next
+            }
+            in_chain = 1
+            depth = d
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
+            if (rest != "") emit_inline(rest)
+            next
+        }
+        in_chain {
+            d = delta_braces($0)
+            if (depth + d <= 0) {
+                line = $0
+                sub(/\}[[:space:]]*$/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if (line != "") emit_inline(line)
+                in_chain = 0
+                next
+            }
+            depth += d
+            print
+        }
+    '
+}
+
+_nft_flatten_rules() {
+    local rules="$1"
+    printf '%s\n' "$rules" | awk '
+        function delta_braces(s,   tmp, o, c) {
+            tmp = s; o = gsub(/\{/, "{", tmp)
+            tmp = s; c = gsub(/\}/, "}", tmp)
+            return o - c
+        }
+        function emit_stmt(s,   n, i, ch, bdepth, out) {
+            bdepth = 0; out = ""; n = length(s)
+            for (i = 1; i <= n; i++) {
+                ch = substr(s, i, 1)
+                if (ch == "{") bdepth++
+                else if (ch == "}" && bdepth > 0) bdepth--
+                if (ch == ";" && bdepth == 0) {
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", out)
+                    if (out != "") print out
+                    out = ""
+                } else {
+                    out = out ch
+                }
+            }
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", out)
+            if (out != "") print out
+        }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "" || line ~ /^#/) next
+            if (buf == "") {
+                buf = line
+            } else {
+                buf = buf " " line
+            }
+            depth += delta_braces(line)
+            if (depth <= 0) {
+                emit_stmt(buf)
+                buf = ""
+                depth = 0
+            }
+        }
+        END {
+            if (buf != "") emit_stmt(buf)
+        }
+    '
+}
+
+_nft_verify_imds_before_allows() {
+    local rules
+    rules="$(_nft_flatten_rules "$1")"
+    local first_allow_line=0
+    local lineno=0
+    local line cidr
+    local -a v4_imds=("169.254.169.254" "169.254.170.2" "169.254.169.250" "169.254.169.253" "100.100.100.200")
+    local -a v6_imds=("fd00:ec2::254")
+    declare -A imds_line=()
+
+    while IFS= read -r line; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$line" || "$line" == \#* || "$line" == type\ * || "$line" == policy\ * ]] && continue
+        lineno=$((lineno + 1))
+
+        if [[ "$first_allow_line" -eq 0 ]]; then
+            if [[ "$line" =~ (^|[[:space:]])(accept|jump)([[:space:]]|$) ]]; then
+                first_allow_line="$lineno"
+            fi
+        fi
+
+        if [[ "$line" =~ (reject|drop) ]]; then
+            if [[ "$line" =~ (^|[[:space:]])ip[[:space:]]+daddr[[:space:]] ]]; then
+                for cidr in "${v4_imds[@]}"; do
+                    if [[ "$line" =~ (^|[^0-9.])${cidr//./\\.}(/32)?([^0-9.]|$) ]]; then
+                        [[ -z "${imds_line[$cidr]+x}" ]] && imds_line["$cidr"]="$lineno"
+                    fi
+                done
+            fi
+            if [[ "$line" =~ (^|[[:space:]])ip6[[:space:]]+daddr[[:space:]] ]]; then
+                for cidr in "${v6_imds[@]}"; do
+                    if [[ "$line" =~ (^|[^0-9a-fA-F:])${cidr}(/128)?([^0-9a-fA-F:]|$) ]]; then
+                        [[ -z "${imds_line[$cidr]+x}" ]] && imds_line["$cidr"]="$lineno"
+                    fi
+                done
+            fi
+        fi
+    done <<< "$rules"
+
+    for cidr in "${v4_imds[@]}" "${v6_imds[@]}"; do
+        local pos="${imds_line[$cidr]:-0}"
+        [[ "$pos" -gt 0 ]] || return 1
+        if [[ "$first_allow_line" -gt 0 && "$pos" -ge "$first_allow_line" ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+_nft_last_rule_is_catchall_block() {
+    local rules
+    rules="$(_nft_flatten_rules "$1")"
+    local last=""
+    last="$(printf '%s\n' "$rules" | awk '
+        /^[[:space:]]*(#|$)/ { next }
+        /^[[:space:]]*(type|policy)[[:space:]]+/ { next }
+        { r = $0 }
+        END { print r }
+    ')"
+    [[ "$last" =~ ^[[:space:]]*(counter([[:space:]]+packets[[:space:]]+[0-9]+[[:space:]]+bytes[[:space:]]+[0-9]+)?[[:space:]]+)?(reject|drop)([[:space:]]|$) ]]
+}
+
+verify_live_killswitch() {
+    local st
+    st="$(read_state)"
+    [[ "$st" != "KILLSWITCH_ERROR" ]] || return 1
+
+    local fw_b="auto"
+    if declare -F detect_fw_backend >/dev/null 2>&1; then
+        fw_b="$(detect_fw_backend 2>/dev/null)" || fw_b="auto"
+    fi
+
+    local use_nft=0
+    local nft_bin="${VPN_NFT_BIN:-nft}"
+    case "$fw_b" in
+        nftables|nftables-only|nft|*/nft)
+            use_nft=1
+            [[ "$fw_b" == */nft && -z "${VPN_NFT_BIN:-}" ]] && nft_bin="$fw_b"
+            ;;
+    esac
+
+    local ipt4="" ipt6="" cand
+    if [[ "$use_nft" -eq 0 ]]; then
+        if [[ -n "${VPN_IPTABLES_BIN:-}" ]]; then
+            ipt4="$VPN_IPTABLES_BIN"
+        else
+            for cand in iptables-nft iptables-legacy iptables; do
+                command -v "$cand" >/dev/null 2>&1 && { ipt4="$cand"; break; }
+            done
+        fi
+        if { [[ -z "$ipt4" ]] || ! command -v "$ipt4" >/dev/null 2>&1; } \
+            && [[ -z "${VPN_IPTABLES_BIN:-}" ]] \
+            && command -v "$nft_bin" >/dev/null 2>&1; then
+            use_nft=1
+        fi
+    fi
+
+    if [[ "$use_nft" -eq 1 ]]; then
+        command -v "$nft_bin" >/dev/null 2>&1 || return 1
+        local tbl out_body fwd_body
+        tbl="$("$nft_bin" list table inet host_vpn 2>/dev/null)" || return 1
+        out_body="$(_nft_extract_chain "$tbl" "output")"
+        [[ -n "$out_body" ]] || return 1
+        fwd_body="$(_nft_extract_chain "$tbl" "forward")"
+        [[ -n "$fwd_body" ]] || return 1
+        _nft_verify_imds_before_allows "$out_body" || return 1
+        _nft_last_rule_is_catchall_block "$out_body" || return 1
+        _nft_last_rule_is_catchall_block "$fwd_body" || return 1
+        return 0
+    fi
+
+    [[ -n "$ipt4" ]] && command -v "$ipt4" >/dev/null 2>&1 || return 1
+
+    if [[ -n "${VPN_IP6TABLES_BIN:-}" ]]; then
+        ipt6="$VPN_IP6TABLES_BIN"
+    else
+        case "$ipt4" in
+            *iptables-nft)    ipt6="${ipt4/iptables-nft/ip6tables-nft}" ;;
+            *iptables-legacy) ipt6="${ipt4/iptables-legacy/ip6tables-legacy}" ;;
+            *)                ipt6="ip6tables" ;;
+        esac
+    fi
+
+    _first_unconditional_jump "$ipt4" filter OUTPUT HOSTVPN_OUT || return 1
+    if command -v "$ipt6" >/dev/null 2>&1; then
+        _first_unconditional_jump "$ipt6" filter OUTPUT HOSTVPN_OUT6 || return 1
+    fi
+    return 0
+}
+
+flush_resume_connections() {
+    [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" ]] || return 0
+    if command -v conntrack >/dev/null 2>&1; then
+        conntrack -F >/dev/null 2>&1 || log_err "Warning: conntrack -F failed on resume"
+    fi
+    local secret_file="${RUN_VPN_DIR}/clash_secret"
+    if [[ -r "$secret_file" && ! -L "$secret_file" ]] && command -v curl >/dev/null 2>&1; then
+        local secret
+        secret="$(tr -d '[:space:]' < "$secret_file")"
+        if [[ -n "$secret" ]]; then
+            printf 'Authorization: Bearer %s\n' "$secret" | curl -fsS --max-time 2 -X DELETE \
+                -H @- "${CLASH_API_URL}/connections" >/dev/null 2>&1 \
+                || log_err "Warning: Clash connection flush failed on resume"
+        fi
+    fi
+}
+
+if [[ "$PHASE" == "post" ]]; then
+    MODE="$(read_mode)"
+    [[ "$MODE" == "direct" ]] && exit 0
+
+    if [[ ! -x "$VPN_CTL_BIN" ]]; then
+        log_err "ERROR: vpn-ctl binary not executable at ${VPN_CTL_BIN}"
+        exit 1
+    fi
+
+    mkdir -p "$RUN_VPN_DIR" 2>/dev/null || true
+    LOCK_FILE="${RUN_VPN_DIR}/hook-sleep.lock"
+    PENDING_FILE="${RUN_VPN_DIR}/hook-sleep.pending"
+
+    # Coalesce rapid suspend/resume notifications
+    if command -v flock >/dev/null 2>&1; then
+        exec 8>>"$LOCK_FILE"
+        if ! flock -n 8; then
+            : > "$PENDING_FILE" 2>/dev/null || true
+            exit 0
+        fi
+    fi
+
+    rc=0
+    while true; do
+        rm -f "$PENDING_FILE" 2>/dev/null || true
+        MODE="$(read_mode)"
+        [[ "$MODE" == "direct" ]] && break
+
+        flush_resume_connections
+
+        restart_rc=0
+        # Invoke cmd_restart while guarding against TOCTOU direct mode (vpn-ctl re-checks under ctl.lock)
+        VPN_CTL_LOCK_TIMEOUT="${VPN_CTL_LOCK_TIMEOUT:-15}" HOST_VPN_SINGBOX_UNIT="$HOST_VPN_SINGBOX_UNIT" "$VPN_CTL_BIN" restart || restart_rc=$?
+        if [[ "$restart_rc" -ne 0 ]]; then
+            rc="$restart_rc"
+            log_err "ERROR: vpn-ctl restart failed (rc=${restart_rc}) after resume"
+        fi
+
+        # Gate systemd-timesyncd try-restart strictly on verified live kill-switch (prevents NTP leak!)
+        MODE_AFTER="$(read_mode)"
+        if [[ "${VPN_ADAPTER_DRY_RUN:-0}" != "1" && "$restart_rc" -eq 0 && "$MODE_AFTER" == "strict" ]] \
+            && command -v systemctl >/dev/null 2>&1; then
+            if verify_live_killswitch; then
+                systemctl --no-block try-restart systemd-timesyncd.service \
+                    || log_err "Warning: failed to trigger systemd-timesyncd.service try-restart"
+            else
+                log_err "Skipping systemd-timesyncd try-restart: live kill-switch not verified after resume."
+            fi
+        fi
+
+        [[ -f "$PENDING_FILE" ]] || break
+    done
+    exit "$rc"
+fi

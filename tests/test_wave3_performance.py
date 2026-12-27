@@ -205,33 +205,34 @@ class TestWave3Performance(unittest.TestCase):
 
             class _FakeOpener:
                 def open(self, req, timeout=5):
-                    body = json.loads(req.data.decode("utf-8"))
-                    api_calls.append(list(body))
-                    rows = []
-                    for ip_s in body:
-                        rows.append(
-                            {
-                                "query": ip_s,
-                                "status": "success",
-                                "countryCode": "DE",
-                                "org": "Clean Residential",
-                                "as": "AS6805",
-                                "mobile": False,
-                                "proxy": False,
-                                "hosting": ip_s.endswith(".74"),
-                            }
-                        )
-                    return _FakeResp(rows)
+                    import urllib.parse
+
+                    url = req.full_url if hasattr(req, "full_url") else str(req)
+                    assert url.startswith("https://api.ipapi.is/"), f"Unexpected non-HTTPS reputation URL: {url}"
+                    q_ip = (urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("q") or [""])[0]
+                    api_calls.append(q_ip)
+                    return _FakeResp(
+                        {
+                            "ip": q_ip,
+                            "is_vpn": False,
+                            "is_proxy": False,
+                            "is_datacenter": q_ip.endswith(".74"),
+                            "is_mobile": False,
+                            "is_tor": False,
+                            "location": {"country_code": "DE"},
+                            "asn": {"org": "Clean Residential" if not q_ip.endswith(".74") else "Hosting AS"},
+                        }
+                    )
 
             t0 = 1_700_000_000.0
             with mock.patch.object(reputation.urllib.request, "build_opener", return_value=_FakeOpener()):
-                # 1. Cold miss at t0 -> 1 batch API call for both IPs
+                # 1. Cold miss at t0 -> HTTPS lookups for both uncached IPs
                 res1 = reputation._batch_check_ip_reputation(
                     ["93.184.216.34", "194.34.133.74"],
                     state_dir=tmp,
                     now_ts=t0,
                 )
-                self.assertEqual(len(api_calls), 1)
+                self.assertEqual(set(api_calls), {"93.184.216.34", "194.34.133.74"})
                 self.assertEqual(res1["93.184.216.34"]["ip_flag"], "CLEAN")
                 self.assertFalse(res1["93.184.216.34"].get("verified_exit", False))
                 self.assertEqual(res1["194.34.133.74"]["ip_flag"], "VPN/HOSTING")
@@ -250,7 +251,7 @@ class TestWave3Performance(unittest.TestCase):
                     state_dir=tmp,
                     now_ts=t0 + 23 * 3600,
                 )
-                self.assertEqual(len(api_calls), 1, "Expected 0 extra API calls within 24h entry_ip TTL!")
+                self.assertEqual(len(api_calls), 2, "Expected 0 extra API calls within 24h entry_ip TTL!")
                 self.assertEqual(res2["93.184.216.34"]["ip_flag"], "CLEAN")
 
                 # 3. Strict separation: entry_ip cache MUST NOT satisfy exit_ip lookup
@@ -299,7 +300,7 @@ class TestWave3Performance(unittest.TestCase):
                     state_dir=tmp,
                     now_ts=t0 + 25 * 3600,
                 )
-                self.assertEqual(len(api_calls), 2)
+                self.assertEqual(len(api_calls), 3)
                 self.assertFalse(res3["93.184.216.34"].get("verified_exit", False))
 
     def test_w33_combined_preflight_and_activate_single_invocation_and_zero_downtime_reject(self):
@@ -724,10 +725,10 @@ class TestWave3Performance(unittest.TestCase):
                 state_dir=str(state_dir),
             )
 
+            self.assertFalse(hasattr(srv_mod, "query_clash_proxies"), "D4: status server must not call Clash API")
             with (
                 mock.patch.object(srv_mod, "RUN_VPN_DIR", str(run_dir)),
                 mock.patch.object(srv_mod, "STATE_DIR", str(state_dir), create=True),
-                mock.patch.object(srv_mod, "query_clash_proxies", return_value={}),
                 mock.patch.object(srv_mod, "tail_singbox_errors", return_value=[]),
             ):
                 st = srv_mod.collect_status(skip_egress=True)

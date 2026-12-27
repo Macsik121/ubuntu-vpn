@@ -50,15 +50,6 @@ class TestWave1PackageStagingInstall(unittest.TestCase):
             user_env.write_text("VPN_SUBSCRIPTION_URL=https://keep-me.example.com/sub/123\n", encoding="utf-8")
             os.chmod(user_env, 0o600)
 
-            # Seed dummy sing-box binary so --skip-singbox-download succeeds offline
-            sb_src = ROOT / ".tools" / "sing-box"
-            sb_dst = lib_dir / "sing-box"
-            if sb_src.is_file():
-                shutil.copy2(sb_src, sb_dst)
-            else:
-                sb_dst.write_text("#!/usr/bin/env bash\necho 'sing-box version 1.12.8'\n", encoding="utf-8")
-            os.chmod(sb_dst, 0o755)
-
             # Seed stale module and stale __pycache__ from a simulated previous version
             stale_pkg = lib_dir / "ubuntu_vpn"
             stale_cache = stale_pkg / "__pycache__"
@@ -85,6 +76,31 @@ class TestWave1PackageStagingInstall(unittest.TestCase):
                     "HOST_VPN_SLEEP_HOOK_DIR": str(sleep_dir),
                 }
             )
+
+            # 0. OPS-09: --skip-singbox-download MUST fail closed on an unverified dummy sing-box binary
+            sb_dst = lib_dir / "sing-box"
+            sb_dst.write_text("#!/usr/bin/env bash\necho 'sing-box version 1.12.8'\n", encoding="utf-8")
+            os.chmod(sb_dst, 0o755)
+            r_bad_sb = subprocess.run(
+                ["bash", str(ROOT / "install.sh"), "--no-enable", "--skip-singbox-download"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_bad_sb.returncode, 0, "Unverified dummy sing-box must fail SHA256 check")
+            self.assertIn("SHA256", r_bad_sb.stderr + r_bad_sb.stdout)
+
+            # Re-seed real SHA256-verified sing-box binary for the offline upgrade-cleanup path
+            env_sb = os.environ.get("SING_BOX_BIN", "")
+            sb_src = Path(env_sb) if env_sb and Path(env_sb).is_file() else (ROOT / ".tools" / "sing-box")
+            if not sb_src.is_file():
+                self.skipTest("Pinned sing-box binary not present for offline SHA256-verified install test")
+            shutil.copy2(sb_src, sb_dst)
+            os.chmod(sb_dst, 0o755)
+            # Re-seed stale files in case rollback restored/cleaned lib_dir
+            stale_cache.mkdir(parents=True, exist_ok=True)
+            stale_py.write_text("# stale\n", encoding="utf-8")
+            stale_pyc.write_bytes(b"\x00\x01\x02")
 
             res = subprocess.run(
                 ["bash", str(ROOT / "install.sh"), "--no-enable", "--skip-singbox-download"],

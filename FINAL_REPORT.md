@@ -66,3 +66,58 @@
 
 1. **Что проверено автоматически (`V2`):** весь код модулей `lib/ubuntu_vpn/`, bash-обвязка `lib/vpn-*.sh`, `install.sh`/`uninstall.sh` в изолированных staging-окружениях (`--dry-run` / временные rootfs), межпроцессные `flock`-гонки, изоляция `x-hwid`, генерация и проверка JSON-конфигов реальным бинарником `sing-box 1.12.8 check -c`, двухслойная редакция секретов и все скоростные микробенчмарки. Живой системный `iptables`, TUN-интерфейс и `systemd` хоста во время разработки **не затрагивались**.
 2. **Что требует живой `V3`-приёмки пользователем на Ubuntu VM:** реальная установка `sudo ./install.sh` с правами `root`, поднятие системного `sing-tun` и правил `DEVINFRA_*` в ядре, загрузка реальных подписок Happ и NekoBox по сети, живой L7 `urltest`/`select --best` через NAT гипервизора и проверка внешнего выходного IP (`ipinfo.io/json`). Готовый чеклист из 5 команд приведён в `V3_ACCEPTANCE.md`.
+
+---
+
+## 5. Харденинг и кросс-дистро изоляция `v3.1` (Stages 1–5 на ветке `feat/hardening-v3`)
+
+> **Примечание о совместимости отчёта (`D7`):** разделы 1–4 выше сохранены без изменений как исторический отчёт релиза `v3.0.0` (со старыми именами `devinfra`). Актуальный релиз **`v3.1`** работает в изолированном пространстве имён **`host-vpn`** и поддерживает автоматическую zero-config миграцию с legacy `devinfra-vpn`.
+
+| Этап | Коммит | Ключевой результат |
+| :--- | :--- | :--- |
+| **Stage 1** | `1635fea` (база `v3.0.2`) | Delta-аудит модульной базы: верифицировано **97 актуальных находок** (`73 STILL_OPEN` + `24 NEW_IN_V3`). |
+| **Stage 2** | `937efb8` | Закрытие P0/P1 уязвимостей приватности, файрвола, TLS, `vpnstatus` и `diag`. |
+| **Stage 3** | `4627ef1` | `locale_sync.py`, DNS/bootstrap-инварианты, `captive-portal`, нативный движок `nftables` и non-`systemd` шаблоны. |
+| **Stage 4A** | `f8f8e18` | `scripts/check-browser-consistency.sh` (`vpn-ctl consistency`) и слой Browser Consistency. |
+| **Stage 4B** | `c09b9bf` | Атомарная изоляция пространства имён `devinfra` → `host-vpn` с двухфазной zero-config миграцией. |
+| **Stage 5** | ветка `feat/hardening-v3` | Паритет `nftables` в `hooks/host-vpn-sleep`, усиленный CI/V2-гейт (`157+` тестов) и 4-сценарный `V3_ACCEPTANCE.md`. |
+
+### Stage 1 — Delta-аудит модульной базы `v3.0.2` (`1635fea`)
+- Проведён полный факт-базированный delta-аудит модульного пакета `lib/ubuntu_vpn/`, bash-обвязки `lib/vpn-*.sh`, `install.sh`, `uninstall.sh`, `systemd/*` и `hooks/*` относительно требований `docs/vpn-architect-prompt.md`.
+- Верифицированы **97 актуальных находок**: **`73 STILL_OPEN`** и **`24 NEW_IN_V3`**, которые были систематизированы и закрыты в Stages 2–5.
+
+### Stage 2 — Закрытие P0/P1 уязвимостей (`937efb8`)
+- **`D1` (`VPN_PROBE_NODES=0` по умолчанию):** отключён прямой `SO_MARK=255` пре-пробинг серверов подписки до запуска `sing-box`, чтобы не раскрывать список узлов ISP/DPI.
+- **`D2` (`VPN_IPV6_MODE=block` по умолчанию):** `dns.strategy = "ipv4_only"`, правило `{"ip_version": 6, "action": "reject"}` в `route.rules` и ядерная блокировка IPv6 для исключения утечек.
+- **`D4` (полная изоляция `vpnstatus`):** непривилегированный пользователь `vpnstatus` исключён из группы `systemd-journal` (включая активное удаление при апгрейде), не имеет вызовов `journalctl` и не читает `clash_secret`; дашборд `:9099` читает `0640 root:vpnstatus` `/run/host-vpn/status-snapshot.json` и `/var/log/host-vpn/sing-box.log`, а также `0644` `/run/host-vpn/status.env` (под `ProtectSystem=strict`, `InaccessiblePaths=-/etc/host-vpn -/var/lib/host-vpn`; основной `0644` `/var/lib/host-vpn/nodes.metrics.json` закрыт `InaccessiblePaths`, из `/run/host-vpn/` опционально читаются только синхронизированные несекретные кэши `nodes.metrics.json` / `ip_reputation_cache.json`).
+- **`D6` (жёсткая блокировка 6 cloud/host metadata CIDRs):** адреса `169.254.169.254/32`, `169.254.170.2/32`, `169.254.169.250/32`, `169.254.169.253/32`, `fd00:ec2::254/128` и `100.100.100.200/32` отклоняются строго **выше** `fwmark 0xff`, `bootstrap`, `captive-portal`, LAN и Tailscale (с вычитанием из `route_exclude_address`, включая `100.100.100.200/32` из `100.64.0.0/10`).
+- **Атомарный `iptables-restore` / `ip6tables-restore`:** переключение правил переведено на атомарную загрузку выделенных цепочек без окон утечки.
+- **2-шаговый `VPN_SUB_SEND_HWID=auto` с защитой `nekobox`:** для обычных `https://` URL шаг 1 выполняется без `x-hwid`, шаг 2 с `Happ/...` + `x-hwid` запускается только по сигналу панели/UA/0 валидных узлов; `happ://...` стартуют с шага 2; профиль `nekobox` никогда не получает `x-hwid` даже при `hwid=on`.
+- **Строгий TLS без pinless Xray-флагов:** флаги `disableSystemRoot` и `allowInsecureIfPinnedPeerCertificate` без реального непустого пина сертификата отклоняются при `VPN_ALLOW_INSECURE=0`.
+- **Fail-closed `OnFailure` без `ExecStop=teardown`:** `host-vpn-killswitch.service` и `host-vpn-sing-box.service` используют `OnFailure=host-vpn-killswitch-failclosed.service` (lockdown только в выделенных цепочках/таблице, без `ExecStop=teardown` и без flush `OUTPUT`).
+- **Защита `diag --out` от `/tmp` `chown`:** при записи отчёта по явному пути `--out <path>` fallback-смена владельца (при отсутствии `setfacl`) выполняется строго на самом файле (`0600`), никогда не затрагивая родительские директории вроде `/tmp`.
+
+### Stage 3 — `locale_sync`, DNS/bootstrap-инварианты, `captive-portal`, нативный `nftables` и non-`systemd` шаблоны (`4627ef1`)
+- **`lib/ubuntu_vpn/locale_sync.py`:** fail-soft синхронизация системной таймзоны (`VPN_SYNC_TIMEZONE=1`) и опциональной локали (`VPN_SYNC_LOCALE=0`) строго через `curl -4 --proxy socks5h://127.0.0.1:${VPN_MIXED_PORT}` (HTTPS-only, SSRF-guard, отказ в `direct`/`STOPPED`), однократный `0600` `O_NOFOLLOW` бэкап `locale_sync.orig.json`, сериализация `flock`, поддержка `systemd` (`timedatectl`/`localectl`) и fallback (`/etc/localtime` + `/run/host-vpn/locale.env`), автооткат при `stop`/`direct`/`teardown`/`uninstall`.
+- **`route.default_domain_resolver: "dns-remote"` и инвариант bootstrap без петель:** весь трафик DNS перехватывается `hijack-dns` и уходит через `dns-remote`; прокси/detour/upstream outbound с **доменным именем** получает `"domain_resolver": "dns-direct"`, а с **литеральным IP** — строго без `domain_resolver`.
+- **`VPN_TUN_AUTO_REDIRECT=0`:** `tun-in.auto_redirect` выключен по умолчанию для предсказуемой совместимости с `UFW`, `firewalld`, Docker и кастомными ядрами VM.
+- **`vpn-ctl captive-portal`:** временное окно авторизации на публичном Wi-Fi (дефолт `180s`, жёсткий предел `600s`) с автоматическим закрытием `vpn-watchdog.sh` по истечении TTL / скачку часов / битому или осиротевшему lock-файлу; все 6 metadata CIDRs остаются жёстко заблокированы выше `captive-portal`.
+- **Полный нативный движок `nftables`:** выделенная таблица `table inet host_vpn` (`priority filter - 10`, цепочки `output`, `forward`, `bootstrap`, `captive_portal`, `dns_nat`, `postrouting`, `mss_clamp`) без зависимости от `iptables`-обёрток.
+- **Кросс-дистро шаблоны и `elogind`:** поставляются `init/openrc/*`, `init/runit/*` (включая early-boot `host-vpn-killswitch.sh`), `init/supervisor/host-vpn.conf` и установка sleep-хука в `elogind` (`system-sleep`). *(Примечание: `lib/ubuntu_vpn/redaction.py` продолжает обновлять convenience-симлинк `diag/latest`; в документации рекомендовано опираться на явный timestamped путь `diag-YYYYMMDD-HHMMSS/diag-report.txt` или `--out <path>`.)*
+
+### Stage 4A (`f8f8e18`) & Stage 4B (`c09b9bf`) — Browser Consistency и изоляция `host-vpn`
+- **Stage 4A (`f8f8e18`):** добавлен `scripts/check-browser-consistency.sh` (`vpn-ctl consistency [--json|--dry-run]`), выполняющий read-only проверку совпадения выходного GeoIP (строго через `socks5h`) с системными `timezone`, `locale`, DNS-настройками и `VPN_IPV6_MODE` (`MATCH` / `WARN` / `MISMATCH`); в `README.md` зафиксирована граница между сетевым/системным слоями и браузерным профилем (предпочтительны CDP/настройки профиля над хрупким JS-спуфингом, а также предупреждение про GNOME Automatic Time Zone / `geoclue`).
+- **Stage 4B (`c09b9bf`):** выполнена атомарная изоляция пространства имён **`devinfra` → `host-vpn`**:
+  - пути: `/etc/host-vpn`, `/var/lib/host-vpn`, `/run/host-vpn`, `/var/log/host-vpn`, `/usr/local/lib/host-vpn`;
+  - файрвол: цепочки `HOSTVPN_*` и таблица `table inet host_vpn`;
+  - сервисы, хуки и Polkit: `host-vpn-*`, `90-host-vpn`, `host-vpn-sleep`, `io.hostvpn.vpn.policy`;
+  - безопасная двухфазная zero-config миграция в `install.sh`: `Step 3a` (копирование конфигов `0600` и state-файлов с отказом от симлинков и переписыванием путей `cache.db`) и `Step 10b` (остановка/удаление старых `devinfra-*`, хуков, Polkit и правил `DEVINFRA_*` / `table inet devinfra_vpn` **строго после** успешного прохождения `sync-config`, `sing-box check -c` и `vpn-ctl init`).
+
+### Stage 5 — Финальная полировка, паритет `nftables` в sleep-хуке, CI/V2-гейт и плейбук `V3`
+- **Паритет `nftables` в `hooks/host-vpn-sleep`:** проверка `verify_live_killswitch` перед `systemd-timesyncd try-restart` при выходе из сна распространена на нативный бэкенд `table inet host_vpn` наравне с `HOSTVPN_OUT` / `HOSTVPN_OUT6` (исключение NTP-утечки на `nftables`-хостах).
+- **Усиленный CI/V2-гейт (`scripts/verify-all.sh`):** расширенный набор **`157+` автотестов** (`0 skipped`), проверка LF-only, `+x`, `bash -n`/`shellcheck`, `py_compile`/stdlib-only/`ruff`, инварианты Anti-Regression Contract, benchmark 1000 узлов из 2 подписок **`< 100 мс`** (SLO `< 250 мс`) и валидация конфигов реальным бинарником **`sing-box 1.12.8 check -c`**.
+- **Обновлённый `V3_ACCEPTANCE.md`:** полностью переписан под `host-vpn` (`v3.1`) и структурирован по **4 целевым сценариям** (реальный Ubuntu-хост и zero-config миграция с `devinfra-vpn`, Ubuntu VM + SSH/LAN + Docker, публичный Wi-Fi с `captive-portal`, `locale_sync` + `consistency` + чистый профиль браузера).
+
+### Актуальная граница `V2` vs `V3` (релиз `v3.1`)
+1. **Подтверждено автоматически (`V2`):** модульный пакет `lib/ubuntu_vpn/`, bash-контроллер и хуки (включая паритет `nftables`), шаблоны `systemd`/`openrc`/`runit`/`supervisor`, двухфазная миграция `devinfra` → `host-vpn` в изолированных staging-rootfs, изоляция `vpnstatus`/`x-hwid`, `locale_sync`, `consistency`, `captive-portal`, канареечная редакция секретов, **`157+` автотестов (`0 skipped`)**, `< 100 мс` benchmark 1000 узлов и реальный `sing-box 1.12.8 check -c`. Живые `iptables`/`nftables`, TUN-интерфейс и `systemd` рабочего хоста в ходе разработки не затрагивались.
+2. **Требует живой приёмки пользователем (`V3`) перед слиянием Draft PR в `main`:** прогон 4 сценариев из обновлённого [`V3_ACCEPTANCE.md`](V3_ACCEPTANCE.md) на реальной Ubuntu-машине/VM (включая апгрейд поверх `devinfra-vpn`, реальные подписки Happ/NekoBox, Docker/SSH/LAN, публичный Wi-Fi `captive-portal`, проверку `ipinfo.io`/`ipleak.net`/`dnsleaktest.com`/`whoerip.com` и откат таймзоны при `direct`/`stop`).

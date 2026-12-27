@@ -8,7 +8,7 @@ import re
 import urllib.parse
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from ubuntu_vpn.config import is_low_priority_tag
+from ubuntu_vpn.config import is_low_priority_tag, log
 from ubuntu_vpn.parsers.uris import (
     decode_subscription_payload,
     outbound_to_share_uri,
@@ -161,8 +161,13 @@ def parse_json_subscription_payload(
         "pinned_tls_compat": 0,
         "selected": 0,
     }
-    inc_re = re.compile(node_filter, re.IGNORECASE) if node_filter.strip() else None
-    exc_re = re.compile(node_exclude, re.IGNORECASE) if node_exclude.strip() else None
+    try:
+        inc_re = re.compile(node_filter, re.IGNORECASE) if node_filter.strip() else None
+        exc_re = re.compile(node_exclude, re.IGNORECASE) if node_exclude.strip() else None
+    except re.error as exc:
+        log(f"ERROR: Invalid node filter/exclude regex ({exc}); rejecting JSON payload fail-closed")
+        stats["skipped_invalid"] += 1
+        return [], stats, "json"
 
     docs: List[Dict[str, Any]] = []
     if isinstance(parsed_obj, dict):
@@ -224,8 +229,16 @@ def parse_json_subscription_payload(
                 visited = {str(item.get("tag") or "").strip()}
                 cur_dp = _extract_xray_dialer_proxy(item)
                 chain_broken = False
-                while cur_dp and cur_dp in by_xray_tag and len(chain_hops) < 4:
+                while cur_dp and cur_dp in by_xray_tag:
                     if cur_dp in visited:
+                        log(f"Rejecting Xray node '{p_node.get('tag')}': cyclic dialerProxy chain at '{cur_dp}'")
+                        stats["skipped_invalid"] += 1
+                        chain_broken = True
+                        break
+                    if len(chain_hops) >= 4:
+                        log(f"Rejecting Xray node '{p_node.get('tag')}': dialerProxy chain exceeds 4 hops")
+                        stats["skipped_invalid"] += 1
+                        chain_broken = True
                         break
                     visited.add(cur_dp)
                     hop_raw = by_xray_tag[cur_dp]
@@ -340,7 +353,7 @@ def _select_balanced_nodes(
         all_ordered.extend(other)
         return all_ordered
 
-    cap = max(1, max_nodes)
+    cap = max(1, min(200, int(max_nodes)))
     if not present_protos:
         return other[:cap]
 
@@ -423,8 +436,13 @@ def parse_subscription_uris(
         "selected": 0,
     }
 
-    inc_re = re.compile(node_filter, re.IGNORECASE) if node_filter.strip() else None
-    exc_re = re.compile(node_exclude, re.IGNORECASE) if node_exclude.strip() else None
+    try:
+        inc_re = re.compile(node_filter, re.IGNORECASE) if node_filter.strip() else None
+        exc_re = re.compile(node_exclude, re.IGNORECASE) if node_exclude.strip() else None
+    except re.error as exc:
+        log(f"ERROR: Invalid node filter/exclude regex ({exc}); rejecting URIs fail-closed")
+        stats["skipped_invalid"] += 1
+        return [], stats
 
     seen_keys = set()
     parsed_nodes: List[Dict[str, Any]] = []

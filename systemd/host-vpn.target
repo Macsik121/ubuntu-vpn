@@ -1,0 +1,7 @@
+[Unit]
+Description=host-vpn — Native Linux Host VPN Stack
+Wants=host-vpn-killswitch.service host-vpn-sing-box.service host-vpn-watchdog.service host-vpn-status.service host-vpn-updater.timer
+After=host-vpn-killswitch.service
+
+[Install]
+WantedBy=multi-user.target

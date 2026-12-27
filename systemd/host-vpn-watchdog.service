@@ -1,0 +1,20 @@
+[Unit]
+Description=host-vpn — L7 Tunnel Watchdog & Auto-Failover Daemon
+After=host-vpn-sing-box.service
+Wants=host-vpn-sing-box.service
+PartOf=host-vpn.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/host-vpn/vpn-watchdog.sh
+Restart=always
+RestartSec=5
+TimeoutStopSec=25
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/host-vpn /run/host-vpn /var/log/host-vpn
+
+[Install]
+WantedBy=host-vpn.target multi-user.target

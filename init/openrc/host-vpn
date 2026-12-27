@@ -1,0 +1,22 @@
+#!/sbin/openrc-run
+
+name="host-vpn"
+description="host-vpn — Native Linux Host VPN Stack"
+
+depend() {
+    need host-vpn-killswitch host-vpn-sing-box host-vpn-watchdog host-vpn-status
+}
+
+start() {
+    return 0
+}
+
+stop() {
+    # Stop runtime daemons while keeping host-vpn-killswitch armed (fail-closed).
+    if command -v rc-service >/dev/null 2>&1; then
+        for _svc in host-vpn-watchdog host-vpn-status host-vpn-sing-box; do
+            rc-service --ifstarted --nodeps "$_svc" stop >/dev/null 2>&1 || true
+        done
+    fi
+    return 0
+}

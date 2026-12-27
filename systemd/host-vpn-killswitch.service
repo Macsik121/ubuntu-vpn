@@ -1,0 +1,16 @@
+[Unit]
+Description=host-vpn — Host-Safe Boot Kill-Switch (0ms boot leak window)
+DefaultDependencies=no
+Before=network-pre.target ufw.service systemd-resolved.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+PartOf=host-vpn.target
+OnFailure=host-vpn-killswitch-failclosed.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/vpn-ctl init
+
+[Install]
+WantedBy=sysinit.target host-vpn.target

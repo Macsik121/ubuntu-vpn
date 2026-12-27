@@ -13,7 +13,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from ubuntu_vpn import SCHEMA_VERSION
-from ubuntu_vpn.config import RUN_VPN_DIR, STATE_DIR, is_ssrf_host, log
+from ubuntu_vpn.config import RUN_VPN_DIR, STATE_DIR, is_ssrf_host, write_atomic_bytes
 from ubuntu_vpn.locking import LockTimeoutError, acquire_metrics_lock
 
 IP_REPUTATION_CACHE_FILENAME = "ip_reputation_cache.json"
@@ -52,25 +52,24 @@ def load_ip_reputation_cache(state_dir: Optional[str] = None) -> Dict[str, Any]:
     return _empty_rep_cache()
 
 
+def _save_ip_reputation_cache_unlocked(cache_obj: Dict[str, Any], state_dir: Optional[str] = None) -> None:
+    base_state = state_dir or STATE_DIR
+    path = os.path.join(base_state, IP_REPUTATION_CACHE_FILENAME)
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        "entry_ip": dict(cache_obj.get("entry_ip") or {}),
+        "exit_ip": dict(cache_obj.get("exit_ip") or {}),
+    }
+    raw = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    write_atomic_bytes(path, raw, mode=0o644)
+
+
 def save_ip_reputation_cache(cache_obj: Dict[str, Any], state_dir: Optional[str] = None) -> None:
     """Atomically persist non-secret IP reputation TTL cache (0644, schema_version=1)."""
-    base_state = state_dir or STATE_DIR
     try:
         with acquire_metrics_lock(run_dir=RUN_VPN_DIR, timeout=10.0):
-            os.makedirs(base_state, exist_ok=True)
-            path = os.path.join(base_state, IP_REPUTATION_CACHE_FILENAME)
-            tmp = f"{path}.tmp.{os.getpid()}"
-            payload = {
-                "schema_version": SCHEMA_VERSION,
-                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
-                "entry_ip": dict(cache_obj.get("entry_ip") or {}),
-                "exit_ip": dict(cache_obj.get("exit_ip") or {}),
-            }
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, ensure_ascii=False)
-                f.write("\n")
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, path)
+            _save_ip_reputation_cache_unlocked(cache_obj, state_dir=state_dir)
     except (OSError, LockTimeoutError):
         pass
 
@@ -120,43 +119,48 @@ def upsert_ip_reputation_cache(
     state_dir: Optional[str] = None,
     now_ts: Optional[float] = None,
 ) -> None:
+    """Full RMW update of ip_reputation_cache.json under metrics.lock (V3-NEW-14)."""
     if kind not in {"entry_ip", "exit_ip"} or not entries:
         return
     now = time.time() if now_ts is None else float(now_ts)
-    cache_obj = load_ip_reputation_cache(state_dir)
-    # Prune expired entries across both buckets to bound file size cleanly
-    for b_kind, b_ttl in (("entry_ip", ENTRY_IP_TTL_SECONDS), ("exit_ip", EXIT_IP_TTL_SECONDS)):
-        bucket = cache_obj.get(b_kind) or {}
-        cache_obj[b_kind] = {
-            k: v
-            for k, v in bucket.items()
-            if isinstance(v, dict) and (now - float(v.get("checked_ts") or 0.0)) <= b_ttl
-        }
-    target_bucket = cache_obj[kind]
-    is_exit = (kind == "exit_ip")
-    for raw_ip, val in entries.items():
-        ip_s = (raw_ip or "").strip()
-        if not ip_s or is_ssrf_host(ip_s) or not isinstance(val, dict) or not val.get("ip_flag"):
-            continue
-        try:
-            ipaddress.IPv4Address(ip_s)
-        except ValueError:
-            continue
-        rec = {
-            "kind": kind,
-            "checked_ts": now,
-            "ip_flag": str(val.get("ip_flag") or "CLEAN"),
-            "ip_flags": list(val.get("ip_flags") or []),
-            "hosting": bool(val.get("hosting", False)),
-            "proxy": bool(val.get("proxy", False)),
-            "mobile": bool(val.get("mobile", False)),
-            "is_vpn": bool(val.get("is_vpn", False)),
-            "country": str(val.get("country") or ""),
-            "org": str(val.get("org") or ""),
-            "verified_exit": is_exit,
-        }
-        target_bucket[ip_s] = rec
-    save_ip_reputation_cache(cache_obj, state_dir=state_dir)
+    try:
+        with acquire_metrics_lock(run_dir=RUN_VPN_DIR, timeout=10.0):
+            cache_obj = load_ip_reputation_cache(state_dir)
+            # Prune expired entries across both buckets to bound file size cleanly
+            for b_kind, b_ttl in (("entry_ip", ENTRY_IP_TTL_SECONDS), ("exit_ip", EXIT_IP_TTL_SECONDS)):
+                bucket = cache_obj.get(b_kind) or {}
+                cache_obj[b_kind] = {
+                    k: v
+                    for k, v in bucket.items()
+                    if isinstance(v, dict) and (now - float(v.get("checked_ts") or 0.0)) <= b_ttl
+                }
+            target_bucket = cache_obj[kind]
+            is_exit = (kind == "exit_ip")
+            for raw_ip, val in entries.items():
+                ip_s = (raw_ip or "").strip()
+                if not ip_s or is_ssrf_host(ip_s) or not isinstance(val, dict) or not val.get("ip_flag"):
+                    continue
+                try:
+                    ipaddress.IPv4Address(ip_s)
+                except ValueError:
+                    continue
+                rec = {
+                    "kind": kind,
+                    "checked_ts": now,
+                    "ip_flag": str(val.get("ip_flag") or "CLEAN"),
+                    "ip_flags": list(val.get("ip_flags") or []),
+                    "hosting": bool(val.get("hosting", False)),
+                    "proxy": bool(val.get("proxy", False)),
+                    "mobile": bool(val.get("mobile", False)),
+                    "is_vpn": bool(val.get("is_vpn", False)),
+                    "country": str(val.get("country") or ""),
+                    "org": str(val.get("org") or ""),
+                    "verified_exit": is_exit,
+                }
+                target_bucket[ip_s] = rec
+            _save_ip_reputation_cache_unlocked(cache_obj, state_dir=state_dir)
+    except (OSError, LockTimeoutError):
+        pass
 
 def classify_ip_reputation(
     hosting: bool = False,
@@ -280,9 +284,9 @@ def _batch_check_ip_reputation(
     now_ts: Optional[float] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """
-    Bulk-check VPN/Proxy/Hosting/Mobile flags for up to hundreds of IPs using the 24h
-    `entry_ip` disk TTL cache (`ip_reputation_cache.json`), querying `ip-api.com/batch`
-    (and HTTPS `api.ipapi.is/?q=<ip>` fallback) ONLY for uncached or expired IPs.
+    HTTPS-only bulk IP reputation lookup (V3-NEW-10: drops cleartext http://ip-api.com/batch).
+    Uses the 24h `entry_ip` disk TTL cache (`ip_reputation_cache.json`) and queries
+    `https://api.ipapi.is/?q=<ip>` ONLY for uncached or expired IPs.
     """
     unique_ips: List[str] = []
     seen = set()
@@ -327,94 +331,26 @@ def _batch_check_ip_reputation(
 
     fresh_fetched: Dict[str, Dict[str, Any]] = {}
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    fields = "query,status,countryCode,isp,org,as,mobile,proxy,hosting"
-    for offset in range(0, len(uncached_ips), 100):
-        chunk = uncached_ips[offset : offset + 100]
-        body = json.dumps(chunk).encode("utf-8")
-        last_exc: Optional[Exception] = None
-        rows: Any = None
-        for attempt in range(2):
-            req = urllib.request.Request(
-                f"http://ip-api.com/batch?fields={fields}",
-                data=body,
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": "ubuntu-vpn-urltest/2.1",
-                },
-                method="POST",
-            )
-            try:
-                with opener.open(req, timeout=timeout) as resp:
-                    rows = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                last_exc = None
+    rate_limited = False
+    batch_slice = uncached_ips[:60]
+    req_timeout = min(8.0, max(2.0, float(timeout)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(batch_slice))) as pool:
+        for start in range(0, len(batch_slice), 6):
+            if rate_limited:
                 break
-            except urllib.error.HTTPError as exc:
-                last_exc = exc
-                if exc.code == 429:
-                    break
-                if attempt == 0:
-                    time.sleep(0.6)
-            except Exception as exc:
-                last_exc = exc
-                if attempt == 0:
-                    time.sleep(0.6)
-        if last_exc is not None:
-            log(f"Batch IP reputation lookup warning (ip-api.com offset={offset}): {last_exc}")
-            continue
-        if not isinstance(rows, list):
-            continue
-        for row in rows:
-            if not isinstance(row, dict) or row.get("status") != "success":
-                continue
-            q_ip = str(row.get("query") or "").strip()
-            if not q_ip:
-                continue
-            hosting = bool(row.get("hosting", False))
-            proxy = bool(row.get("proxy", False))
-            mobile = bool(row.get("mobile", False))
-            ip_flag, ip_flags = classify_ip_reputation(
-                hosting=hosting,
-                proxy=proxy,
-                mobile=mobile,
-            )
-            rec_row = {
-                "ip_flag": ip_flag,
-                "ip_flags": ip_flags,
-                "hosting": hosting,
-                "proxy": proxy,
-                "mobile": mobile,
-                "country": str(row.get("countryCode") or "").strip(),
-                "org": str(row.get("as") or row.get("org") or row.get("isp") or "").strip(),
-                "verified_exit": False,
-            }
-            out[q_ip] = rec_row
-            fresh_fetched[q_ip] = rec_row
-
-    # HTTPS fallback via api.ipapi.is/?q=<ip> if ip-api.com/batch failed or missed IPs
-    missing = [ip for ip in uncached_ips if ip not in out]
-    if missing:
-        log(
-            f"IP reputation fallback: checking {min(len(missing), 60)}/{len(missing)} remaining IPs via https://api.ipapi.is/"
-        )
-        rate_limited = False
-        batch_slice = missing[:60]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(batch_slice))) as pool:
-            for start in range(0, len(batch_slice), 6):
-                if rate_limited:
-                    break
-                sub = batch_slice[start : start + 6]
-                futs = [pool.submit(_check_single_ip_via_ipapi_is, ip_s, opener, 8.0) for ip_s in sub]
-                for fut in concurrent.futures.as_completed(futs):
-                    try:
-                        ip_s, rep_data, code = fut.result()
-                        if rep_data:
-                            rep_data["verified_exit"] = False
-                            out[ip_s] = rep_data
-                            fresh_fetched[ip_s] = rep_data
-                        elif code == 429:
-                            rate_limited = True
-                    except Exception:
-                        pass
+            sub = batch_slice[start : start + 6]
+            futs = [pool.submit(_check_single_ip_via_ipapi_is, ip_s, opener, req_timeout) for ip_s in sub]
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    ip_s, rep_data, code = fut.result()
+                    if rep_data:
+                        rep_data["verified_exit"] = False
+                        out[ip_s] = rep_data
+                        fresh_fetched[ip_s] = rep_data
+                    elif code == 429:
+                        rate_limited = True
+                except Exception:
+                    pass
 
     if use_disk_cache and fresh_fetched:
         upsert_ip_reputation_cache(

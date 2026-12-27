@@ -3,7 +3,7 @@
 # ubuntu-vpn — Ensure Pinned sing-box 1.12.8 Binary in .tools/sing-box
 #
 # 1. Reuses .tools/sing-box if already present at pinned version 1.12.8.
-# 2. Reuses locally installed /usr/local/lib/devinfra-vpn/sing-box (or PATH) if
+# 2. Reuses locally installed /usr/local/lib/host-vpn/sing-box (or PATH) if
 #    it matches version 1.12.8 (enabling fast offline V2 verification).
 # 3. Otherwise downloads official sing-box 1.12.8 release tarball and verifies
 #    its pinned SHA256 digest before extracting to .tools/sing-box.
@@ -33,7 +33,7 @@ fi
 
 mkdir -p "$TOOLS_DIR"
 
-for local_cand in "/usr/local/lib/devinfra-vpn/sing-box" "$(command -v sing-box 2>/dev/null || true)"; do
+for local_cand in "/usr/local/lib/host-vpn/sing-box" "$(command -v sing-box 2>/dev/null || true)"; do
     if [[ -n "$local_cand" ]] && is_pinned_version "$local_cand"; then
         cp -f "$local_cand" "${TARGET_BIN}.tmp.$$"
         chmod 0755 "${TARGET_BIN}.tmp.$$"

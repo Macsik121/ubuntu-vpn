@@ -1,11 +1,11 @@
 """
 Inter-process synchronization (`fcntl.flock`) and batch bootstrap-allow windowing.
 
-- `ctl.lock`     (/run/devinfra-vpn/ctl.lock): exclusive lock for mutating control-plane
+- `ctl.lock`     (/run/host-vpn/ctl.lock): exclusive lock for mutating control-plane
                  operations (`update`, `select`, `init`, `strict`, `direct`, `fallback`, `proxy`).
                  Supports safe ancestor->child re-entrancy via `VPN_CTL_LOCK_OWNER` so direct
                  subprocesses (`vpn-ctl` -> `ubuntu_vpn`) never deadlock against their parent.
-- `metrics.lock` (/run/devinfra-vpn/metrics.lock): short exclusive lock combined with an
+- `metrics.lock` (/run/host-vpn/metrics.lock): short exclusive lock combined with an
                  in-process `RLock` for atomic read-modify-write on `nodes.metrics.json`,
                  `sources.state.json`, and `ip_reputation_cache.json`.
 """
@@ -15,31 +15,61 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import ipaddress
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
 from typing import Any, Callable, Generator, Iterable, List, Optional, Tuple
 
 _METRICS_THREAD_LOCK = threading.RLock()
-_VALID_BOOTSTRAP_HOST_RE = re.compile(r"^[a-zA-Z0-9.-]+$")
+_RFC1123_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 class LockTimeoutError(RuntimeError):
     """Raised when an inter-process flock cannot be acquired within the deadline."""
 
 
+class UnsafeLockDirError(PermissionError):
+    """Raised when a lock directory violates symlink/type/owner safety checks."""
+
+
+def _ensure_safe_dir(path: str, mode: int = 0o700, *, check_owner: bool = False) -> None:
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise UnsafeLockDirError(f"Refusing symlink lock directory: {path}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise UnsafeLockDirError(f"Lock path is not a directory: {path}")
+        if check_owner:
+            if st.st_uid != os.geteuid():
+                raise UnsafeLockDirError(f"Lock directory {path} owned by UID {st.st_uid}, expected {os.geteuid()}")
+            cur_mode = stat.S_IMODE(st.st_mode)
+            if (cur_mode & 0o077) != 0:
+                os.chmod(path, mode)
+    else:
+        os.makedirs(path, mode=mode, exist_ok=True)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise UnsafeLockDirError(f"Unsafe lock directory created: {path}")
+        if check_owner:
+            os.chmod(path, mode)
+
+
 def _resolve_lock_dir(run_dir: Optional[str] = None) -> str:
-    candidate = (run_dir or os.environ.get("HOST_VPN_RUN_DIR") or "/run/devinfra-vpn").strip()
+    candidate = (run_dir or os.environ.get("HOST_VPN_RUN_DIR") or "/run/host-vpn").strip()
     try:
-        os.makedirs(candidate, exist_ok=True)
+        _ensure_safe_dir(candidate, mode=0o750, check_owner=False)
         if os.access(candidate, os.W_OK | os.X_OK):
             return candidate
+    except UnsafeLockDirError:
+        raise
     except OSError:
         pass
-    fallback = os.path.join(tempfile.gettempdir(), f"devinfra-vpn-locks-{os.geteuid()}")
-    os.makedirs(fallback, exist_ok=True)
+    fallback = os.path.join(tempfile.gettempdir(), f"host-vpn-locks-{os.geteuid()}")
+    _ensure_safe_dir(fallback, mode=0o700, check_owner=True)
     return fallback
 
 
@@ -81,7 +111,7 @@ def _open_and_flock(lock_path: str, timeout: float) -> int:
     flags = os.O_RDWR | os.O_CREAT
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(lock_path, flags, 0o644)
+    fd = os.open(lock_path, flags, 0o600)
     deadline = time.monotonic() + max(0.0, float(timeout))
     sleep_step = 0.01
     try:
@@ -119,7 +149,7 @@ def acquire_ctl_lock(
     existing_owner = (os.environ.get("VPN_CTL_LOCK_OWNER") or "").strip()
     if ":" in existing_owner:
         pid_s, owned_path = existing_owner.split(":", 1)
-        if pid_s.isdigit() and os.path.realpath(owned_path) == lock_path:
+        if pid_s.isascii() and pid_s.isdigit() and os.path.realpath(owned_path) == lock_path:
             if _is_live_ancestor_or_self(int(pid_s)):
                 yield lock_path
                 return
@@ -167,20 +197,36 @@ def acquire_metrics_lock(
                 pass
 
 
+def _is_valid_bootstrap_host(host: str) -> bool:
+    """Validate RFC 1123 hostname (no leading/trailing '-') or public IP, rejecting SSRF."""
+    from ubuntu_vpn.config import is_ssrf_host
+
+    if not host or len(host) > 253 or host.startswith(".") or host.endswith(".") or ".." in host:
+        return False
+    if is_ssrf_host(host):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host.split(".")
+    return all(bool(_RFC1123_LABEL_RE.fullmatch(lbl)) for lbl in labels)
+
+
 def normalize_bootstrap_hosts(hosts: Iterable[str]) -> Tuple[str, ...]:
-    """Validate, lowercase, and deduplicate bootstrap hostnames preserving order."""
+    """Validate (RFC 1123 + non-SSRF), IDNA-lowercase, and deduplicate bootstrap hostnames."""
     seen = set()
     ordered: List[str] = []
     for raw in hosts:
-        h = (raw or "").strip().lower()
-        if not h or h in seen:
+        h = (raw or "").strip().strip("[]").rstrip(".").lower()
+        if not h:
             continue
-        if (
-            not _VALID_BOOTSTRAP_HOST_RE.fullmatch(h)
-            or h.startswith(".")
-            or h.endswith(".")
-            or ".." in h
-        ):
+        try:
+            h = h.encode("idna").decode("ascii").lower()
+        except (UnicodeError, ValueError):
+            continue
+        if h in seen or not _is_valid_bootstrap_host(h):
             continue
         seen.add(h)
         ordered.append(h)
@@ -195,7 +241,7 @@ def bootstrap_hosts_window(
     """
     Open a single batched `bootstrap-allow` window across all unique subscription hosts
     BEFORE parallel workers start, and revoke ONCE in `finally` after all workers finish.
-    Eliminates per-worker `iptables -F DEVINFRA_BS` race conditions.
+    Eliminates per-worker `iptables -F HOSTVPN_BS` race conditions.
     """
     unique_hosts = normalize_bootstrap_hosts(hosts)
     if not unique_hosts:

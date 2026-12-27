@@ -57,3 +57,7 @@ jobs:
           bash install.sh --dry-run
           bash uninstall.sh --dry-run --purge
           bash lib/vpn-diag.sh --dry-run
+          bash scripts/check-browser-consistency.sh --dry-run
+          for f in init/runit/host-vpn-sing-box/run init/runit/host-vpn-watchdog/run init/runit/host-vpn-status/run init/runit/host-vpn-killswitch.sh; do
+            sh -n "$f"
+          done

@@ -20,7 +20,7 @@ if str(ROOT / "lib") not in sys.path:
 def find_singbox_binary() -> str:
     for cand in (
         str(ROOT / ".tools" / "sing-box"),
-        "/usr/local/lib/devinfra-vpn/sing-box",
+        "/usr/local/lib/host-vpn/sing-box",
         shutil.which("sing-box") or "",
     ):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
@@ -549,22 +549,26 @@ class TestServerReliabilityV301(unittest.TestCase):
         from ubuntu_vpn import catalog, ctl
 
         # 1. Two-attempt probe-egress recovers when cold-DNS wave 1 fails and wave 2 returns 204
-        #    (ignore_cleanup_errors: straggler fake-curl probes may still touch files during rmtree)
+        #    (uses kernel-released fcntl.flock so killed/straggler probes can never deadlock a lock dir)
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             counter_file = Path(tmp) / "calls"
-            lock_dir = Path(tmp) / "lk"
+            lock_file = Path(tmp) / "calls.lock"
             fake_curl = Path(tmp) / "curl"
             fake_curl.write_text(
-                "#!/usr/bin/env bash\n"
-                # Bounded spin-lock: straggler probes must not loop forever once tmp is cleaned up
-                f'for _ in $(seq 300); do mkdir "{lock_dir}" 2>/dev/null && break; '
-                f'[[ -d "{tmp}" ]] || {{ printf "000"; exit 28; }}; sleep 0.01; done\n'
-                f'n=0; [[ -f "{counter_file}" ]] && n=$(cat "{counter_file}")\n'
-                "n=$((n + 1))\n"
-                f'printf "%s" "$n" > "{counter_file}"\n'
-                f'rmdir "{lock_dir}"\n'
-                'if (( n <= 2 )); then printf "000"; exit 28; fi\n'
-                'printf "204"\n',
+                f"#!{sys.executable}\n"
+                "import fcntl, sys\n"
+                "from pathlib import Path\n"
+                f"cnt_p = Path({str(counter_file)!r})\n"
+                f"lk_p = Path({str(lock_file)!r})\n"
+                "with open(lk_p, 'a+') as lf:\n"
+                "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
+                "    n = int(cnt_p.read_text().strip()) if cnt_p.is_file() and cnt_p.read_text().strip() else 0\n"
+                "    n += 1\n"
+                "    cnt_p.write_text(str(n))\n"
+                "if n <= 2:\n"
+                "    sys.stdout.write('000')\n"
+                "    sys.exit(28)\n"
+                "sys.stdout.write('204')\n",
                 encoding="utf-8",
             )
             os.chmod(fake_curl, 0o755)
@@ -650,10 +654,68 @@ class TestServerReliabilityV301(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp) / "run"
             state_dir = Path(tmp) / "state"
+            mock_bin = Path(tmp) / "bin"
             run_dir.mkdir()
             state_dir.mkdir()
+            mock_bin.mkdir()
             (run_dir / "mode").write_text("strict\n", encoding="utf-8")
             (run_dir / "state").write_text("UP\n", encoding="utf-8")
+
+            fake_ipt4 = mock_bin / "iptables-nft"
+            fake_ipt4.write_text(
+                '#!/usr/bin/env bash\n'
+                'table="filter"; chain=""\n'
+                'while [ "$#" -gt 0 ]; do case "$1" in -t) table="$2"; shift 2 ;; -S) chain="$2"; shift 2 ;; -w) shift 2 ;; *) shift ;; esac; done\n'
+                'case "${table}:${chain}" in\n'
+                '  filter:OUTPUT) echo "-A OUTPUT -j HOSTVPN_OUT" ;;\n'
+                '  filter:HOSTVPN_OUT)\n'
+                '    printf "%s\\n" \\\n'
+                '      "-A HOSTVPN_OUT -d 169.254.169.254/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 169.254.170.2/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 169.254.169.250/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 169.254.169.253/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 100.100.100.200/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -m mark --mark 0xff -j ACCEPT" \\\n'
+                '      "-A HOSTVPN_OUT -j HOSTVPN_BS" \\\n'
+                '      "-A HOSTVPN_OUT -p udp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -p tcp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -p udp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -p tcp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -j REJECT" ;;\n'
+                '  filter:HOSTVPN_BS) echo "-N HOSTVPN_BS" ;;\n'
+                '  nat:OUTPUT) echo "-A OUTPUT -j HOSTVPN_DNS_NAT" ;;\n'
+                '  nat:HOSTVPN_DNS_NAT)\n'
+                '    printf "%s\\n" \\\n'
+                '      "-A HOSTVPN_DNS_NAT -p udp --dport 53 -j REDIRECT --to-ports 1053" \\\n'
+                '      "-A HOSTVPN_DNS_NAT -p tcp --dport 53 -j REDIRECT --to-ports 1053" ;;\n'
+                '  filter:FORWARD) echo "-A FORWARD -j HOSTVPN_FWD" ;;\n'
+                '  filter:HOSTVPN_FWD) echo "-A HOSTVPN_FWD -j REJECT" ;;\n'
+                'esac\nexit 0\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_ipt4, 0o755)
+            fake_ipt6 = mock_bin / "ip6tables-nft"
+            fake_ipt6.write_text(
+                '#!/usr/bin/env bash\n'
+                'table="filter"; chain=""\n'
+                'while [ "$#" -gt 0 ]; do case "$1" in -t) table="$2"; shift 2 ;; -S) chain="$2"; shift 2 ;; -w) shift 2 ;; *) shift ;; esac; done\n'
+                'case "${table}:${chain}" in\n'
+                '  filter:OUTPUT) echo "-A OUTPUT -j HOSTVPN_OUT6" ;;\n'
+                '  filter:HOSTVPN_OUT6)\n'
+                '    printf "%s\\n" \\\n'
+                '      "-A HOSTVPN_OUT6 -d fd00:ec2::254/128 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -m mark --mark 0xff -j ACCEPT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p udp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p tcp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p udp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p tcp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -j REJECT" ;;\n'
+                '  filter:FORWARD) echo "-A FORWARD -j HOSTVPN_FWD6" ;;\n'
+                '  filter:HOSTVPN_FWD6) echo "-A HOSTVPN_FWD6 -j REJECT" ;;\n'
+                'esac\nexit 0\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_ipt6, 0o755)
 
             # 1. While ctl.lock is held, run_once skips cleanly without flipping state to DEGRADED_NO_EGRESS
             wd_lock_test = Path(tmp) / "wd_lock.sh"
@@ -661,7 +723,7 @@ class TestServerReliabilityV301(unittest.TestCase):
                 wd_src.replace(
                     'main "$@"',
                     'init_is_singbox_running() { return 0; }\n'
-                    'ip() { return 0; }\n'
+                    'ip() { if [[ "${1:-}" == "rule" ]]; then echo "32765: from all fwmark 0xff lookup main"; fi; return 0; }\n'
                     'check_l7_https() { return 1; }\n'
                     'run_once\n',
                 ),
@@ -670,10 +732,14 @@ class TestServerReliabilityV301(unittest.TestCase):
             env = os.environ.copy()
             env.update(
                 {
+                    "PATH": f"{mock_bin}:{env.get('PATH', '')}",
                     "HOST_VPN_LIB_DIR": str(ROOT / "lib"),
                     "HOST_VPN_RUN_DIR": str(run_dir),
                     "HOST_VPN_STATE_DIR": str(state_dir),
                     "HOST_VPN_ENV_FILE": str(Path(tmp) / "missing.env"),
+                    "VPN_FW_BACKEND": "iptables-nft",
+                    "VPN_IPTABLES_BIN": str(fake_ipt4),
+                    "VPN_IP6TABLES_BIN": str(fake_ipt6),
                     "VPN_NOTIFY_BACKEND": "none",
                 }
             )
@@ -692,7 +758,7 @@ class TestServerReliabilityV301(unittest.TestCase):
             wd_flap_test = Path(tmp) / "wd_flap.sh"
             script_tail = f"""
 init_is_singbox_running() {{ return 0; }}
-ip() {{ return 0; }}
+ip() {{ if [[ "${{1:-}}" == "rule" ]]; then echo "32765: from all fwmark 0xff lookup main"; fi; return 0; }}
 notify_desktop_user() {{ printf '%s\\n' "$1" >> "{notify_log}"; }}
 PROBE_RES=1
 check_l7_https() {{ return "$PROBE_RES"; }}
@@ -845,6 +911,7 @@ echo "STATE_FINAL=$(cat "{run_dir}/state")"
                     "server_port": 443,
                     "uuid": "66666666-6666-4666-8666-666666666666",
                     "encryption": "none",
+                    "tls": {"enabled": True, "server_name": "sb-none.example.net"},
                 },
             ]
         }
@@ -968,7 +1035,7 @@ echo "STATE_FINAL=$(cat "{run_dir}/state")"
 
     def test_vpn_ctl_list_nonroot_inaccessible_state_dir_and_sleep_hook_ntp(self):
         ctl_sh = str(ROOT / "lib" / "vpn-ctl.sh")
-        sleep_hook = str(ROOT / "hooks" / "devinfra-vpn-sleep")
+        sleep_hook = str(ROOT / "hooks" / "host-vpn-sleep")
 
         # 1. Inaccessible STATE_DIR (simulating 0700 root:root) must report clear root requirement
         #    instead of misleading "Clash API secret not readable" for both `list` and `list --clean`.
@@ -1016,12 +1083,28 @@ echo "STATE_FINAL=$(cat "{run_dir}/state")"
             fake_sc = mock_bin / "systemctl"
             fake_sc.write_text(f'#!/usr/bin/env bash\necho "systemctl $*" >> "{calls_log}"\n', encoding="utf-8")
             os.chmod(fake_sc, 0o755)
+            fake_ipt4 = mock_bin / "iptables-nft"
+            fake_ipt4.write_text(
+                '#!/usr/bin/env bash\n'
+                'if [[ "$*" == *"-S OUTPUT"* ]]; then echo "-A OUTPUT -j HOSTVPN_OUT"; fi\nexit 0\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_ipt4, 0o755)
+            fake_ipt6 = mock_bin / "ip6tables-nft"
+            fake_ipt6.write_text(
+                '#!/usr/bin/env bash\n'
+                'if [[ "$*" == *"-S OUTPUT"* ]]; then echo "-A OUTPUT -j HOSTVPN_OUT6"; fi\nexit 0\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_ipt6, 0o755)
 
             env = os.environ.copy()
             env.update(
                 {
                     "HOST_VPN_RUN_DIR": str(run_dir),
                     "VPN_CTL_BIN": str(fake_ctl),
+                    "VPN_IPTABLES_BIN": str(fake_ipt4),
+                    "VPN_IP6TABLES_BIN": str(fake_ipt6),
                     "VPN_ADAPTER_DRY_RUN": "0",
                     "PATH": f"{mock_bin}:{env.get('PATH', '')}",
                 }

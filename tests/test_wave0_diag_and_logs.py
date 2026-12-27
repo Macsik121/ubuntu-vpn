@@ -236,10 +236,10 @@ class TestWave0DiagRedactionAndBundle(unittest.TestCase):
             for required in (
                 "[1/7]",
                 "[7/7]",
-                "devinfra-sing-box",
-                "devinfra-vpn-updater",
-                "devinfra-vpn-watchdog",
-                "devinfra-vpn-status",
+                "host-vpn-sing-box",
+                "host-vpn-updater",
+                "host-vpn-watchdog",
+                "host-vpn-status",
                 "vpn.env",
                 "config.active.json",
             ):
@@ -335,10 +335,10 @@ class TestWave0DiagRedactionAndBundle(unittest.TestCase):
             r_all = subprocess.run(["bash", ctl, "logs"], env=env, capture_output=True, text=True)
             self.assertEqual(r_all.returncode, 0, r_all.stderr + r_all.stdout)
             for unit in (
-                "devinfra-sing-box.service",
-                "devinfra-vpn-updater.service",
-                "devinfra-vpn-watchdog.service",
-                "devinfra-vpn-status.service",
+                "host-vpn-sing-box.service",
+                "host-vpn-updater.service",
+                "host-vpn-watchdog.service",
+                "host-vpn-status.service",
             ):
                 self.assertIn(unit, r_all.stdout)
             for sec in canaries:
@@ -352,15 +352,17 @@ class TestWave0DiagRedactionAndBundle(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(r_save.returncode, 0, r_save.stderr + r_save.stdout)
-            self.assertIn("devinfra-vpn-updater.service", r_save.stdout)
+            self.assertIn("host-vpn-updater.service", r_save.stdout)
             self.assertIn("-n 25", r_save.stdout)
             for sec in canaries:
                 self.assertNotIn(sec, r_save.stdout)
 
-            latest = user_state / "ubuntu-vpn" / "diag" / "latest" / "diag-report.txt"
-            self.assertTrue(latest.is_file(), f"Expected saved log report; stdout={r_save.stdout}")
-            self.assertEqual(stat.S_IMODE(latest.stat().st_mode), 0o600)
-            saved_txt = latest.read_text(encoding="utf-8")
+            # V3-NEW-19: saved logs live in logs/vpn-logs-*.txt outside diag-* prefix
+            saved_logs = sorted((user_state / "ubuntu-vpn" / "logs").glob("vpn-logs-*.txt"))
+            self.assertEqual(len(saved_logs), 1, f"Expected 1 saved log file; stdout={r_save.stdout}")
+            self.assertFalse((user_state / "ubuntu-vpn" / "diag" / "latest").exists())
+            self.assertEqual(stat.S_IMODE(saved_logs[0].stat().st_mode), 0o600)
+            saved_txt = saved_logs[0].read_text(encoding="utf-8")
             for sec in canaries:
                 self.assertNotIn(sec, saved_txt)
 

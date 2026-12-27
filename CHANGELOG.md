@@ -2,6 +2,29 @@
 
 All notable changes to `ubuntu-vpn` are documented in this file.
 
+## [3.1.0] - Unreleased
+
+### Security (Stage 2 — `D1–D6` P0/P1 Hardening)
+- **Strict `vpnstatus` Isolation (`D4`):** removed `systemd-journal` membership and `clash_secret` access; added `InaccessiblePaths=-/etc/host-vpn -/var/lib/host-vpn`. Dashboard reads strictly `0640 root:vpnstatus` `/run/host-vpn/status-snapshot.json`, `0644` `/run/host-vpn/status.env` & `/run/host-vpn/nodes.metrics.json` (when synced under `/run/host-vpn/`), and `0640 root:vpnstatus` `/var/log/host-vpn/sing-box.log`.
+- **2-Step `VPN_SUB_SEND_HWID=auto` & Neutral Device Model (Red Line #5):** plain `https://` URLs try step 1 without `x-hwid`, retrying step 2 with `Happ/...` + `x-hwid` + `Linux-Desktop` only on Happ challenge, UA rejection, or 0 valid nodes (`happ://...` links start at step 2; `nekobox` never receives HWID).
+- **Atomic `iptables-restore` & 6 Hard-Blocked Cloud/Host Metadata CIDRs:** rejects `169.254.169.254/32`, `169.254.170.2/32`, `169.254.169.250/32`, `169.254.169.253/32`, `fd00:ec2::254/128`, and `100.100.100.200/32` strictly above `fwmark 0xff`, `bootstrap`, `captive-portal`, LAN, and Tailscale (and subtracts them from `route_exclude_address` and `route.rules`).
+- **Fail-Closed Defaults (`D1`/`D2`):** `VPN_IPV6_MODE=block` default (`ipv4_only` + `ip_version: 6 -> reject` + kernel IPv6 REJECT), `VPN_PROBE_NODES=0` default (no direct `SO_MARK=255` pre-probing), `VPN_ALLOW_HTTP_SUB=0`, and `OnFailure=host-vpn-killswitch-failclosed.service` (no `ExecStop=teardown`).
+- **Polkit & Redaction Hardening:** `vpn-emergency-bypass.sh` enforces `EUID == 0` unconditionally and strips caller overrides; expanded `OBS-05` secret redaction and prevented `vpn-ctl diag --out <path>` from modifying parent directory ownership/permissions.
+
+### Added (Stage 3 — `locale_sync`, Full-Tunnel DNS/IP Sync & Cross-Distro Backends)
+- **Tunnel-Only OS Timezone & Locale Sync (`lib/ubuntu_vpn/locale_sync.py`):** `sudo vpn-ctl locale-sync [apply|revert|status]` with `VPN_SYNC_TIMEZONE=1`, opt-in `VPN_SYNC_LOCALE=0`, HTTPS-only SSRF-checked `VPN_GEOIP_API_URL=https://ipinfo.io/json` queried strictly via `socks5h://127.0.0.1:${VPN_MIXED_PORT}` (fail-soft), once-only `0600` `locale_sync.orig.json` backup with auto-revert on `stop`/`direct`/`teardown`/`uninstall`, `timedatectl`/`localectl` + `/etc/localtime` & `locale.env` fallback, and GNOME Automatic Time Zone warning.
+- **Full-Tunnel DNS/IP Synchronization & Loop-Free Bootstrap Invariant:** enforced `route.final = "proxy-select"`, `dns.final = "dns-remote"`, `route.default_domain_resolver = "dns-remote"`, and `hijack-dns`; attached `domain_resolver: "dns-direct"` strictly to hostname-addressed proxy/detour/upstream outbounds (omitted on literal IPs to avoid direct DNS queries); added opt-in `VPN_TUN_AUTO_REDIRECT=0`.
+- **Bounded Captive Portal (`sudo vpn-ctl captive-portal [sec|off|status]`):** default `180s`, max `600s`, IMDS still hard-blocked above captive portal, actively reaped by `vpn-watchdog.sh` on TTL expiry/skew/malformed/orphaned rules.
+- **Native Atomic `nftables` & Non-`systemd` Templates:** shipped `table inet host_vpn` backend, `init/openrc/*`, `init/runit/*`, `init/supervisor/host-vpn.conf`, and `elogind` sleep hook deployment in `install.sh`.
+
+### Added (Stage 4A — Browser Consistency Verification & Documentation)
+- **Consistency Verifier (`scripts/check-browser-consistency.sh` & `vpn-ctl consistency [--json|--dry-run]`):** tunnel-only `socks5h` check validating alignment of exit-IP timezone/country, host timezone/locale, `default_domain_resolver`, and `VPN_IPV6_MODE`.
+- **Documentation (`README.md`, `SECURITY.md`, `docs/ARCHITECTURE.md`, `docs/ARCHITECTURE.ru.md`):** documented Full-Tunnel & DNS/IP Sync, `locale_sync` + GNOME conflict warning, Browser Consistency layer & profile/extension boundary, Public Wi-Fi/Host-VM/Cross-Distro ops, hardened `D4` `vpnstatus` isolation, 6 IMDS CIDRs, and shipped `nftables`/`openrc`/`runit`/`supervisor`/`elogind` support.
+
+### Changed (Stage 4B — `D7` Namespace Isolation & Zero-Config Legacy Upgrade)
+- **D7 Namespace Isolation (`devinfra` -> `host-vpn` / `HOSTVPN_*` / `table inet host_vpn`) & Zero-Config Legacy Upgrade Migration:** renamed runtime units, init templates, hooks, Polkit policy (`io.hostvpn.vpn.policy`), paths (`/etc/host-vpn`, `/var/lib/host-vpn`, `/usr/local/lib/host-vpn`, `/run/host-vpn`, `/var/log/host-vpn`), env prefixes (`HOST_VPN_*` / `HOSTVPN_*`), firewall chains (`HOSTVPN_*`), and `nftables` table (`table inet host_vpn`). `install.sh` automatically migrates legacy `/etc/devinfra-vpn` and `/var/lib/devinfra-vpn` files with symlink refusal (`O_NOFOLLOW`), exact `0600`/`0644` permissions, and `cache.db` path rewriting while retiring old `devinfra-*` units/hooks/policies and cleaning legacy `DEVINFRA_*` / `table inet devinfra_vpn` rules; `uninstall.sh` cleans both `table inet host_vpn` / `HOSTVPN_*` and legacy `table inet devinfra_vpn` / `DEVINFRA_*` rules.
+- **Fail-Closed `nftables` Support:** added native `nftables` (`table inet host_vpn`) fallback branch to `systemd/host-vpn-killswitch-failclosed.service` alongside `iptables*`/`ip6tables*` (`HOSTVPN_OUT`/`HOSTVPN_OUT6`), recording `KILLSWITCH_ERROR` and exiting non-zero when neither firewall tool is available.
+
 ## [3.0.2] - 2026-12-16
 
 ### Fixed & Improved

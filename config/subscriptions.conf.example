@@ -1,5 +1,5 @@
 # ==============================================================================
-# ubuntu-vpn — Multi-Subscription Sources Registry (/etc/devinfra-vpn/subscriptions.conf)
+# ubuntu-vpn — Multi-Subscription Sources Registry (/etc/host-vpn/subscriptions.conf)
 #
 # Install permissions MUST be: root:root 0600 (contains secret subscription URLs).
 # Format:

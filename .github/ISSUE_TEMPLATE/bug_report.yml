@@ -26,7 +26,7 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Output of `sudo journalctl -u devinfra-sing-box -n 30 --no-pager`
+      label: Output of `sudo journalctl -u host-vpn-sing-box -n 30 --no-pager`
       render: shell
     validations:
       required: false

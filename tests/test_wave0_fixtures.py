@@ -14,7 +14,7 @@ FIXTURES = ROOT / "tests" / "fixtures"
 def find_singbox_binary() -> str:
     for cand in (
         str(ROOT / ".tools" / "sing-box"),
-        "/usr/local/lib/devinfra-vpn/sing-box",
+        "/usr/local/lib/host-vpn/sing-box",
         shutil.which("sing-box") or "",
     ):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
