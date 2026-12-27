@@ -1,46 +1,46 @@
-# Универсальная архитектура системного VPN-демона (`v3.0`) и руководство по адаптации под Linux-based ОС и Android
+# Универсальная архитектура системного VPN-демона (`v3.1`) и руководство по адаптации под Linux-based ОС и Android
 
 > English version: [`ARCHITECTURE.md`](ARCHITECTURE.md)
 
-Этот документ фиксирует актуальную архитектуру **`ubuntu-vpn` v3.0.0** (эталонно верифицированную на Ubuntu Linux + `sing-box 1.12.8`) и служит **единым инженерным чертежом для переноса и адаптации демона на 95–99% существующих Linux-based операционных систем** — включая классические десктопы и серверы, **ALT Linux (Альт Линукс)** и отечественные корпоративные дистрибутивы, RHEL/Fedora с SELinux, Arch/Gentoo, неизменяемые (Immutable) и декларативные ОС (SteamOS, Silverblue, NixOS), легковесные системы без `systemd` (Alpine, Void, Devuan), роутеры (OpenWrt, Entware), контейнеры/WSL2 и **экосистему Android** (Non-Root `VpnService`, Root Magisk/KernelSU и Termux).
+Этот документ фиксирует актуальную архитектуру **`ubuntu-vpn` v3.1 (Stage 2–4A)** (эталонно верифицированную на Ubuntu Linux + `sing-box 1.12.8`) и служит **единым инженерным чертежом для переноса и адаптации демона на 95–99% существующих Linux-based операционных систем** — включая классические десктопы и серверы, **ALT Linux (Альт Линукс)** и отечественные корпоративные дистрибутивы, RHEL/Fedora с SELinux, Arch/Gentoo, неизменяемые (Immutable) и декларативные ОС (SteamOS, Silverblue, NixOS), легковесные системы без `systemd` (Alpine, Void, Devuan), роутеры (OpenWrt, Entware), контейнеры/WSL2 и **экосистему Android** (Non-Root `VpnService`, Root Magisk/KernelSU и Termux).
 
 ---
 
-## 1. Архитектурный фундамент `v3.0`: неизменное ядро + 6 портов ОС
+## 1. Архитектурный фундамент `v3.1`: неизменное ядро + 6 портов ОС
 
 Главный урок кросс-дистрибутивной разработки в Linux: попытка размазать проверки дистрибутивов (`if ubuntu / elif fedora / elif alt / elif alpine`) по бизнес-логике парсера и маршрутизатора делает проект хрупким и неподдерживаемым.
 
-В `v3.0.0` система строго разделена по принципу **Hexagonal Architecture (Ports & Adapters)** на три слоя:
-1. **ОС-независимое управляющее ядро (`lib/ubuntu_vpn/`, Python 3.10+ stdlib-only, 0 внешних пакетов)** — мультиподписки, строгая изоляция `x-hwid`, парсеры 7+ протоколов и JSON-схем, каталог с детерминированным `node_id`, 2-фазный `urltest`, TTL-кэш репутации IP, компилятор конфигов, `fcntl.flock`-синхронизация и двухслойная редакция секретов.
-2. **Высокопроизводительный Data Plane (`sing-box 1.12.8` / `libbox`)** — один статический бинарник (`CGO_ENABLED=0`), выполняющий шифрование, мультиплексирование, TUN/Mixed-проксирование (`stack: "mixed"`) и локальный DoH DNS-резолвинг (`dns-in` на `127.0.0.1:1053`).
-3. **6 тонких платформенных портов адаптации (`lib/adapters.sh`, `lib/vpn-ctl.sh`, юниты/хуки ОС)** — единственный слой, который знает про конкретный init-менеджер, файрвол, системный DNS, мандатный контроль доступа (SELinux/AppArmor/Parsec) и раскладку ФС.
+В `v3.1` система строго разделена по принципу **Hexagonal Architecture (Ports & Adapters)** на три слоя:
+1. **ОС-независимое управляющее ядро (`lib/ubuntu_vpn/`, Python 3.10+ stdlib-only, 0 внешних пакетов)** — мультиподписки, 2-шаговая изоляция `x-hwid` (`auto`), парсеры 7+ протоколов и JSON-схем, каталог с детерминированным `node_id`, 2-фазный `urltest`, TTL-кэш репутации IP, компилятор full-tunnel конфигов без bootstrap-петель, туннельный `locale_sync.py`, `fcntl.flock`-синхронизация и двухслойная редакция секретов.
+2. **Высокопроизводительный Data Plane (`sing-box 1.12.8` / `libbox`)** — один статический бинарник (`CGO_ENABLED=0`), выполняющий шифрование, мультиплексирование, TUN/Mixed-проксирование (`stack: "mixed"`) и локальный DoH DNS-резолвинг (`dns-in` на `127.0.0.1:1053`, `default_domain_resolver: "dns-remote"`).
+3. **6 тонких платформенных портов адаптации (`lib/adapters.sh`, `lib/vpn-ctl.sh`, `init/*`, `systemd/*`, `hooks/*`, `scripts/check-browser-consistency.sh`)** — единственный слой, который знает про конкретный init-менеджер, файрвол, системный DNS, мандатный контроль доступа (SELinux/AppArmor/Parsec) и раскладку ФС.
 
 ```mermaid
 flowchart TB
     subgraph CORE["1. ОС-независимое управляющее ядро — lib/ubuntu_vpn/ (Python 3.10+ stdlib-only)"]
         direction TB
-        SRC["sources.py + fetcher.py<br/>- Мультиподписка (subscriptions.conf / env)<br/>- Профили auto|happ|nekobox|singbox|xray<br/>- Строгая изоляция x-hwid и редиректов<br/>- Параллельный fetch + fallback-кэш"]
-        PRS["parsers/ (uris, xray_json, singbox_json)<br/>- VLESS / Hysteria2 / Trojan / SS / VMess / TUIC / WG<br/>- XRAY_JSON pinnedPeerCertSha256 мост<br/>- SSRF-фильтр + экспорт URI и Android SFA"]
+        SRC["sources.py + fetcher.py<br/>- Мультиподписка (subscriptions.conf / env)<br/>- Профили auto|happ|nekobox|singbox|xray<br/>- 2-шаговый hwid=auto и очистка заголовков на редиректах<br/>- Параллельный fetch + fallback-кэш"]
+        PRS["parsers/ (uris, xray_json, singbox_json)<br/>- VLESS / Hysteria2 / Trojan / SS / VMess / TUIC / WG<br/>- XRAY_JSON pinnedPeerCertSha256 и dialerProxy<br/>- SSRF-фильтр + экспорт URI и Android SFA"]
         CAT["catalog.py + reputation.py + locking.py<br/>- Каталог 500+ узлов (schema_version: 1, node_id)<br/>- TTL-кэш репутации: entry_ip (24ч) vs exit_ip* (72ч)<br/>- Межпроцессный fcntl.flock (ctl.lock / metrics.lock)"]
-        PRB["prober.py + builder.py + ctl.py<br/>- 2-фазный URLTest (TCP 1.2с -> VM-safe sing-box L7)<br/>- Односерверный пиннинг (1 узел) + select --best<br/>- Offline status (<0.3с) + auto-heal + ротация cache.db"]
-        RED["redaction.py<br/>- 2-слойная очистка секретов (структурная + regex)<br/>- Бандлы diag (O_NOFOLLOW, 0600) и vpn-ctl logs"]
+        PRB["prober.py + builder.py + ctl.py<br/>- 2-фазный URLTest (TCP 1.2с -> VM-safe sing-box L7)<br/>- route.final=proxy-select, default_domain_resolver=dns-remote<br/>- VPN_IPV6_MODE=block и 6 IMDS CIDR под reject<br/>- Bootstrap dns-direct только для доменных outbound"]
+        LOC["locale_sync.py + redaction.py<br/>- Туннельный socks5h GeoIP TZ/locale sync (fail-soft)<br/>- Одноразовый 0600 бэкап и auto-revert при stop/direct<br/>- 2-слойная редакция секретов (O_NOFOLLOW, 0600 diag)"]
         SRC --> PRS --> CAT --> PRB
-        RED --- CAT
-        RED --- PRB
+        LOC --- CAT
+        LOC --- PRB
     end
 
     subgraph DPLANE["2. Data Plane — Pinned sing-box 1.12.8 / libbox (CGO_ENABLED=0)"]
-        ENG["TUN (sing-tun, stack=mixed) / TPROXY / Mixed Proxy (:2080)<br/>dns-in (127.0.0.1:1053 -> DoH через туннель) | Clash API (127.0.0.1:9090)"]
+        ENG["TUN (sing-tun, stack=mixed, auto_redirect=0) / Mixed (:2080)<br/>dns-in (:1053 -> dns-remote DoH) | Clash API (127.0.0.1:9090)<br/>Status UI (127.0.0.1:9099, D4 status-snapshot.json изоляция)"]
     end
 
-    subgraph PORTS["3. Шесть платформенных портов адаптации (OS Adapters)"]
+    subgraph PORTS["3. Шесть платформенных портов адаптации (поставляются в дереве)"]
         direction LR
-        P1["P1. Init / Lifecycle<br/>systemd / OpenRC /<br/>SysVinit / runit /<br/>procd / VpnService"]
-        P2["P2. Firewall & Routing<br/>iptables-nft / legacy /<br/>native nftables / fw4 /<br/>TPROXY / netd"]
+        P1["P1. Init / Lifecycle<br/>systemd + failclosed /<br/>OpenRC / runit /<br/>supervisor (в дереве)"]
+        P2["P2. Firewall & Routing<br/>atomic iptables-restore /<br/>native nftables<br/>(table inet devinfra_vpn)<br/>+ captive-portal TTL"]
         P3["P3. System DNS<br/>systemd-resolved /<br/>openresolv / netconfig /<br/>dnsmasq / NAT :53"]
-        P4["P4. Privilege & MAC<br/>Capabilities / Polkit /<br/>AppArmor / SELinux /<br/>Parsec / control"]
+        P4["P4. Privilege & MAC<br/>Polkit EUID==0 / D4<br/>изоляция vpnstatus /<br/>AppArmor / SELinux"]
         P5["P5. Storage & Packaging<br/>FHS / Immutable /opt /<br/>tmpfs / Nix store /<br/>deb / rpm / apk / aar"]
-        P6["P6. Events & UX<br/>NetworkManager / etcnet /<br/>netlink / D-Bus sleep /<br/>CLI & :9099 UI"]
+        P6["P6. Events & UX<br/>NetworkManager /<br/>systemd-sleep / elogind /<br/>consistency check / :9099"]
     end
 
     CORE <==> DPLANE
@@ -57,27 +57,32 @@ flowchart TB
 1. **Защита от петли маршрутизации (Anti-Loop Bypass):**
    - Классический Linux (root / `CAP_NET_ADMIN`): исходящие сокеты `sing-box` и bootstrap-загрузчика помечаются `SO_MARK = 0xff` (`routing_mark: 255`), а Policy Routing правило `ip rule add fwmark 0xff lookup main priority 100` отправляет их напрямую в физический шлюз в обход `sing-tun`. Bootstrap DNS-резолвер (`ctl.py resolve-marked`) также отправляет UDP-запросы с `SO_MARK = 255`, чтобы не попасть в собственный NAT-перехват `:53`.
    - Android (Non-Root): вызов `VpnService.protect(socketFd)` регистрирует сокет в системном демоне `netd` в обход виртуального `tunFd`.
-2. **Host-Safe Fail-Closed Kill-Switch (не ломать файрвол хоста):**
+2. **Host-Safe Fail-Closed Kill-Switch и 6 заблокированных metadata CIDR:**
    - Категорически запрещено вызывать `iptables -F OUTPUT`, `ip6tables -F OUTPUT` или `nft flush ruleset` — это разрушает правила UFW, `firewalld`, Docker, Podman, Libvirt, Fail2ban и Tailscale.
-   - Работа ведётся **строго** в изолированных цепочках (`DEVINFRA_OUT`, `DEVINFRA_OUT6`, `DEVINFRA_BS`, `DEVINFRA_PROBE`, `DEVINFRA_FWD`, `DEVINFRA_DNS_NAT`, `DEVINFRA_MASQ`) либо в отдельной таблице `table inet devinfra_vpn` с приоритетом выше стандартного `filter`.
-   - В режиме `strict` весь трафик мимо `lo`, `sing-tun`, DHCP (`:67/:68`), разрешённой RFC1918 LAN и пакетов с `fwmark 0xff` жёстко отклоняется (`REJECT`/`DROP`) как для IPv4, так и для IPv6; DoT (`:853`) блокируется, чтобы исключить обход туннельного DNS.
-3. **Двухконтурная защита от утечек DNS:**
-   - Контур 1 (системный): регистрация DNS туннеля в системном резолвере (`resolvectl` / `resolvconf`).
-   - Контур 2 (ядерный перехват): прозрачный NAT-редирект `DEVINFRA_DNS_NAT` перехватывает любые прямые обращения к `:53` UDP/TCP (от статических Go-бинарников, контейнеров, приложений с зашитым `8.8.8.8`) и заворачивает их в `127.0.0.1:1053` (`sing-box dns-in`), который резолвит домены по DoH строго внутри VPN-туннеля.
+   - Работа ведётся **строго** в изолированных цепочках (`DEVINFRA_OUT`, `DEVINFRA_OUT6`, `DEVINFRA_BS`, `DEVINFRA_CP`, `DEVINFRA_FWD`, `DEVINFRA_DNS_NAT`, `DEVINFRA_MASQ`) через атомарный `iptables-restore`/`ip6tables-restore` либо в нативной таблице `table inet devinfra_vpn` (`priority filter - 10`).
+   - Все 6 cloud/host metadata CIDR (`169.254.169.254/32`, `169.254.170.2/32`, `169.254.169.250/32`, `169.254.169.253/32`, `fd00:ec2::254/128`, `100.100.100.200/32`) жёстко блокируются **строго выше** `fwmark 0xff`, `bootstrap`, `captive-portal`, LAN и Tailscale, вычитаются из `route_exclude_address` и отклоняются в `sing-box` `route.rules`.
+   - По умолчанию `VPN_IPV6_MODE=block` задаёт `ipv4_only` + `ip_version: 6 -> reject` + ядерный IPv6 REJECT; `OnFailure=devinfra-vpn-killswitch-failclosed.service` удерживает блокировку при сбое (`ExecStop=teardown` отсутствует).
+   - Временный вход в Wi-Fi (`vpn-ctl captive-portal`) ограничен `<= 600s` (по умолчанию `180s`) и автоматически очищается `vpn-watchdog.sh`.
+3. **Full-Tunnel DNS/IP-синхронизация и инвариант отсутствия bootstrap-петли:**
+   - Системный DNS привязывается к туннелю (`resolvectl` / `resolvconf`), прямые обращения `:53` UDP/TCP перехватываются NAT-правилом (`DEVINFRA_DNS_NAT` / `table inet devinfra_vpn` -> `127.0.0.1:1053`), а в конфиге задаются `route.final = "proxy-select"`, `dns.final = "dns-remote"`, `route.default_domain_resolver = "dns-remote"` и `hijack-dns`.
+   - Поле `domain_resolver: "dns-direct"` выставляется строго у **доменных** proxy/detour/upstream outbound-ов (чтобы подключение к самому VPN не зацикливалось на `dns-remote`); **литеральные IP** не получают `domain_resolver`, исключая прямые DNS-запросы.
+   - `VPN_TUN_AUTO_REDIRECT=0` по умолчанию (opt-in после проверки поддержки ядра); `VPN_PROBE_NODES=0` по умолчанию (без прямого `SO_MARK=255` пробинга).
 4. **Односерверный пиннинг и запрет тихого автопереключения (`Zero Silent Failover`):**
    - Полный каталог из всех подписок (`500–2000+` узлов в `nodes.catalog.json`) отделён от активного конфига `config.active.json`.
    - По умолчанию (`VPN_SINGLE_NODE_MODE=1`, `VPN_AUTO_FAILOVER=0`) в `sing-box` загружен **строго 1 выбранный пользователем узел**, а выход `direct` никогда не включается внутрь селектора `proxy-select` (прямой выход возможен только явной командой `vpn-ctl direct` или через Polkit emergency bypass).
-5. **Строгая изоляция HWID и TLS-политик между источниками:**
-   - Заголовки устройства (`x-hwid`, `x-device-os`, `x-ver-os`, `x-device-model`) отправляются **только** источникам с `profile=happ` / `hwid=on` и автоматически сбрасываются при кросс-доменном HTTP-редиректе. Они никогда не утекают в подписки `nekobox` или сторонние провайдеры.
-   - Узлы с `allowInsecure: true` без криптографического пиннинга отвергаются при `VPN_ALLOW_INSECURE=0` (мост `pinned_tls_compat=on` разрешён только при наличии `pinnedPeerCertSha256` / `verifyPeerCertByName` в Xray-конфиге).
+5. **Строгая 2-шаговая изоляция HWID (`hwid=auto`) и TLS-политик:**
+   - Для обычных `https://` URL шаг 1 идёт **без** `x-hwid`; шаг 2 (`Happ/...` + `x-hwid` + `Linux-Desktop`) включается автоматически только при Happ-challenge, отказе по UA или `0` валидных узлов. Заголовки сбрасываются при кросс-доменном редиректе и **никогда** не отправляются в `nekobox`.
+   - Узлы с `allowInsecure: true` без криптографического пиннинга отвергаются при `VPN_ALLOW_INSECURE=0` (мост `pinned_tls_compat=on` разрешён только при наличии реального непустого пина в Xray-конфиге).
 6. **Межпроцессная атомарность (`flock` + пакетный `bootstrap-allow` + rollback):**
    - Все мутирующие операции (`init`, `update`, `select`, смена режима, хуки сети и сна) сериализуются через `/run/devinfra-vpn/ctl.lock`, а обновления метрик и кэша репутации — через `metrics.lock`.
    - Окно `DEVINFRA_BS` открывается пакетно для всех доменов подписок (строго для `UID 0`) до старта параллельного пула загрузки и гарантированно закрывается в `finally`.
    - При обновлении (`install.sh`) создаётся снапшот кода и state-файлов с автоматическим откатом при ошибке `sing-box check` или `vpn-ctl init`.
-7. **Честное разделение репутации `entry_ip` и `exit_ip*`:**
+7. **Честное разделение репутации `entry_ip` / `exit_ip*` и туннельный `locale_sync`:**
    - Входной IP прокси-сервера из DNS (`kind: "entry_ip"`, TTL 24 ч) и реальный выходной IP в интернет через туннель (`kind: "exit_ip"`, TTL 72 ч, метка `*`) никогда не смешиваются в `ip_reputation_cache.json`.
-8. **Двухслойная защита секретов в логах и диагностике:**
-   - Любой диагностический отчёт (`vpn-ctl diag`) или поток логов (`vpn-ctl logs`, дашборд `:9099`) проходит структурную маскировку ключей и полнотекстовый regex-фильтр, а файлы отчётов создаются с `O_NOFOLLOW` и правами `0600`.
+   - `locale_sync.py` и `scripts/check-browser-consistency.sh` опрашивают GeoIP строго через `socks5h://127.0.0.1:${VPN_MIXED_PORT}` (отказ в режиме `direct`, SSRF-фильтр, fail-soft, одноразовый `0600` бэкап `locale_sync.orig.json` с авто-откатом).
+8. **Строгая изоляция `vpnstatus` (`D4`), двухслойная защита секретов и `O_NOFOLLOW` `0600`:**
+   - Пользователь `vpnstatus` никогда не входит в `systemd-journal`, не читает `clash_secret`, ограничен `InaccessiblePaths=-/etc/devinfra-vpn -/var/lib/devinfra-vpn` и читает только `0640 root:vpnstatus` `/run/devinfra-vpn/status-snapshot.json`, `0644` `status.env`/`nodes.metrics.json` и `0640 root:vpnstatus` `/var/log/devinfra-vpn/sing-box.log`.
+   - Любой диагностический отчёт (`vpn-ctl diag`, путь с таймштампом `diag-YYYYMMDD-HHMMSS/diag-report.txt`, `0600`, `O_NOFOLLOW`; в `4627ef1` также обновляется симлинк `diag/latest`) или поток логов (`vpn-ctl logs`, дашборд `:9099`) проходит структурную маскировку ключей и полнотекстовый regex-фильтр.
 
 ---
 
@@ -109,14 +114,14 @@ sequenceDiagram
 
 Все пути и бэкенды уже параметризованы в [`lib/adapters.sh`](../lib/adapters.sh) и [`lib/ubuntu_vpn/config.py`](../lib/ubuntu_vpn/config.py), поэтому ядро `lib/ubuntu_vpn/` **не требует правок** при переносе на другой дистрибутив:
 
-| Порт адаптации | Переменные управления в `v3.0` | Уже реализованные бэкенды | Что добавляется для новых ОС |
+| Порт адаптации | Переменные управления в `v3.1` | Уже реализовано и поставляется в дереве | Что добавляется для новых ОС |
 | :--- | :--- | :--- | :--- |
-| **P1. InitAdapter** | `VPN_INIT_BACKEND` (`auto\|systemd\|openrc\|runit\|supervisor\|none`) | `systemd`, `openrc`, `runit`, `supervisor` | `sysvinit` (`/etc/init.d`), `dinit`, `s6`, `procd` (OpenWrt), Android `VpnService` |
-| **P2. FirewallAdapter** | `VPN_FW_BACKEND` (`auto\|iptables-nft\|iptables-legacy\|iptables\|nftables`) | `iptables-nft`, `iptables-legacy`, `iptables` (цепочки `DEVINFRA_*`) | Нативная атомарная таблица `nftables` (`table inet devinfra_vpn`), OpenWrt `fw4`, TPROXY `mangle` |
+| **P1. InitAdapter** | `VPN_INIT_BACKEND` (`auto\|systemd\|openrc\|runit\|supervisor\|none`) | `systemd` (+ `killswitch-failclosed`), `openrc` (`init/openrc/*`), `runit` (`init/runit/*`), `supervisor` (`init/supervisor/devinfra-vpn.conf`) | `sysvinit` (`/etc/init.d`), `dinit`, `s6`, `procd` (OpenWrt), Android `VpnService` |
+| **P2. FirewallAdapter** | `VPN_FW_BACKEND` (`auto\|iptables-nft\|iptables-legacy\|iptables\|nftables`) | Атомарные `iptables-nft` / `iptables-legacy` / `iptables` (`DEVINFRA_*`) **и** нативная атомарная `nftables` (`table inet devinfra_vpn`), 6 IMDS CIDR, `captive-portal` TTL | OpenWrt `fw4`, TPROXY `mangle`, Android `netd` |
 | **P3. DnsAdapter** | `VPN_DNS_BACKEND` (`auto\|systemd-resolved\|resolvconf\|nat-redirect\|direct-file`) | Все 4 режима (с защитой симлинка `systemd-resolved` и автофолбэком в `nat-redirect`) | `netconfig` (openSUSE), `dnsmasq` UCI (OpenWrt), `VpnService.Builder.addDnsServer` |
-| **P4. PrivilegeAdapter** | `Polkit` (`io.devinfra.vpn.policy`), `systemd` `CapabilityBoundingSet`, user `vpnstatus` | `pkexec` bypass, systemd hardening, `0600` + `O_NOFOLLOW` + owner/mode аудит `vpn.env` | SELinux `.te`/контексты, AppArmor профиль, ALT `control`, Astra Parsec МКЦ |
+| **P4. PrivilegeAdapter** | `Polkit` (`io.devinfra.vpn.policy`), `systemd` `CapabilityBoundingSet`, user `vpnstatus` | `pkexec` bypass (`EUID == 0`), `D4`-изоляция `vpnstatus` (`status-snapshot.json`, без `systemd-journal`/`clash_secret`), `0600` + `O_NOFOLLOW` + аудит `vpn.env` | SELinux `.te`/контексты, AppArmor профиль, ALT `control`, Astra Parsec МКЦ |
 | **P5. StorageAdapter** | `HOST_VPN_{LIB,ETC,STATE,RUN,LOG}_DIR`, `SING_BOX_BIN` | FHS (`/usr/local/lib`, `/etc`, `/var/lib`, `/run`, `/var/log` + non-root XDG fallback) | `/opt` или `/var/lib/.../opt` (Immutable ОС), `/tmp` `tmpfs` (OpenWrt), Nix Store |
-| **P6. EventAndUxAdapter** | `VPN_NOTIFY_BACKEND` (`auto\|dbus-notify\|none`), `hooks/*` | `NetworkManager` dispatcher, `systemd-sleep`, Wayland/X11 `notify-send`, `:9099` UI | `etcnet` хуки (ALT Linux), `netlink`/D-Bus монитор (Mobile Linux), `NetworkCallback` (Android) |
+| **P6. EventAndUxAdapter** | `VPN_NOTIFY_BACKEND` (`auto\|dbus-notify\|none`), `hooks/*`, `scripts/*` | `NetworkManager` dispatcher, `systemd-sleep`, `elogind` sleep hook, `locale_sync.py`, `scripts/check-browser-consistency.sh` (`vpn-ctl consistency`), Wayland/X11 `notify-send`, `:9099` UI | `etcnet` хуки (ALT Linux), `netlink`/D-Bus монитор (Mobile Linux), `NetworkCallback` (Android) |
 
 ---
 
@@ -174,7 +179,7 @@ ALT Linux — независимая ветка Linux со собственно�
      (при нестандартном пути `/opt/devinfra-vpn` — `semanage fcontext -a -t bin_t '/opt/devinfra-vpn/sing-box'` и `bin_t` для `.sh`/`.py`).
 2. **Сосуществование с `firewalld` и отсутствие `iptables` в новых Fedora:**
    - В Fedora 41+ пакет `iptables-nft` может не стоять по умолчанию (есть только `nft`), а команда `firewall-cmd --reload` пересобирает собственные таблицы `firewalld`.
-   - **Решение:** при наличии `iptables-nft` инсталлятор проверяет зависимость, а целевой адаптер `VPN_FW_BACKEND=nftables` загружает независимую таблицу `table inet devinfra_vpn` (`priority filter - 10`, `priority dstnat - 10`), которую `firewalld` не затрагивает при `--reload`.
+   - **Решение:** поставляемый в дереве нативный бэкенд `VPN_FW_BACKEND=nftables` (автовыбор `nftables-only` при отсутствии `iptables`) загружает независимую таблицу `table inet devinfra_vpn` (`priority filter - 10`, `priority dstnat - 10`), которая работает без пакета `iptables` и не затрагивается `firewalld` при `--reload`.
 
 ---
 
@@ -322,15 +327,11 @@ flowchart LR
 
 ---
 
-## 6. Дорожная карта развития кросс-платформенного ядра (`v3.1+`)
+## 6. Дорожная карта развития кросс-платформенного ядра (`v3.2+`)
 
-Текущая архитектура `v3.0.0` уже закрывает все десктопные и серверные Linux-системы с Python 3.10+ и даёт прямой экспорт на Android. Следующие 4 эволюционных шага сделают переносимость абсолютной:
+Нативный атомарный бэкенд `nftables` (`table inet devinfra_vpn`), шаблоны `openrc`/`runit`/`supervisor`, хук `elogind`, адаптивный `preflight` / `select --force`, `locale_sync.py`, `captive-portal` и `scripts/check-browser-consistency.sh` **уже реализованы и поставляются в дереве**. Оставшиеся эволюционные шаги:
 
-1. **Нативный атомарный бэкенд `nftables` (`table inet devinfra_vpn`):**
-   - Единый файл правил, загружаемый атомарно через `nft -f -`, одновременно закрывает IPv4 и IPv6, не зависит от пакета `iptables` (актуально для Fedora 41+, Debian 13, Arch, Alpine, OpenWrt `fw4` и ALT `p11`) и никогда не затирается при `firewall-cmd --reload`.
-2. **Адаптивный мягкий `preflight` и флаг `vpn-ctl select <num> --force`:**
-   - Устранение ложных отбраковок живых серверов с медленным рукопожатием (CDN/Reality/мультихоп) и UDP-only узлов (`Hysteria2`/`TUIC`/`WireGuard`) при проверке перед переключением, плюс возможность принудительного выбора узла пользователем с откатом только при реальном падении процесса `sing-box`.
-3. **Событийный Netlink / D-Bus монитор вместо периодического опроса:**
-   - Мгновенная реакция на смену маршрута по умолчанию (`ip monitor route`), появление новых Docker-мостов и выход из сна без фоновых пробуждений CPU на ноутбуках и мобильном Linux.
-4. **Опциональная сборка Control Plane в статический бинарник (Go / Rust) или системные пакеты (`.deb` / `.rpm` / `flake.nix`):**
-   - Нативные `.deb` (Ubuntu/Debian/Astra), `.rpm` (ALT Linux `p10`/`p11`, Fedora/RHEL, РЕД ОС) и `Nix Flake`, а для без-Python роутеров (OpenWrt с `< 32 МБ` Flash) — лёгкий компилируемый агент поверх тех же JSON-схем (`schema_version: 1`).
+1. **Атомарная миграция пространства имён (`devinfra` -> `host-vpn`, Stage 4B):** единый коммит переименования юнитов, цепочек, путей и документации.
+2. **Событийный Netlink / D-Bus монитор вместо периодического опроса:** мгновенная реакция на смену маршрута по умолчанию (`ip monitor route`), появление новых Docker-мостов и выход из сна без фоновых пробуждений CPU на ноутбуках и мобильном Linux.
+3. **Помощники изолированных профилей браузера:** готовые профили Firefox/Chromium, согласованные с таймзоной выхода, `Accept-Language` и WebRTC-политикой (вместо хрупкого JS-prototype monkey-patching).
+4. **Нативные системные пакеты (`.deb` / `.rpm` для ALT, Fedora, РЕД ОС / `flake.nix`) и опциональный статический агент для роутеров без Python.**

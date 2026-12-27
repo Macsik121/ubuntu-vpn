@@ -611,6 +611,7 @@ done
 for f in vpn-sub-updater.py vpn-status-server.py; do
     install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/lib/${f}" "${LIB_DIR}/${f}"
 done
+install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/scripts/check-browser-consistency.sh" "${LIB_DIR}/check-browser-consistency.sh"
 
 # Clean stale modules/__pycache__ from previous versions before installing ubuntu_vpn package
 rm -rf "${LIB_DIR}/ubuntu_vpn"

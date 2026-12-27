@@ -107,6 +107,15 @@ ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
 SING_BOX_BIN="${SING_BOX_BIN:-/usr/local/lib/devinfra-vpn/sing-box}"
 UPDATER_BIN="${VPN_UPDATER_BIN:-${HOST_VPN_LIB_DIR}/vpn-sub-updater.py}"
 DIAG_BIN="${VPN_DIAG_BIN:-${HOST_VPN_LIB_DIR}/vpn-diag.sh}"
+if [[ -n "${VPN_CONSISTENCY_BIN:-}" ]]; then
+    CONSISTENCY_BIN="$VPN_CONSISTENCY_BIN"
+elif [[ -e "${HOST_VPN_LIB_DIR}/check-browser-consistency.sh" ]]; then
+    CONSISTENCY_BIN="${HOST_VPN_LIB_DIR}/check-browser-consistency.sh"
+elif [[ -e "${SCRIPT_DIR}/../scripts/check-browser-consistency.sh" ]]; then
+    CONSISTENCY_BIN="${SCRIPT_DIR}/../scripts/check-browser-consistency.sh"
+else
+    CONSISTENCY_BIN="${HOST_VPN_LIB_DIR}/check-browser-consistency.sh"
+fi
 
 # W1.3 / V3-NEW-15: stdlib-only helpers & updater invoked by absolute path with -E -s
 # (never `python3 -m` from an untrusted CWD or honoring PYTHON* env vars as root).
@@ -3115,6 +3124,17 @@ cmd_diag() {
     fi
 }
 
+cmd_consistency() {
+    if [[ -x "$CONSISTENCY_BIN" ]]; then
+        exec "$CONSISTENCY_BIN" "$@"
+    elif [[ -r "$CONSISTENCY_BIN" ]]; then
+        exec bash "$CONSISTENCY_BIN" "$@"
+    else
+        echo "[vpn-ctl] ERROR: Consistency script not found at ${CONSISTENCY_BIN}" >&2
+        exit 1
+    fi
+}
+
 _default_saved_log_path() {
     # V3-NEW-19: Save logs outside diag-* prefix so keep_last=10 never evicts diagnostic bundles.
     local save_dir=""
@@ -3329,6 +3349,8 @@ Usage: vpn-ctl <command> [args]
 Read-only commands (no root required):
   status [--refresh]          Show fast offline server card (<0.3s) or live egress refresh (--refresh)
   check-ip                    Live non-cached IP reputation (VPN/Proxy/Hosting/Tor/Mobile) & TZ check
+  consistency [--json|--dry-run]
+                              Check timezone, locale, DNS & IPv6 consistency over tunnel GeoIP
   diag [--fast|--full]        Run 7-step network diagnostics & save redacted report bundle
   logs [unit] [-n N] [-f] [--save]
                               View/follow redacted logs (sing-box|updater|watchdog|status|all)
@@ -3450,6 +3472,7 @@ case "$CMD" in
         fi
         ;;
     locale-sync)      cmd_locale_sync "$@" ;;
+    consistency)      cmd_consistency "$@" ;;
     diag)             cmd_diag "$@" ;;
     logs)             cmd_logs "$@" ;;
     export-sfa)       cmd_export_sfa "$@" ;;
