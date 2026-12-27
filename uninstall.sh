@@ -3,18 +3,18 @@
 # host-vpn — Clean Native Linux Host Uninstaller
 #
 # Sets mode=direct and removes roaming/sleep hooks BEFORE stopping units or
-# tearing down dedicated DEVINFRA_* chains, refuses to remove vpn-ctl/LIB_DIR
-# if teardown fails (unless --force), deletes empty DEVINFRA_* chains, restores
+# tearing down dedicated HOSTVPN_* chains, refuses to remove vpn-ctl/LIB_DIR
+# if teardown fails (unless --force), deletes empty HOSTVPN_* chains, restores
 # saved rp_filter values, and revokes vpnstatus journal/account privileges.
 # ==============================================================================
 set -euo pipefail
 
-ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
-LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/host-vpn}"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}"
 BIN_DIR="${HOST_VPN_BIN_DIR:-/usr/local/bin}"
-STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
-RUN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
+STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"
+RUN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}"
 SYSTEMD_DIR="${HOST_VPN_SYSTEMD_DIR:-/etc/systemd/system}"
 OPENRC_DIR="${HOST_VPN_OPENRC_DIR:-/etc/init.d}"
 RUNIT_DIR="${HOST_VPN_RUNIT_DIR:-/etc/sv}"
@@ -35,26 +35,26 @@ else
 fi
 
 SYSTEMD_UNITS=(
-    devinfra-vpn.target
-    devinfra-vpn-killswitch.service
-    devinfra-vpn-killswitch-failclosed.service
-    devinfra-sing-box.service
-    devinfra-vpn-updater.service
-    devinfra-vpn-updater.timer
-    devinfra-vpn-watchdog.service
-    devinfra-vpn-status.service
+    host-vpn.target
+    host-vpn-killswitch.service
+    host-vpn-killswitch-failclosed.service
+    host-vpn-sing-box.service
+    host-vpn-updater.service
+    host-vpn-updater.timer
+    host-vpn-watchdog.service
+    host-vpn-status.service
 )
 OPENRC_SERVICES=(
-    devinfra-vpn-killswitch
-    devinfra-sing-box
-    devinfra-vpn-watchdog
-    devinfra-vpn-status
-    devinfra-vpn
+    host-vpn-killswitch
+    host-vpn-sing-box
+    host-vpn-watchdog
+    host-vpn-status
+    host-vpn
 )
 RUNIT_SERVICES=(
-    devinfra-sing-box
-    devinfra-vpn-watchdog
-    devinfra-vpn-status
+    host-vpn-sing-box
+    host-vpn-watchdog
+    host-vpn-status
 )
 
 PURGE=0
@@ -103,7 +103,7 @@ _detect_uninstall_init() {
 }
 
 ALLOW_STAGE_NONROOT=0
-if [[ "${VPN_INSTALL_ALLOW_NONROOT:-0}" == "1" && "$LIB_DIR" != "/usr/local/lib/devinfra-vpn" && "$ETC_DIR" != "/etc/devinfra-vpn" ]]; then
+if [[ "${VPN_INSTALL_ALLOW_NONROOT:-0}" == "1" && "$LIB_DIR" != "/usr/local/lib/host-vpn" && "$ETC_DIR" != "/etc/host-vpn" ]]; then
     ALLOW_STAGE_NONROOT=1
 fi
 if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 && "$ALLOW_STAGE_NONROOT" -ne 1 ]]; then
@@ -112,7 +112,7 @@ if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 && "$ALLOW_STAGE_NONROOT" -ne 1 ]]; t
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] Would write mode=direct, remove roaming/sleep/elogind hooks first, stop systemd/openrc/runit/supervisor services, run vpn-ctl teardown (+ locale-sync revert fallback), delete nftables table inet devinfra_vpn and empty DEVINFRA_* chains (incl. DEVINFRA_CP), restore rp_filter, remove init templates, Polkit policy, and ${LIB_DIR} (including ubuntu_vpn package)."
+    echo "[dry-run] Would write mode=direct, remove roaming/sleep/elogind hooks first, stop systemd/openrc/runit/supervisor services, run vpn-ctl teardown (+ locale-sync revert fallback), delete nftables table inet host_vpn and empty HOSTVPN_* chains (incl. HOSTVPN_CP), restore rp_filter, remove init templates, Polkit policy, and ${LIB_DIR} (including ubuntu_vpn package)."
     echo "[dry-run] Would remove vpnstatus from systemd-journal if present."
     [[ "$PURGE" -eq 1 ]] && echo "[dry-run] Would also remove vpnstatus user/group and purge ${ETC_DIR}, ${STATE_DIR}, and ${LOG_DIR}."
     exit 0
@@ -125,9 +125,9 @@ if [[ -d "$RUN_DIR" ]]; then
     chmod 0644 "$_mode_tmp"
     mv -f "$_mode_tmp" "${RUN_DIR}/mode"
 fi
-rm -f "${NM_HOOK_DIR}/90-devinfra-vpn"
-rm -f "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep"
-rm -f "${ELOGIND_HOOK_DIR}/devinfra-vpn-sleep"
+rm -f "${NM_HOOK_DIR}/90-host-vpn"
+rm -f "${SLEEP_HOOK_DIR}/host-vpn-sleep"
+rm -f "${ELOGIND_HOOK_DIR}/host-vpn-sleep"
 
 # 2. Stop & disable services across systemd, openrc, runit, and supervisor
 UNINSTALL_INIT="$(_detect_uninstall_init)"
@@ -136,34 +136,34 @@ if [[ "$ALLOW_STAGE_NONROOT" -ne 1 && "$UNINSTALL_INIT" != "none" ]]; then
         systemd)
             if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
                 systemctl stop \
-                    devinfra-vpn.target \
-                    devinfra-sing-box.service \
-                    devinfra-vpn-watchdog.service \
-                    devinfra-vpn-status.service \
-                    devinfra-vpn-updater.timer \
-                    devinfra-vpn-updater.service \
-                    devinfra-vpn-killswitch.service \
-                    devinfra-vpn-killswitch-failclosed.service 2>/dev/null || true
+                    host-vpn.target \
+                    host-vpn-sing-box.service \
+                    host-vpn-watchdog.service \
+                    host-vpn-status.service \
+                    host-vpn-updater.timer \
+                    host-vpn-updater.service \
+                    host-vpn-killswitch.service \
+                    host-vpn-killswitch-failclosed.service 2>/dev/null || true
                 systemctl disable \
-                    devinfra-vpn.target \
-                    devinfra-vpn-killswitch.service \
-                    devinfra-sing-box.service \
-                    devinfra-vpn-watchdog.service \
-                    devinfra-vpn-status.service \
-                    devinfra-vpn-updater.timer 2>/dev/null || true
+                    host-vpn.target \
+                    host-vpn-killswitch.service \
+                    host-vpn-sing-box.service \
+                    host-vpn-watchdog.service \
+                    host-vpn-status.service \
+                    host-vpn-updater.timer 2>/dev/null || true
             fi
             ;;
         openrc)
             if command -v rc-service >/dev/null 2>&1; then
-                for _svc in devinfra-vpn devinfra-vpn-watchdog devinfra-vpn-status devinfra-sing-box devinfra-vpn-killswitch; do
+                for _svc in host-vpn host-vpn-watchdog host-vpn-status host-vpn-sing-box host-vpn-killswitch; do
                     rc-service "$_svc" stop 2>/dev/null || true
                 done
             fi
             if command -v rc-update >/dev/null 2>&1; then
-                for _svc in devinfra-vpn devinfra-vpn-watchdog devinfra-vpn-status devinfra-sing-box; do
+                for _svc in host-vpn host-vpn-watchdog host-vpn-status host-vpn-sing-box; do
                     rc-update del "$_svc" default 2>/dev/null || true
                 done
-                rc-update del devinfra-vpn-killswitch boot 2>/dev/null || true
+                rc-update del host-vpn-killswitch boot 2>/dev/null || true
             fi
             ;;
         runit)
@@ -177,8 +177,8 @@ if [[ "$ALLOW_STAGE_NONROOT" -ne 1 && "$UNINSTALL_INIT" != "none" ]]; then
             ;;
         supervisor)
             if command -v supervisorctl >/dev/null 2>&1; then
-                supervisorctl stop devinfra-vpn: 2>/dev/null \
-                    || supervisorctl stop devinfra-vpn-watchdog devinfra-vpn-status sing-box 2>/dev/null || true
+                supervisorctl stop host-vpn: 2>/dev/null \
+                    || supervisorctl stop host-vpn-watchdog host-vpn-status host-vpn-sing-box 2>/dev/null || true
             fi
             ;;
     esac
@@ -192,7 +192,7 @@ if [[ "$ALLOW_STAGE_NONROOT" -ne 1 ]]; then
     elif [[ -x "${LIB_DIR}/vpn-ctl.sh" ]]; then
         "${LIB_DIR}/vpn-ctl.sh" teardown || TEARDOWN_RC=$?
     else
-        echo "[uninstall] WARNING: No vpn-ctl binary found; attempting direct DEVINFRA_* chain cleanup." >&2
+        echo "[uninstall] WARNING: No vpn-ctl binary found; attempting direct HOSTVPN_* chain cleanup." >&2
     fi
 
     if [[ "$TEARDOWN_RC" -ne 0 && "$FORCE" -ne 1 ]]; then
@@ -219,10 +219,10 @@ EOF
             || echo "[uninstall] WARNING: locale-sync revert fallback failed; check ${STATE_DIR}/locale_sync.orig.json" >&2
     fi
 
-    # 4. Delete dedicated nftables table (never flush ruleset!) and flush/delete DEVINFRA_* chains
+    # 4. Delete dedicated nftables table (never flush ruleset!) and flush/delete HOSTVPN_* chains
     NFT_BIN="${VPN_NFT_BIN:-nft}"
     if command -v "$NFT_BIN" >/dev/null 2>&1; then
-        "$NFT_BIN" delete table inet devinfra_vpn 2>/dev/null || true
+        "$NFT_BIN" delete table inet host_vpn 2>/dev/null || true
     fi
 
     _delete_empty_chains() {
@@ -253,6 +253,38 @@ EOF
         esac
     fi
     if [[ -n "$IPT4" ]]; then
+        for _parent_chain in "OUTPUT:HOSTVPN_OUT" "FORWARD:HOSTVPN_FWD"; do
+            _p="${_parent_chain%%:*}"
+            _c="${_parent_chain#*:}"
+            while "$IPT4" -w 5 -t filter -D "$_p" -j "$_c" 2>/dev/null; do :; done
+        done
+        for _parent_chain in "OUTPUT:HOSTVPN_DNS_NAT" "POSTROUTING:HOSTVPN_MASQ"; do
+            _p="${_parent_chain%%:*}"
+            _c="${_parent_chain#*:}"
+            while "$IPT4" -w 5 -t nat -D "$_p" -j "$_c" 2>/dev/null; do :; done
+        done
+        while "$IPT4" -w 5 -t mangle -D FORWARD -j HOSTVPN_MSS 2>/dev/null; do :; done
+        _delete_empty_chains "$IPT4" filter HOSTVPN_OUT HOSTVPN_BS HOSTVPN_CP HOSTVPN_FWD HOSTVPN_PROBE
+        _delete_empty_chains "$IPT4" nat HOSTVPN_DNS_NAT HOSTVPN_MASQ
+        _delete_empty_chains "$IPT4" mangle HOSTVPN_MSS
+    fi
+    if [[ -n "$IPT6" ]] && command -v "$IPT6" >/dev/null 2>&1; then
+        for _parent_chain in "OUTPUT:HOSTVPN_OUT6" "FORWARD:HOSTVPN_FWD6"; do
+            _p="${_parent_chain%%:*}"
+            _c="${_parent_chain#*:}"
+            while "$IPT6" -w 5 -t filter -D "$_p" -j "$_c" 2>/dev/null; do :; done
+        done
+        while "$IPT6" -w 5 -t mangle -D FORWARD -j HOSTVPN_MSS6 2>/dev/null; do :; done
+        _delete_empty_chains "$IPT6" filter HOSTVPN_OUT6 HOSTVPN_FWD6
+        _delete_empty_chains "$IPT6" mangle HOSTVPN_MSS6
+    fi
+
+    # === BEGIN LEGACY DEVINFRA CLEANUP ===
+    # Also delete leftover legacy devinfra_vpn nftables table and DEVINFRA_* chains (never flush ruleset or -F OUTPUT).
+    if command -v "$NFT_BIN" >/dev/null 2>&1; then
+        "$NFT_BIN" delete table inet devinfra_vpn 2>/dev/null || true
+    fi
+    if [[ -n "$IPT4" ]]; then
         for _parent_chain in "OUTPUT:DEVINFRA_OUT" "FORWARD:DEVINFRA_FWD"; do
             _p="${_parent_chain%%:*}"
             _c="${_parent_chain#*:}"
@@ -278,6 +310,7 @@ EOF
         _delete_empty_chains "$IPT6" filter DEVINFRA_OUT6 DEVINFRA_FWD6
         _delete_empty_chains "$IPT6" mangle DEVINFRA_MSS6
     fi
+    # === END LEGACY DEVINFRA CLEANUP ===
 
     # 5. Restore saved rp_filter values if recorded by vpn-ctl
     if [[ -r "${RUN_DIR}/rp_filter.orig" && ! -L "${RUN_DIR}/rp_filter.orig" ]] && command -v sysctl >/dev/null 2>&1; then
@@ -306,16 +339,16 @@ for _svc in "${RUNIT_SERVICES[@]}"; do
     rm -f "${RUNIT_SV_DIR}/${_svc}"
     rm -rf "${RUNIT_DIR}/${_svc}"
 done
-rm -f "${RUNIT_BOOT_DIR}/devinfra-vpn-killswitch.sh"
+rm -f "${RUNIT_BOOT_DIR}/host-vpn-killswitch.sh"
 
-rm -f "${SUPERVISOR_DIR}/devinfra-vpn.conf"
+rm -f "${SUPERVISOR_DIR}/host-vpn.conf"
 if [[ "$ALLOW_STAGE_NONROOT" -ne 1 && "$UNINSTALL_INIT" == "supervisor" ]] && command -v supervisorctl >/dev/null 2>&1; then
     supervisorctl reread 2>/dev/null || true
     supervisorctl update 2>/dev/null || true
 fi
 
 # 7. Remove Polkit policy, symlinks, ubuntu_vpn package, and binaries
-rm -f "${POLKIT_DIR}/io.devinfra.vpn.policy"
+rm -f "${POLKIT_DIR}/io.hostvpn.vpn.policy"
 rm -f "${BIN_DIR}/vpn-ctl" "${BIN_DIR}/vpn-diag"
 rm -rf "${LIB_DIR}/ubuntu_vpn" "${LIB_DIR}" "${RUN_DIR}"
 

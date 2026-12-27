@@ -69,9 +69,9 @@ def _fast_cli_entry() -> int:
                 elif tok.startswith("--diag-out="):
                     out_path = tok.split("=", 1)[1]
 
-            etc_dir = os.environ.get("HOST_VPN_ETC_DIR", "/etc/devinfra-vpn")
-            state_dir = os.environ.get("HOST_VPN_STATE_DIR", "/var/lib/devinfra-vpn")
-            run_dir = os.environ.get("HOST_VPN_RUN_DIR", "/run/devinfra-vpn")
+            etc_dir = os.environ.get("HOST_VPN_ETC_DIR", "/etc/host-vpn")
+            state_dir = os.environ.get("HOST_VPN_STATE_DIR", "/var/lib/host-vpn")
+            run_dir = os.environ.get("HOST_VPN_RUN_DIR", "/run/host-vpn")
             env_file_p = os.environ.get("HOST_VPN_ENV_FILE") or os.path.join(etc_dir, "vpn.env")
 
             raw_diag = sys.stdin.read()

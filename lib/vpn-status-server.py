@@ -39,9 +39,9 @@ except Exception:
 
 HOST = os.environ.get("VPN_STATUS_BIND", "127.0.0.1")
 PORT = int(os.environ.get("VPN_STATUS_PORT", "9099"))
-RUN_VPN_DIR = os.environ.get("HOST_VPN_RUN_DIR", "/run/devinfra-vpn")
-STATE_DIR = os.environ.get("HOST_VPN_STATE_DIR", "/var/lib/devinfra-vpn")
-LOG_DIR = os.environ.get("HOST_VPN_LOG_DIR", "/var/log/devinfra-vpn")
+RUN_VPN_DIR = os.environ.get("HOST_VPN_RUN_DIR", "/run/host-vpn")
+STATE_DIR = os.environ.get("HOST_VPN_STATE_DIR", "/var/lib/host-vpn")
+LOG_DIR = os.environ.get("HOST_VPN_LOG_DIR", "/var/log/host-vpn")
 TUN_IFACE = os.environ.get("VPN_TUN_IFACE", "sing-tun")
 
 _EGRESS_LOCK = threading.Lock()
@@ -439,7 +439,7 @@ def _http_get_text(url: str, timeout: float = 3.0) -> Tuple[bool, str, str]:
                     "--max-time",
                     f"{max(1.0, float(timeout)):.1f}",
                     "-H",
-                    "User-Agent: devinfra-host-vpn-status/1.0",
+                    "User-Agent: host-vpn-status/1.0",
                     "-H",
                     "Accept: application/json, text/plain",
                     url,
@@ -460,7 +460,7 @@ def _http_get_text(url: str, timeout: float = 3.0) -> Tuple[bool, str, str]:
     try:
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "devinfra-host-vpn-status/1.0", "Accept": "application/json, text/plain"},
+            headers={"User-Agent": "host-vpn-status/1.0", "Accept": "application/json, text/plain"},
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
         with opener.open(req, timeout=timeout) as resp:
@@ -542,7 +542,7 @@ def _probe_http_204(timeout: float = 3.0) -> Tuple[bool, str]:
             except Exception as exc:
                 return False, str(exc)[:180], proc
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "devinfra-host-vpn-status/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "host-vpn-status/1.0"})
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
             with opener.open(req, timeout=timeout) as resp:
                 if getattr(resp, "status", 0) == 204:
@@ -991,7 +991,7 @@ def render_html(st: Dict[str, Any]) -> str:
 <head>
   <meta charset="utf-8" />
   <meta http-equiv="refresh" content="8" />
-  <title>Host VPN Status — devinfra-vpn</title>
+  <title>Host VPN Status — host-vpn</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }}
     .wrap {{ max-width: 860px; margin: 0 auto; }}

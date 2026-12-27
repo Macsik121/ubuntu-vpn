@@ -6,9 +6,9 @@
 #   - NEVER runs `iptables -F OUTPUT` or `iptables -P OUTPUT DROP` (preserves host
 #     UFW / firewalld / Docker / Tailscale / WireGuard rules).
 #   - Manages strictly dedicated jump chains:
-#       DEVINFRA_OUT, DEVINFRA_OUT6, DEVINFRA_BS, DEVINFRA_FWD, DEVINFRA_FWD6,
-#       DEVINFRA_MSS, DEVINFRA_MSS6, DEVINFRA_DNS_NAT, DEVINFRA_MASQ.
-#   - Rejects ALL 6 cloud metadata CIDRs strictly ABOVE fwmark 0xff, DEVINFRA_BS,
+#       HOSTVPN_OUT, HOSTVPN_OUT6, HOSTVPN_BS, HOSTVPN_FWD, HOSTVPN_FWD6,
+#       HOSTVPN_MSS, HOSTVPN_MSS6, HOSTVPN_DNS_NAT, HOSTVPN_MASQ.
+#   - Rejects ALL 6 cloud metadata CIDRs strictly ABOVE fwmark 0xff, HOSTVPN_BS,
 #     LAN, and Tailscale rules in OUTPUT/OUTPUT6/FORWARD/FORWARD6.
 #   - Allows DHCP renew, validated LAN/SSH (when VPN_ALLOW_LAN=1), Docker/Podman/
 #     LXD/Incus/VM bridges (routing container egress through sing-tun), and
@@ -18,7 +18,7 @@
 # ==============================================================================
 set -euo pipefail
 
-# ST-G0: resolve symlinks (/usr/local/bin/vpn-ctl -> /usr/local/lib/devinfra-vpn/vpn-ctl.sh)
+# ST-G0: resolve symlinks (/usr/local/bin/vpn-ctl -> /usr/local/lib/host-vpn/vpn-ctl.sh)
 if [[ -L "${BASH_SOURCE[0]}" ]]; then
     SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 else
@@ -39,7 +39,7 @@ HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-$SCRIPT_DIR}"
 
 # W3.4 ultra-fast unprivileged `vpn-ctl status` path (< 0.3s SLO even under VM CPU load):
 # skip parsing adapters.sh + admin functions when vpn.env is unreadable/absent.
-if [[ "${1:-status}" == "status" && ! -r "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn/vpn.env}" ]] && command -v python3 >/dev/null 2>&1; then
+if [[ "${1:-status}" == "status" && ! -r "${HOST_VPN_ENV_FILE:-/etc/host-vpn/vpn.env}" ]] && command -v python3 >/dev/null 2>&1; then
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
     shift || true
     _fast_refresh="0"
@@ -52,7 +52,7 @@ if [[ "${1:-status}" == "status" && ! -r "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn
     done
     _uvpn_dir="${HOST_VPN_LIB_DIR}"
     [[ -f "${_uvpn_dir}/ubuntu_vpn/ctl.py" ]] || _uvpn_dir="$SCRIPT_DIR"
-    _fast_run_dir="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
+    _fast_run_dir="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
     _status_bind="${VPN_STATUS_BIND:-}"
     _status_port="${VPN_STATUS_PORT:-}"
     _status_tun="${VPN_TUN_IFACE:-}"
@@ -90,7 +90,7 @@ if [[ "${1:-status}" == "status" && ! -r "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn
         "${VPN_STATUS_URL:-http://${_fast_url_host}:${_status_port}}" \
         "${_status_port}" \
         "${_fast_run_dir}" \
-        "${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}" \
+        "${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}" \
         "${_status_tun}" \
         "${_fast_refresh}"
 fi
@@ -99,12 +99,12 @@ fi
 source "${HOST_VPN_LIB_DIR}/adapters.sh"
 
 sanitize_proxy_env
-load_host_vpn_env "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn/vpn.env}" || true
+load_host_vpn_env "${HOST_VPN_ENV_FILE:-/etc/host-vpn/vpn.env}" || true
 
-RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
-ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
-SING_BOX_BIN="${SING_BOX_BIN:-/usr/local/lib/devinfra-vpn/sing-box}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"
+ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/host-vpn}"
+SING_BOX_BIN="${SING_BOX_BIN:-/usr/local/lib/host-vpn/sing-box}"
 UPDATER_BIN="${VPN_UPDATER_BIN:-${HOST_VPN_LIB_DIR}/vpn-sub-updater.py}"
 DIAG_BIN="${VPN_DIAG_BIN:-${HOST_VPN_LIB_DIR}/vpn-diag.sh}"
 if [[ -n "${VPN_CONSISTENCY_BIN:-}" ]]; then
@@ -198,18 +198,18 @@ if [[ ! "$BOOTSTRAP_TTL" =~ ^[0-9]+$ ]] || (( 10#$BOOTSTRAP_TTL < 5 || 10#$BOOTS
     BOOTSTRAP_TTL=60
 fi
 
-OUT_CHAIN="DEVINFRA_OUT"
-OUT6_CHAIN="DEVINFRA_OUT6"
-BS_CHAIN="DEVINFRA_BS"
-CP_CHAIN="DEVINFRA_CP"
-FWD_CHAIN="DEVINFRA_FWD"
-FWD6_CHAIN="DEVINFRA_FWD6"
-MSS_CHAIN="DEVINFRA_MSS"
-MSS6_CHAIN="DEVINFRA_MSS6"
-DNS_NAT_CHAIN="DEVINFRA_DNS_NAT"
-MASQ_CHAIN="DEVINFRA_MASQ"
-PROBE_CHAIN="DEVINFRA_PROBE"
-NFT_TABLE="devinfra_vpn"
+OUT_CHAIN="HOSTVPN_OUT"
+OUT6_CHAIN="HOSTVPN_OUT6"
+BS_CHAIN="HOSTVPN_BS"
+CP_CHAIN="HOSTVPN_CP"
+FWD_CHAIN="HOSTVPN_FWD"
+FWD6_CHAIN="HOSTVPN_FWD6"
+MSS_CHAIN="HOSTVPN_MSS"
+MSS6_CHAIN="HOSTVPN_MSS6"
+DNS_NAT_CHAIN="HOSTVPN_DNS_NAT"
+MASQ_CHAIN="HOSTVPN_MASQ"
+PROBE_CHAIN="HOSTVPN_PROBE"
+NFT_TABLE="host_vpn"
 FWMARK="0xff"
 CAPTIVE_PORTAL_DEFAULT_TTL=180
 CAPTIVE_PORTAL_MAX_TTL=600
@@ -307,7 +307,7 @@ _resolve_lock_dir() {
         printf '%s\n' "$RUN_VPN_DIR"
         return 0
     fi
-    local fallback="${TMPDIR:-/tmp}/devinfra-vpn-locks-$(id -u)"
+    local fallback="${TMPDIR:-/tmp}/host-vpn-locks-$(id -u)"
     if [[ -L "$fallback" ]]; then
         echo "[vpn-ctl] ERROR: Refusing symlinked lock fallback directory '${fallback}'." >&2
         return 1
@@ -365,7 +365,7 @@ _open_and_acquire_lock() {
 }
 
 with_ctl_lock() {
-    # Acquire inter-process flock on /run/devinfra-vpn/ctl.lock (safe ancestor re-entrancy via VPN_CTL_LOCK_OWNER)
+    # Acquire inter-process flock on /run/host-vpn/ctl.lock (safe ancestor re-entrancy via VPN_CTL_LOCK_OWNER)
     local lock_dir lock_file
     lock_dir="$(_resolve_lock_dir)" || exit 1
     lock_file="$(readlink -f "${lock_dir}/ctl.lock" 2>/dev/null || printf '%s' "${lock_dir}/ctl.lock")"
@@ -397,7 +397,7 @@ with_ctl_lock() {
 }
 
 with_fw_bootstrap_lock() {
-    # F-P0-03 / V3-NEW-03: dedicated lock so bootstrap-allow/revoke serialize DEVINFRA_BS
+    # F-P0-03 / V3-NEW-03: dedicated lock so bootstrap-allow/revoke serialize HOSTVPN_BS
     # without ever deadlocking against a parent or sibling holding ctl.lock.
     local lock_dir lock_file
     lock_dir="$(_resolve_lock_dir)" || exit 1
@@ -415,7 +415,7 @@ with_fw_bootstrap_lock() {
 
 with_sync_config_safe() {
     # F-P0-04 / V3-NEW-09: serialize sync-config cleanly WITHOUT deadlocking PID 1 when
-    # perform_update() holds ctl.lock while restarting devinfra-sing-box.service.
+    # perform_update() holds ctl.lock while restarting host-vpn-sing-box.service.
     local lock_dir ctl_lock
     lock_dir="$(_resolve_lock_dir)" || exit 1
     ctl_lock="$(readlink -f "${lock_dir}/ctl.lock" 2>/dev/null || printf '%s' "${lock_dir}/ctl.lock")"
@@ -1423,7 +1423,7 @@ EOF
     # 9. Fail-closed catch-all
     printf -- '-A %s -j REJECT --reject-with icmp-admin-prohibited\n' "$OUT_CHAIN"
 
-    # --- DEVINFRA_FWD (ALWAYS fail-closed, even with 0 bridges at boot) ---
+    # --- HOSTVPN_FWD (ALWAYS fail-closed, even with 0 bridges at boot) ---
     printf -- '-F %s\n' "$FWD_CHAIN"
     for meta in "${METADATA_V4_CIDRS[@]}"; do
         printf -- '-A %s -d %s -j REJECT --reject-with icmp-admin-prohibited\n' "$FWD_CHAIN" "$meta"
@@ -1546,7 +1546,7 @@ EOF
     printf -- '-A %s -p tcp -j REJECT --reject-with tcp-reset\n' "$OUT6_CHAIN"
     printf -- '-A %s -j REJECT --reject-with icmp6-adm-prohibited\n' "$OUT6_CHAIN"
 
-    # --- DEVINFRA_FWD6 (ALWAYS fail-closed from boot) ---
+    # --- HOSTVPN_FWD6 (ALWAYS fail-closed from boot) ---
     printf -- '-F %s\n' "$FWD6_CHAIN"
     for meta in "${METADATA_V6_CIDRS[@]}"; do
         printf -- '-A %s -d %s -j REJECT --reject-with icmp6-adm-prohibited\n' "$FWD6_CHAIN" "$meta"
@@ -1970,7 +1970,7 @@ EOF
 }
 
 sync_active_config_runtime() {
-    # 1) Restore /run/devinfra-vpn/clash_secret from persisted config.active.json after tmpfs reboot
+    # 1) Restore /run/host-vpn/clash_secret from persisted config.active.json after tmpfs reboot
     # 2) ST-G9: align stale dns-in.listen_port (e.g. legacy 5353 colliding with Avahi) with DNS_LISTEN_PORT (1053)
     local secret_file="${RUN_VPN_DIR}/clash_secret"
     local active_cfg="${STATE_DIR}/config.active.json"
@@ -2076,7 +2076,7 @@ cmd_post_start() {
 
 _stop_updater_timer() {
     if ! is_truthy "${VPN_ADAPTER_DRY_RUN:-0}" && [[ "$(detect_init_backend)" == "systemd" ]]; then
-        systemctl stop devinfra-vpn-updater.timer 2>/dev/null || true
+        systemctl stop host-vpn-updater.timer 2>/dev/null || true
     fi
 }
 
@@ -2285,7 +2285,7 @@ cmd_restart() {
     fi
     # ST-G14: also restart/start dashboard & watchdog under systemd so upgrades reload updated code cleanly
     if ! is_truthy "${VPN_ADAPTER_DRY_RUN:-0}" && [[ "$(detect_init_backend)" == "systemd" ]]; then
-        systemctl restart devinfra-vpn-status.service devinfra-vpn-watchdog.service 2>/dev/null || true
+        systemctl restart host-vpn-status.service host-vpn-watchdog.service 2>/dev/null || true
     fi
     echo "[vpn-ctl] Restarted sing-box & host-vpn helpers cleanly."
 }
@@ -3070,7 +3070,7 @@ cmd_captive_portal() {
 
     local cp_rc=0
     # Always re-apply the full atomic ruleset so IMDS ordering, captive_portal chain rules,
-    # and the temporary dns_nat/DEVINFRA_DNS_NAT :53 RETURN bypass stay strictly in sync.
+    # and the temporary dns_nat/HOSTVPN_DNS_NAT :53 RETURN bypass stay strictly in sync.
     if [[ "$FW_MODE" == "nftables" ]] && _nft_table_has_captive_portal; then
         apply_strict_rules || cp_rc=$?
     elif [[ "$FW_MODE" == "nftables" ]]; then
@@ -3146,10 +3146,10 @@ _default_saved_log_path() {
         if [[ -n "$sudo_home" ]]; then
             save_dir="${sudo_home}/.local/state/ubuntu-vpn/logs"
         else
-            save_dir="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}/saved-logs"
+            save_dir="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}/saved-logs"
         fi
     elif [[ "$(id -u)" -eq 0 ]]; then
-        save_dir="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}/saved-logs"
+        save_dir="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}/saved-logs"
     else
         save_dir="${HOME:-/tmp}/.local/state/ubuntu-vpn/logs"
     fi
@@ -3223,13 +3223,13 @@ cmd_logs() {
     fi
 
     local units=()
-    local sb_unit="${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}"
+    local sb_unit="${HOST_VPN_SINGBOX_UNIT:-host-vpn-sing-box.service}"
     case "$target" in
         sing-box|singbox) units=("$sb_unit") ;;
-        updater)          units=("devinfra-vpn-updater.service") ;;
-        watchdog)         units=("devinfra-vpn-watchdog.service") ;;
-        status)           units=("devinfra-vpn-status.service") ;;
-        all)              units=("$sb_unit" "devinfra-vpn-updater.service" "devinfra-vpn-watchdog.service" "devinfra-vpn-status.service") ;;
+        updater)          units=("host-vpn-updater.service") ;;
+        watchdog)         units=("host-vpn-watchdog.service") ;;
+        status)           units=("host-vpn-status.service") ;;
+        all)              units=("$sb_unit" "host-vpn-updater.service" "host-vpn-watchdog.service" "host-vpn-status.service") ;;
         *)
             echo "[vpn-ctl] ERROR: Unknown log target '${target}'. Expected: sing-box | updater | watchdog | status | all" >&2
             exit 1
@@ -3259,7 +3259,7 @@ cmd_logs() {
             journalctl "${jctl_args[@]}" 2>&1 | uvpn_updater --redact-stream
         fi
     else
-        local log_dir="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
+        local log_dir="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}"
         local tail_args=(-n "$lines")
         [[ "$follow" -eq 1 ]] && tail_args+=(-f)
         local old_nullglob=0

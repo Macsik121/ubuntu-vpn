@@ -22,7 +22,7 @@ if str(ROOT / "lib") not in sys.path:
 def find_singbox_binary() -> str:
     for cand in (
         str(ROOT / ".tools" / "sing-box"),
-        "/usr/local/lib/devinfra-vpn/sing-box",
+        "/usr/local/lib/host-vpn/sing-box",
         shutil.which("sing-box") or "",
     ):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
@@ -77,7 +77,7 @@ class TestStage2Hardening(unittest.TestCase):
             "==================================================================\n"
             "logline\n"
             "==================================================================\n"
-            " [Appendix C] Routing Tables & DEVINFRA_* Firewall Chains\n"
+            " [Appendix C] Routing Tables & HOSTVPN_* Firewall Chains\n"
             "==================================================================\n"
             "ip route\n"
         )
@@ -585,7 +585,7 @@ class TestStage2Hardening(unittest.TestCase):
 
             # CM-03: restart_singbox does NOT unlink cache.db before stopping systemd sing-box
             with (
-                mock.patch.object(builder, "detect_init_restart_cmd", return_value=["systemctl", "restart", "devinfra-sing-box.service"]),
+                mock.patch.object(builder, "detect_init_restart_cmd", return_value=["systemctl", "restart", "host-vpn-sing-box.service"]),
                 mock.patch.object(builder, "clear_singbox_cache") as m_clear,
                 mock.patch.object(builder.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
             ):

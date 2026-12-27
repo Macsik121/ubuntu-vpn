@@ -272,7 +272,7 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
                     if hwid_notice:
                         log(
                             f"HWID PANEL NOTICE ({u_res['source']}): '{hwid_notice}' — verify VPN_SUB_SEND_HWID=auto/1, "
-                            f"check device limit in your VPN bot/panel, or set VPN_SUB_HWID in /etc/devinfra-vpn/vpn.env "
+                            f"check device limit in your VPN bot/panel, or set VPN_SUB_HWID in /etc/host-vpn/vpn.env "
                             f"(current host HWID: {ensure_device_hwid(STATE_DIR)})."
                         )
                     log(
@@ -444,7 +444,7 @@ def _perform_update_unlocked(cold_start: bool = False, export_sfa_path: str = ""
         except Exception as exc:
             log(f"Could not load config.last-good.json: {exc}")
 
-    # Step 3: Fallback to static /etc/devinfra-vpn/config.json
+    # Step 3: Fallback to static /etc/host-vpn/config.json
     if not _is_valid_active_config(active_path) and os.path.isfile(static_path):
         try:
             with open(static_path, "r", encoding="utf-8") as f:
@@ -990,7 +990,7 @@ def main() -> int:
         print(tag)
         return 0
 
-    # OPS-04: load validated /etc/devinfra-vpn/vpn.env directly without systemd EnvironmentFile=
+    # OPS-04: load validated /etc/host-vpn/vpn.env directly without systemd EnvironmentFile=
     load_host_vpn_env()
 
     if args.export_sfa:

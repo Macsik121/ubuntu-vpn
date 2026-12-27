@@ -486,16 +486,16 @@ class TestHostVpnFullStack(unittest.TestCase):
             "lib/vpn-emergency-bypass.sh",
             "lib/vpn-status-server.py",
             "lib/vpn-diag.sh",
-            "polkit/io.devinfra.vpn.policy",
-            "systemd/devinfra-vpn.target",
-            "systemd/devinfra-vpn-killswitch.service",
-            "systemd/devinfra-sing-box.service",
-            "systemd/devinfra-vpn-updater.service",
-            "systemd/devinfra-vpn-updater.timer",
-            "systemd/devinfra-vpn-watchdog.service",
-            "systemd/devinfra-vpn-status.service",
-            "hooks/90-devinfra-vpn",
-            "hooks/devinfra-vpn-sleep",
+            "polkit/io.hostvpn.vpn.policy",
+            "systemd/host-vpn.target",
+            "systemd/host-vpn-killswitch.service",
+            "systemd/host-vpn-sing-box.service",
+            "systemd/host-vpn-updater.service",
+            "systemd/host-vpn-updater.timer",
+            "systemd/host-vpn-watchdog.service",
+            "systemd/host-vpn-status.service",
+            "hooks/90-host-vpn",
+            "hooks/host-vpn-sleep",
         ]
         for rel in expected_files:
             p = HOST_VPN / rel
@@ -510,8 +510,8 @@ class TestHostVpnFullStack(unittest.TestCase):
             "lib/vpn-watchdog.sh",
             "lib/vpn-emergency-bypass.sh",
             "lib/vpn-diag.sh",
-            "hooks/90-devinfra-vpn",
-            "hooks/devinfra-vpn-sleep",
+            "hooks/90-host-vpn",
+            "hooks/host-vpn-sleep",
         ]
         for rel in shell_files:
             res = subprocess.run(["bash", "-n", str(HOST_VPN / rel)], capture_output=True, text=True)
@@ -573,22 +573,22 @@ class TestHostVpnFullStack(unittest.TestCase):
             )
             self.assertEqual(res_init.returncode, 0, res_init.stderr + res_init.stdout)
             logged = ipt_log.read_text(encoding="utf-8")
-            self.assertIn("-t filter -I OUTPUT 1 -j DEVINFRA_OUT", logged)
+            self.assertIn("-t filter -I OUTPUT 1 -j HOSTVPN_OUT", logged)
             self.assertIn("-p udp --sport 68 --dport 67 -j ACCEPT", logged)
             self.assertIn("-p udp --dport 53 -j REJECT", logged)
             self.assertIn("-d 192.168.0.0/16 -j ACCEPT", logged)
             self.assertIn("-d 100.64.0.0/10 -j ACCEPT", logged)
-            self.assertIn("-t nat -A DEVINFRA_DNS_NAT -p udp --dport 53 -j REDIRECT --to-ports 1053", logged)
-            self.assertIn("-t filter -A DEVINFRA_FWD -i docker0 -o sing-tun -j ACCEPT", logged)
+            self.assertIn("-t nat -A HOSTVPN_DNS_NAT -p udp --dport 53 -j REDIRECT --to-ports 1053", logged)
+            self.assertIn("-t filter -A HOSTVPN_FWD -i docker0 -o sing-tun -j ACCEPT", logged)
             # ST-G8: canonical network CIDR (172.17.0.0/16), not host-IP CIDR (172.17.0.1/16)
-            self.assertIn("-t nat -A DEVINFRA_MASQ -s 172.17.0.0/16 -o sing-tun -j MASQUERADE", logged)
+            self.assertIn("-t nat -A HOSTVPN_MASQ -s 172.17.0.0/16 -o sing-tun -j MASQUERADE", logged)
             self.assertNotIn("-s 172.17.0.1/16", logged)
-            # ST-G3: DEVINFRA_BS jump MUST appear before :53 REJECT in DEVINFRA_OUT
-            bs_pos = logged.find("-t filter -A DEVINFRA_OUT -j DEVINFRA_BS")
-            dns_rej_pos = logged.find("-t filter -A DEVINFRA_OUT -p udp --dport 53 -j REJECT")
+            # ST-G3: HOSTVPN_BS jump MUST appear before :53 REJECT in HOSTVPN_OUT
+            bs_pos = logged.find("-t filter -A HOSTVPN_OUT -j HOSTVPN_BS")
+            dns_rej_pos = logged.find("-t filter -A HOSTVPN_OUT -p udp --dport 53 -j REJECT")
             self.assertGreater(bs_pos, -1)
             self.assertGreater(dns_rej_pos, bs_pos)
-            self.assertIn("IPT6 -w 5 -t filter -I OUTPUT 1 -j DEVINFRA_OUT6", logged)
+            self.assertIn("IPT6 -w 5 -t filter -I OUTPUT 1 -j HOSTVPN_OUT6", logged)
             # ST-G4: status.env written cleanly without secrets
             status_env = (run_dir / "status.env").read_text(encoding="utf-8")
             self.assertIn("VPN_STATUS_PORT=9099", status_env)
@@ -617,12 +617,12 @@ class TestHostVpnFullStack(unittest.TestCase):
     def test_stage2_polkit_policy_and_emergency_bypass_security(self):
         import xml.etree.ElementTree as ET
 
-        polkit_path = HOST_VPN / "polkit" / "io.devinfra.vpn.policy"
+        polkit_path = HOST_VPN / "polkit" / "io.hostvpn.vpn.policy"
         tree = ET.parse(polkit_path)
         root = tree.getroot()
         action = root.find("action")
         self.assertIsNotNone(action)
-        self.assertEqual(action.attrib.get("id"), "io.devinfra.vpn.emergency-bypass")
+        self.assertEqual(action.attrib.get("id"), "io.hostvpn.vpn.emergency-bypass")
         defaults = action.find("defaults")
         self.assertEqual(defaults.findtext("allow_any"), "no")
         self.assertEqual(defaults.findtext("allow_inactive"), "no")
@@ -630,7 +630,7 @@ class TestHostVpnFullStack(unittest.TestCase):
         annots = {a.attrib.get("key"): a.text for a in action.findall("annotate")}
         self.assertEqual(
             annots.get("org.freedesktop.policykit.exec.path"),
-            "/usr/local/lib/devinfra-vpn/vpn-emergency-bypass.sh",
+            "/usr/local/lib/host-vpn/vpn-emergency-bypass.sh",
         )
 
         # OPS-12: Unconditionally enforce EUID==0 and strip caller overrides (VPN_PKEXEC_ALLOW_NONROOT_TEST, VPN_CTL_BIN)
@@ -688,22 +688,22 @@ class TestHostVpnFullStack(unittest.TestCase):
         self.assertNotIn("1234", redacted)
 
     def test_stage3_systemd_units_and_install_sha256_dry_run(self):
-        ks_unit = (HOST_VPN / "systemd" / "devinfra-vpn-killswitch.service").read_text(encoding="utf-8")
+        ks_unit = (HOST_VPN / "systemd" / "host-vpn-killswitch.service").read_text(encoding="utf-8")
         self.assertIn("Before=network-pre.target", ks_unit)
         self.assertIn("DefaultDependencies=no", ks_unit)
-        self.assertIn("PartOf=devinfra-vpn.target", ks_unit)
+        self.assertIn("PartOf=host-vpn.target", ks_unit)
 
-        sb_unit = (HOST_VPN / "systemd" / "devinfra-sing-box.service").read_text(encoding="utf-8")
+        sb_unit = (HOST_VPN / "systemd" / "host-vpn-sing-box.service").read_text(encoding="utf-8")
         self.assertIn("RuntimeDirectoryPreserve=yes", sb_unit)
-        self.assertIn("[ -s /var/lib/devinfra-vpn/config.active.json ]", sb_unit)
+        self.assertIn("[ -s /var/lib/host-vpn/config.active.json ]", sb_unit)
         self.assertIn("CAP_CHOWN", sb_unit)
 
-        st_unit = (HOST_VPN / "systemd" / "devinfra-vpn-status.service").read_text(encoding="utf-8")
+        st_unit = (HOST_VPN / "systemd" / "host-vpn-status.service").read_text(encoding="utf-8")
         self.assertIn("User=vpnstatus", st_unit)
         self.assertIn("NoNewPrivileges=true", st_unit)
-        self.assertIn("EnvironmentFile=-/run/devinfra-vpn/status.env", st_unit)
-        self.assertNotIn("/etc/devinfra-vpn/vpn.env", st_unit)
-        self.assertIn("ReadOnlyPaths=-/run/devinfra-vpn -/var/log/devinfra-vpn", st_unit)
+        self.assertIn("EnvironmentFile=-/run/host-vpn/status.env", st_unit)
+        self.assertNotIn("/etc/host-vpn/vpn.env", st_unit)
+        self.assertIn("ReadOnlyPaths=-/run/host-vpn -/var/log/host-vpn", st_unit)
 
         # Verify install.sh pins sing-box 1.12.8 SHA256 checksums for amd64 & arm64
         install_sh = (HOST_VPN / "install.sh").read_text(encoding="utf-8")
@@ -743,7 +743,7 @@ class TestHostVpnFullStack(unittest.TestCase):
         self.assertIn("[6/7] curl https://ipinfo.io/json", res.stdout)
 
     def test_stg0_symlink_invocation_resolves_lib_dir(self):
-        # Regression for live install.sh bug: /usr/local/bin/vpn-ctl -> /usr/local/lib/devinfra-vpn/vpn-ctl.sh
+        # Regression for live install.sh bug: /usr/local/bin/vpn-ctl -> /usr/local/lib/host-vpn/vpn-ctl.sh
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = Path(tmp) / "bin"
             fake_bin.mkdir()
@@ -893,7 +893,7 @@ class TestHostVpnFullStack(unittest.TestCase):
         self.assertIn("grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$'", diag_src)
         self.assertNotIn("|| echo '000 0s'", diag_src)
 
-        # ST-G11: PID-unique atomic temp files prevent mv: cannot stat '/run/devinfra-vpn/state.tmp' race
+        # ST-G11: PID-unique atomic temp files prevent mv: cannot stat '/run/host-vpn/state.tmp' race
         ctl_src = (HOST_VPN / "lib" / "vpn-ctl.sh").read_text(encoding="utf-8")
         wd_src = (HOST_VPN / "lib" / "vpn-watchdog.sh").read_text(encoding="utf-8")
         self.assertIn('local tmp="${target}.tmp.$$"', ctl_src)
@@ -902,11 +902,11 @@ class TestHostVpnFullStack(unittest.TestCase):
         self.assertNotIn('local tmp="${RUN_VPN_DIR}/state.tmp"', wd_src)
 
         # ST-G9/G12: systemd units auto-sync config before sing-box starts & start status dashboard without waiting for sing-box
-        sb_unit = (HOST_VPN / "systemd" / "devinfra-sing-box.service").read_text(encoding="utf-8")
-        st_unit = (HOST_VPN / "systemd" / "devinfra-vpn-status.service").read_text(encoding="utf-8")
+        sb_unit = (HOST_VPN / "systemd" / "host-vpn-sing-box.service").read_text(encoding="utf-8")
+        st_unit = (HOST_VPN / "systemd" / "host-vpn-status.service").read_text(encoding="utf-8")
         self.assertIn("ExecStartPre=-/usr/local/bin/vpn-ctl sync-config", sb_unit)
-        self.assertIn("After=devinfra-vpn-killswitch.service", st_unit)
-        self.assertNotIn("After=devinfra-sing-box.service", st_unit)
+        self.assertIn("After=host-vpn-killswitch.service", st_unit)
+        self.assertNotIn("After=host-vpn-sing-box.service", st_unit)
 
         # ST-G9 + ST-G12 runtime behavior: vpn-ctl sync-config heals 5353->1053 and vpn-ctl list fails cleanly without traceback
         with tempfile.TemporaryDirectory() as tmp:
@@ -992,10 +992,10 @@ class TestHostVpnFullStack(unittest.TestCase):
                 self.assertIn("interface down", payload2["egress"]["error"])
 
         # ST-G14 & ST-G15: systemd ExecStartPost uses post-start & vpn-ctl restart refreshes helpers
-        sb_unit = (HOST_VPN / "systemd" / "devinfra-sing-box.service").read_text(encoding="utf-8")
+        sb_unit = (HOST_VPN / "systemd" / "host-vpn-sing-box.service").read_text(encoding="utf-8")
         self.assertIn("ExecStartPost=-/usr/local/bin/vpn-ctl post-start", sb_unit)
         ctl_src = (HOST_VPN / "lib" / "vpn-ctl.sh").read_text(encoding="utf-8")
-        self.assertIn("systemctl restart devinfra-vpn-status.service devinfra-vpn-watchdog.service", ctl_src)
+        self.assertIn("systemctl restart host-vpn-status.service host-vpn-watchdog.service", ctl_src)
         self.assertIn("--max-time 8", ctl_src)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1236,7 +1236,7 @@ class TestHostVpnFullStack(unittest.TestCase):
 
     def test_v2_watchdog_zero_silent_autoswitch_and_hook_safety(self):
         # 1. NetworkManager hook must NEVER invoke vpn-sub-updater.py --once
-        nm_hook = (HOST_VPN / "hooks" / "90-devinfra-vpn").read_text(encoding="utf-8")
+        nm_hook = (HOST_VPN / "hooks" / "90-host-vpn").read_text(encoding="utf-8")
         self.assertNotIn("vpn-sub-updater.py", nm_hook)
 
         # 2. Default vpn.env.example has VPN_AUTO_FAILOVER=0, VPN_SINGLE_NODE_MODE=1, VPN_EXCLUDE_LTE=1
@@ -1274,29 +1274,29 @@ class TestHostVpnFullStack(unittest.TestCase):
                 'table="filter"; chain=""\n'
                 'while [ "$#" -gt 0 ]; do case "$1" in -t) table="$2"; shift 2 ;; -S) chain="$2"; shift 2 ;; -w) shift 2 ;; *) shift ;; esac; done\n'
                 'case "${table}:${chain}" in\n'
-                '  filter:OUTPUT) echo "-A OUTPUT -j DEVINFRA_OUT" ;;\n'
-                '  filter:DEVINFRA_OUT)\n'
+                '  filter:OUTPUT) echo "-A OUTPUT -j HOSTVPN_OUT" ;;\n'
+                '  filter:HOSTVPN_OUT)\n'
                 '    printf "%s\\n" \\\n'
-                '      "-A DEVINFRA_OUT -d 169.254.169.254/32 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -d 169.254.170.2/32 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -d 169.254.169.250/32 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -d 169.254.169.253/32 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -d 100.100.100.200/32 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -m mark --mark 0xff -j ACCEPT" \\\n'
-                '      "-A DEVINFRA_OUT -j DEVINFRA_BS" \\\n'
-                '      "-A DEVINFRA_OUT -p udp --dport 53 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -p tcp --dport 53 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -p udp --dport 853 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -p tcp --dport 853 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -j REJECT" ;;\n'
-                '  filter:DEVINFRA_BS) echo "-N DEVINFRA_BS" ;;\n'
-                '  nat:OUTPUT) echo "-A OUTPUT -j DEVINFRA_DNS_NAT" ;;\n'
-                '  nat:DEVINFRA_DNS_NAT)\n'
+                '      "-A HOSTVPN_OUT -d 169.254.169.254/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 169.254.170.2/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 169.254.169.250/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 169.254.169.253/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 100.100.100.200/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -m mark --mark 0xff -j ACCEPT" \\\n'
+                '      "-A HOSTVPN_OUT -j HOSTVPN_BS" \\\n'
+                '      "-A HOSTVPN_OUT -p udp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -p tcp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -p udp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -p tcp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -j REJECT" ;;\n'
+                '  filter:HOSTVPN_BS) echo "-N HOSTVPN_BS" ;;\n'
+                '  nat:OUTPUT) echo "-A OUTPUT -j HOSTVPN_DNS_NAT" ;;\n'
+                '  nat:HOSTVPN_DNS_NAT)\n'
                 '    printf "%s\\n" \\\n'
-                '      "-A DEVINFRA_DNS_NAT -p udp --dport 53 -j REDIRECT --to-ports 1053" \\\n'
-                '      "-A DEVINFRA_DNS_NAT -p tcp --dport 53 -j REDIRECT --to-ports 1053" ;;\n'
-                '  filter:FORWARD) echo "-A FORWARD -j DEVINFRA_FWD" ;;\n'
-                '  filter:DEVINFRA_FWD) echo "-A DEVINFRA_FWD -j REJECT" ;;\n'
+                '      "-A HOSTVPN_DNS_NAT -p udp --dport 53 -j REDIRECT --to-ports 1053" \\\n'
+                '      "-A HOSTVPN_DNS_NAT -p tcp --dport 53 -j REDIRECT --to-ports 1053" ;;\n'
+                '  filter:FORWARD) echo "-A FORWARD -j HOSTVPN_FWD" ;;\n'
+                '  filter:HOSTVPN_FWD) echo "-A HOSTVPN_FWD -j REJECT" ;;\n'
                 'esac\nexit 0\n',
             )
             self._make_exec(
@@ -1305,18 +1305,18 @@ class TestHostVpnFullStack(unittest.TestCase):
                 'table="filter"; chain=""\n'
                 'while [ "$#" -gt 0 ]; do case "$1" in -t) table="$2"; shift 2 ;; -S) chain="$2"; shift 2 ;; -w) shift 2 ;; *) shift ;; esac; done\n'
                 'case "${table}:${chain}" in\n'
-                '  filter:OUTPUT) echo "-A OUTPUT -j DEVINFRA_OUT6" ;;\n'
-                '  filter:DEVINFRA_OUT6)\n'
+                '  filter:OUTPUT) echo "-A OUTPUT -j HOSTVPN_OUT6" ;;\n'
+                '  filter:HOSTVPN_OUT6)\n'
                 '    printf "%s\\n" \\\n'
-                '      "-A DEVINFRA_OUT6 -d fd00:ec2::254/128 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT6 -m mark --mark 0xff -j ACCEPT" \\\n'
-                '      "-A DEVINFRA_OUT6 -p udp --dport 53 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT6 -p tcp --dport 53 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT6 -p udp --dport 853 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT6 -p tcp --dport 853 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT6 -j REJECT" ;;\n'
-                '  filter:FORWARD) echo "-A FORWARD -j DEVINFRA_FWD6" ;;\n'
-                '  filter:DEVINFRA_FWD6) echo "-A DEVINFRA_FWD6 -j REJECT" ;;\n'
+                '      "-A HOSTVPN_OUT6 -d fd00:ec2::254/128 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -m mark --mark 0xff -j ACCEPT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p udp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p tcp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p udp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p tcp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -j REJECT" ;;\n'
+                '  filter:FORWARD) echo "-A FORWARD -j HOSTVPN_FWD6" ;;\n'
+                '  filter:HOSTVPN_FWD6) echo "-A HOSTVPN_FWD6 -j REJECT" ;;\n'
                 'esac\nexit 0\n',
             )
             self._make_exec(bin_dir / "pgrep", "#!/bin/sh\necho 12345\nexit 0\n")
@@ -1494,7 +1494,7 @@ class TestHostVpnFullStack(unittest.TestCase):
             self.assertTrue(p.is_file(), f"Missing standalone repo file: {rel}")
             self.assertNotIn(b"\r\n", p.read_bytes(), f"CRLF detected in {rel}")
 
-        polkit_xml = (HOST_VPN / "polkit" / "io.devinfra.vpn.policy").read_text(encoding="utf-8")
+        polkit_xml = (HOST_VPN / "polkit" / "io.hostvpn.vpn.policy").read_text(encoding="utf-8")
         self.assertIn("https://github.com/Macsik121/ubuntu-vpn", polkit_xml)
         self.assertNotIn("developer-infra", polkit_xml)
 

@@ -12,7 +12,7 @@
 # ==============================================================================
 set -euo pipefail
 
-# ST-G0: resolve symlinks (/usr/local/bin/vpn-diag -> /usr/local/lib/devinfra-vpn/vpn-diag.sh)
+# ST-G0: resolve symlinks (/usr/local/bin/vpn-diag -> /usr/local/lib/host-vpn/vpn-diag.sh)
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-$SCRIPT_DIR}"
@@ -29,7 +29,7 @@ for _pvar in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy al
 done
 
 sanitize_proxy_env
-ENV_FILE_PATH="${HOST_VPN_ENV_FILE:-${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}/vpn.env}"
+ENV_FILE_PATH="${HOST_VPN_ENV_FILE:-${HOST_VPN_ETC_DIR:-/etc/host-vpn}/vpn.env}"
 load_host_vpn_env "$ENV_FILE_PATH" || true
 
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
@@ -38,10 +38,10 @@ CLASH_PORT="${VPN_CLASH_PORT:-9090}"
 MIXED_PORT="${VPN_MIXED_PORT:-2080}"
 DNS_LISTEN_PORT="${VPN_DNS_LISTEN_PORT:-1053}"
 DOCKER_MODE="${VPN_DOCKER_MODE:-auto}"
-ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
-STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
-RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
+ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/host-vpn}"
+STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}"
 UPDATER_BIN="${VPN_UPDATER_BIN:-${HOST_VPN_LIB_DIR}/vpn-sub-updater.py}"
 VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 [[ -x "$VPN_CTL_BIN" ]] || VPN_CTL_BIN="${HOST_VPN_LIB_DIR}/vpn-ctl.sh"
@@ -88,7 +88,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] Planned sequential checks:"
     echo "  [1/7] Service & TUN status (${TUN_IFACE})"
     echo "  [2/7] Adapters, Docker bridges, foreign VPNs, system proxies, port conflicts"
-    echo "  [3/7] Routes, fwmark 0xff, DEVINFRA_* kill-switch chains, DNS resolver"
+    echo "  [3/7] Routes, fwmark 0xff, HOSTVPN_* kill-switch chains, DNS resolver"
     echo "  [4/7] ping -c 4: ${PING_TARGETS[*]} + HTTPS timing"
     echo "  [5/7] dig: ${DIG_TARGETS[*]} + @8.8.8.8 leak check"
     echo "  [6/7] curl https://ipinfo.io/json + IPv6 leak check"
@@ -141,8 +141,8 @@ _verify_imds_order() {
             fi
         done
         if [[ "$first_allow_line" -eq 0 ]]; then
-            if [[ "$line" == *"--mark "* || "$line" == *"-j DEVINFRA_BS"* || "$line" == *"-d 10.0.0.0/8"* || "$line" == *"-d 172.16.0.0/12"* || "$line" == *"-d 192.168.0.0/16"* || "$line" == *"-d 169.254.0.0/16"* || "$line" == *"-d 100.64.0.0/10"* || "$line" == *"-d fe80::/10"* || "$line" == *"-d fc00::/7"* ]]; then
-                if [[ "$line" == *"-j ACCEPT"* || "$line" == *"-j DEVINFRA_BS"* ]]; then
+            if [[ "$line" == *"--mark "* || "$line" == *"-j HOSTVPN_BS"* || "$line" == *"-d 10.0.0.0/8"* || "$line" == *"-d 172.16.0.0/12"* || "$line" == *"-d 192.168.0.0/16"* || "$line" == *"-d 169.254.0.0/16"* || "$line" == *"-d 100.64.0.0/10"* || "$line" == *"-d fe80::/10"* || "$line" == *"-d fc00::/7"* ]]; then
+                if [[ "$line" == *"-j ACCEPT"* || "$line" == *"-j HOSTVPN_BS"* ]]; then
                     first_allow_line="$lineno"
                 fi
             fi
@@ -370,7 +370,7 @@ _dns_nat_redirect_pkts() {
     [[ "$port" =~ ^[0-9]+$ ]] || { echo 0; return 0; }
     if [[ "$mode" == "nftables" ]]; then
         local dump dnat
-        dump="$("$bin" list table inet devinfra_vpn 2>/dev/null || true)"
+        dump="$("$bin" list table inet host_vpn 2>/dev/null || true)"
         dnat="$(_nft_extract_chain "$dump" "dns_nat")"
         printf '%s\n' "$dnat" | awk -v port="$port" '
             /redirect to :/ && $0 ~ ("redirect to :" port "([^0-9]|$)") && /counter packets [0-9]+/ {
@@ -384,7 +384,7 @@ _dns_nat_redirect_pkts() {
         '
         return 0
     fi
-    "$bin" -w 5 -t nat -L DEVINFRA_DNS_NAT -v -n -x 2>/dev/null \
+    "$bin" -w 5 -t nat -L HOSTVPN_DNS_NAT -v -n -x 2>/dev/null \
         | awk -v port="$port" '
             /REDIRECT/ && ($0 ~ ("redir ports " port "([^0-9]|$)") || $0 ~ ("ports " port "([^0-9]|$)") || $0 ~ ("dpt:" port "([^0-9]|$)")) {
                 sum += $1
@@ -463,7 +463,7 @@ run_diag_collection() {
     info "InitAdapter=${init_b} | DnsAdapter=${dns_b} | FirewallAdapter=${fw_b:-none} | NotifyAdapter=${notify_b}"
 
     if _fw_backend_is_nftables "$fw_b"; then
-        pass "Native nftables firewall backend supported (${fw_b}, table inet devinfra_vpn)"
+        pass "Native nftables firewall backend supported (${fw_b}, table inet host_vpn)"
     elif [[ "$fw_b" == "none" ]] || ! fw_backend_is_supported "$fw_b"; then
         fail "No supported firewall backend found (got '${fw_b}')"
         INCOMPLETE=1
@@ -567,42 +567,42 @@ run_diag_collection() {
 
     local KS_OK=0 OUT6_OK=0 NFT_DUMP=""
     if [[ "$(id -u)" -ne 0 ]]; then
-        warn "INCOMPLETE: non-root execution cannot inspect kernel DEVINFRA_* / inet devinfra_vpn chains or run stopped-proxy kill-switch check (re-run with sudo)"
+        warn "INCOMPLETE: non-root execution cannot inspect kernel HOSTVPN_* / inet host_vpn chains or run stopped-proxy kill-switch check (re-run with sudo)"
         INCOMPLETE=1
     elif [[ "$FW_MODE" == "nftables" ]]; then
         if [[ -z "$NFT_BIN" ]]; then
             fail "Kernel nftables verification unavailable ('nft' binary missing)"
             INCOMPLETE=1
         else
-            NFT_DUMP="$("$NFT_BIN" list table inet devinfra_vpn 2>/dev/null || true)"
+            NFT_DUMP="$("$NFT_BIN" list table inet host_vpn 2>/dev/null || true)"
             KS_OK=1
             if [[ "$MODE" == "strict" ]]; then
                 if [[ -z "$NFT_DUMP" ]]; then
-                    fail "nftables table inet devinfra_vpn is missing"
+                    fail "nftables table inet host_vpn is missing"
                     KS_OK=0
                 else
                     local out_body dnat_body fwd_body p proto nft_out_ok=1 nft_dnat_ok=1
                     out_body="$(_nft_extract_chain "$NFT_DUMP" "output")"
                     if [[ -z "$out_body" ]] || ! printf '%s\n' "$out_body" | grep -qE 'hook[[:space:]]+output'; then
-                        fail "inet devinfra_vpn missing output chain hook"
+                        fail "inet host_vpn missing output chain hook"
                         nft_out_ok=0
                     else
                         if ! _nft_last_rule_is_catchall_block "$out_body"; then
-                            fail "inet devinfra_vpn output missing unconditional catch-all reject/drop"
+                            fail "inet host_vpn output missing unconditional catch-all reject/drop"
                             nft_out_ok=0
                         fi
                         if ! _nft_verify_imds_order "$out_body"; then
-                            fail "inet devinfra_vpn output missing all 6 IMDS rejects ahead of allow rules"
+                            fail "inet host_vpn output missing all 6 IMDS rejects ahead of allow rules"
                             nft_out_ok=0
                         fi
                         if ! _nft_flatten_rules "$out_body" | grep -qE 'meta[[:space:]]+mark[[:space:]]+(0x0*ff|255)([[:space:]]|$).*accept'; then
-                            fail "inet devinfra_vpn output missing meta mark 0xff accept"
+                            fail "inet host_vpn output missing meta mark 0xff accept"
                             nft_out_ok=0
                         fi
                         for p in 53 853; do
                             for proto in udp tcp; do
                                 if ! _nft_has_proto_port_block "$out_body" "$proto" "$p"; then
-                                    fail "inet devinfra_vpn output missing ${proto}/${p} DNS/DoT reject"
+                                    fail "inet host_vpn output missing ${proto}/${p} DNS/DoT reject"
                                     nft_out_ok=0
                                 fi
                             done
@@ -610,29 +610,29 @@ run_diag_collection() {
                     fi
                     if [[ "$nft_out_ok" -eq 1 ]]; then
                         OUT6_OK=1
-                        pass "nftables inet devinfra_vpn output verified (IPv4+IPv6 IMDS-first, fwmark 0xff, DNS/DoT reject, catch-all)"
+                        pass "nftables inet host_vpn output verified (IPv4+IPv6 IMDS-first, fwmark 0xff, DNS/DoT reject, catch-all)"
                     else
                         KS_OK=0
                     fi
 
                     dnat_body="$(_nft_extract_chain "$NFT_DUMP" "dns_nat")"
                     if [[ -z "$dnat_body" ]] || ! printf '%s\n' "$dnat_body" | grep -qE 'type[[:space:]]+nat[[:space:]]+hook[[:space:]]+output'; then
-                        fail "inet devinfra_vpn missing dns_nat output hook"
+                        fail "inet host_vpn missing dns_nat output hook"
                         nft_dnat_ok=0
                     else
                         if ! _nft_flatten_rules "$dnat_body" | grep -qE 'meta[[:space:]]+mark[[:space:]]+(0x0*ff|255)([[:space:]]|$).*return'; then
-                            fail "inet devinfra_vpn dns_nat missing meta mark 0xff return"
+                            fail "inet host_vpn dns_nat missing meta mark 0xff return"
                             nft_dnat_ok=0
                         fi
                         for proto in udp tcp; do
                             if ! printf '%s\n' "$dnat_body" | grep -qE "${proto}[[:space:]]+dport[[:space:]]+53[[:space:]].*redirect[[:space:]]+to[[:space:]]+:${DNS_LISTEN_PORT}([^0-9]|$)"; then
-                                fail "inet devinfra_vpn dns_nat missing ${proto}/53 redirect to :${DNS_LISTEN_PORT}"
+                                fail "inet host_vpn dns_nat missing ${proto}/53 redirect to :${DNS_LISTEN_PORT}"
                                 nft_dnat_ok=0
                             fi
                         done
                     fi
                     if [[ "$nft_dnat_ok" -eq 1 ]]; then
-                        pass "Transparent DNS NAT inet devinfra_vpn dns_nat verified (udp/tcp :53 -> :${DNS_LISTEN_PORT})"
+                        pass "Transparent DNS NAT inet host_vpn dns_nat verified (udp/tcp :53 -> :${DNS_LISTEN_PORT})"
                     else
                         KS_OK=0
                     fi
@@ -643,33 +643,33 @@ run_diag_collection() {
                             && printf '%s\n' "$fwd_body" | grep -qE 'hook[[:space:]]+forward' \
                             && _nft_verify_imds_order "$fwd_body" \
                             && _nft_last_rule_is_catchall_block "$fwd_body"; then
-                            pass "nftables container forward kill-switch inet devinfra_vpn forward verified (IMDS-first + catch-all)"
+                            pass "nftables container forward kill-switch inet host_vpn forward verified (IMDS-first + catch-all)"
                         else
-                            fail "inet devinfra_vpn forward chain missing, lacks IMDS rejects, or lacks catch-all reject/drop"
+                            fail "inet host_vpn forward chain missing, lacks IMDS rejects, or lacks catch-all reject/drop"
                             KS_OK=0
                         fi
                     fi
 
                     if _nft_chain_has_rules "$NFT_DUMP" "bootstrap"; then
                         if [[ -f "${RUN_VPN_DIR}/bootstrap.lock" ]]; then
-                            warn "inet devinfra_vpn bootstrap currently contains temporary rules (bootstrap.lock present)"
+                            warn "inet host_vpn bootstrap currently contains temporary rules (bootstrap.lock present)"
                         else
-                            fail "Stale inet devinfra_vpn bootstrap rules present with no active bootstrap.lock"
+                            fail "Stale inet host_vpn bootstrap rules present with no active bootstrap.lock"
                             KS_OK=0
                         fi
                     else
-                        pass "inet devinfra_vpn bootstrap chain is clean (empty)"
+                        pass "inet host_vpn bootstrap chain is clean (empty)"
                     fi
 
                     if _nft_chain_has_rules "$NFT_DUMP" "captive_portal"; then
                         if [[ -f "${RUN_VPN_DIR}/captive_portal.lock" ]]; then
-                            warn "inet devinfra_vpn captive_portal currently active (captive_portal.lock present)"
+                            warn "inet host_vpn captive_portal currently active (captive_portal.lock present)"
                         else
-                            fail "Stale inet devinfra_vpn captive_portal rules present with no active captive_portal.lock"
+                            fail "Stale inet host_vpn captive_portal rules present with no active captive_portal.lock"
                             KS_OK=0
                         fi
                     else
-                        pass "inet devinfra_vpn captive_portal chain is clean (empty)"
+                        pass "inet host_vpn captive_portal chain is clean (empty)"
                     fi
                 fi
             else
@@ -684,135 +684,135 @@ run_diag_collection() {
         KS_OK=1
         if [[ "$MODE" == "strict" ]]; then
             # IPv4 OUTPUT pos-1 + catch-all + IMDS ordering + DNS/DoT REJECT
-            if _first_rule_is_unconditional_jump "$IPT_BIN" filter OUTPUT DEVINFRA_OUT; then
+            if _first_rule_is_unconditional_jump "$IPT_BIN" filter OUTPUT HOSTVPN_OUT; then
                 local out4_rules p proto body_ok=1
-                out4_rules="$("$IPT_BIN" -w 5 -t filter -S DEVINFRA_OUT 2>/dev/null || true)"
-                if ! _last_rule_is_catchall_block "$IPT_BIN" filter DEVINFRA_OUT; then
-                    fail "DEVINFRA_OUT missing unconditional catch-all REJECT/DROP"
+                out4_rules="$("$IPT_BIN" -w 5 -t filter -S HOSTVPN_OUT 2>/dev/null || true)"
+                if ! _last_rule_is_catchall_block "$IPT_BIN" filter HOSTVPN_OUT; then
+                    fail "HOSTVPN_OUT missing unconditional catch-all REJECT/DROP"
                     body_ok=0
                 fi
                 if ! _verify_imds_order "$out4_rules" \
                     "169.254.169.254/32" "169.254.170.2/32" "169.254.169.250/32" "169.254.169.253/32" "100.100.100.200/32"; then
-                    fail "DEVINFRA_OUT missing IMDS REJECT rules ahead of allow rules"
+                    fail "HOSTVPN_OUT missing IMDS REJECT rules ahead of allow rules"
                     body_ok=0
                 fi
                 for p in 53 853; do
                     for proto in udp tcp; do
-                        if ! printf '%s\n' "$out4_rules" | grep -qE "^-A DEVINFRA_OUT .*-p ${proto} .*--dport ${p} .*-j (REJECT|DROP)"; then
-                            fail "DEVINFRA_OUT missing ${proto}/${p} DNS/DoT REJECT"
+                        if ! printf '%s\n' "$out4_rules" | grep -qE "^-A HOSTVPN_OUT .*-p ${proto} .*--dport ${p} .*-j (REJECT|DROP)"; then
+                            fail "HOSTVPN_OUT missing ${proto}/${p} DNS/DoT REJECT"
                             body_ok=0
                         fi
                     done
                 done
                 if [[ "$body_ok" -eq 1 ]]; then
-                    pass "IPv4 kill-switch DEVINFRA_OUT verified (pos-1 unconditional, IMDS-first, DNS/DoT REJECT, catch-all)"
+                    pass "IPv4 kill-switch HOSTVPN_OUT verified (pos-1 unconditional, IMDS-first, DNS/DoT REJECT, catch-all)"
                 else
                     KS_OK=0
                 fi
             else
-                fail "IPv4 kill-switch DEVINFRA_OUT is NOT unconditional rule #1 in OUTPUT (${IPT_BIN})"
+                fail "IPv4 kill-switch HOSTVPN_OUT is NOT unconditional rule #1 in OUTPUT (${IPT_BIN})"
                 KS_OK=0
             fi
 
             # IPv4 nat OUTPUT pos-1 + body/ports (missing is FAIL in strict!)
-            if _first_rule_is_unconditional_jump "$IPT_BIN" nat OUTPUT DEVINFRA_DNS_NAT; then
+            if _first_rule_is_unconditional_jump "$IPT_BIN" nat OUTPUT HOSTVPN_DNS_NAT; then
                 local dns_nat_rules dnat_ok=1
-                dns_nat_rules="$("$IPT_BIN" -w 5 -t nat -S DEVINFRA_DNS_NAT 2>/dev/null || true)"
+                dns_nat_rules="$("$IPT_BIN" -w 5 -t nat -S HOSTVPN_DNS_NAT 2>/dev/null || true)"
                 for proto in udp tcp; do
-                    if ! printf '%s\n' "$dns_nat_rules" | grep -qE "^-A DEVINFRA_DNS_NAT .*-p ${proto} .*--dport 53 .*-j REDIRECT --to-ports ${DNS_LISTEN_PORT}([[:space:]]|$)"; then
-                        fail "DEVINFRA_DNS_NAT missing ${proto}/53 REDIRECT --to-ports ${DNS_LISTEN_PORT}"
+                    if ! printf '%s\n' "$dns_nat_rules" | grep -qE "^-A HOSTVPN_DNS_NAT .*-p ${proto} .*--dport 53 .*-j REDIRECT --to-ports ${DNS_LISTEN_PORT}([[:space:]]|$)"; then
+                        fail "HOSTVPN_DNS_NAT missing ${proto}/53 REDIRECT --to-ports ${DNS_LISTEN_PORT}"
                         dnat_ok=0
                     fi
                 done
                 if [[ "$dnat_ok" -eq 1 ]]; then
-                    pass "Transparent DNS NAT DEVINFRA_DNS_NAT verified (pos-1 unconditional, udp/tcp :53 -> :${DNS_LISTEN_PORT})"
+                    pass "Transparent DNS NAT HOSTVPN_DNS_NAT verified (pos-1 unconditional, udp/tcp :53 -> :${DNS_LISTEN_PORT})"
                 else
                     KS_OK=0
                 fi
             else
-                fail "DEVINFRA_DNS_NAT is NOT unconditional rule #1 in nat OUTPUT"
+                fail "HOSTVPN_DNS_NAT is NOT unconditional rule #1 in nat OUTPUT"
                 KS_OK=0
             fi
 
-            # IPv4 FORWARD (DEVINFRA_FWD) — FAIL when missing or not pos-1!
+            # IPv4 FORWARD (HOSTVPN_FWD) — FAIL when missing or not pos-1!
             if [[ "${DOCKER_MODE,,}" != "off" || -n "$BRIDGES" ]]; then
-                if _first_rule_is_unconditional_jump "$IPT_BIN" filter FORWARD DEVINFRA_FWD \
-                    && _last_rule_is_catchall_block "$IPT_BIN" filter DEVINFRA_FWD; then
-                    pass "IPv4 container FORWARD kill-switch DEVINFRA_FWD verified (pos-1 unconditional + catch-all)"
+                if _first_rule_is_unconditional_jump "$IPT_BIN" filter FORWARD HOSTVPN_FWD \
+                    && _last_rule_is_catchall_block "$IPT_BIN" filter HOSTVPN_FWD; then
+                    pass "IPv4 container FORWARD kill-switch HOSTVPN_FWD verified (pos-1 unconditional + catch-all)"
                 else
-                    fail "IPv4 container FORWARD chain DEVINFRA_FWD missing, not pos-1 unconditional, or lacking catch-all REJECT/DROP"
+                    fail "IPv4 container FORWARD chain HOSTVPN_FWD missing, not pos-1 unconditional, or lacking catch-all REJECT/DROP"
                     KS_OK=0
                 fi
             fi
 
-            # IPv6 OUTPUT (DEVINFRA_OUT6) & FORWARD (DEVINFRA_FWD6)
+            # IPv6 OUTPUT (HOSTVPN_OUT6) & FORWARD (HOSTVPN_FWD6)
             if [[ -z "$IPT6_BIN" ]]; then
                 fail "Matching ip6tables backend missing (cannot verify IPv6 kill-switch)"
                 KS_OK=0
             else
-                if _first_rule_is_unconditional_jump "$IPT6_BIN" filter OUTPUT DEVINFRA_OUT6; then
+                if _first_rule_is_unconditional_jump "$IPT6_BIN" filter OUTPUT HOSTVPN_OUT6; then
                     local out6_rules out6_body_ok=1
-                    out6_rules="$("$IPT6_BIN" -w 5 -t filter -S DEVINFRA_OUT6 2>/dev/null || true)"
-                    if ! _last_rule_is_catchall_block "$IPT6_BIN" filter DEVINFRA_OUT6; then
-                        fail "DEVINFRA_OUT6 missing unconditional catch-all REJECT/DROP"
+                    out6_rules="$("$IPT6_BIN" -w 5 -t filter -S HOSTVPN_OUT6 2>/dev/null || true)"
+                    if ! _last_rule_is_catchall_block "$IPT6_BIN" filter HOSTVPN_OUT6; then
+                        fail "HOSTVPN_OUT6 missing unconditional catch-all REJECT/DROP"
                         out6_body_ok=0
                     fi
                     if ! _verify_imds_order "$out6_rules" "fd00:ec2::254/128"; then
-                        fail "DEVINFRA_OUT6 missing fd00:ec2::254/128 IMDS REJECT ahead of allow rules"
+                        fail "HOSTVPN_OUT6 missing fd00:ec2::254/128 IMDS REJECT ahead of allow rules"
                         out6_body_ok=0
                     fi
                     for p in 53 853; do
                         for proto in udp tcp; do
-                            if ! printf '%s\n' "$out6_rules" | grep -qE "^-A DEVINFRA_OUT6 .*-p ${proto} .*--dport ${p} .*-j (REJECT|DROP)"; then
-                                fail "DEVINFRA_OUT6 missing IPv6 ${proto}/${p} DNS/DoT REJECT"
+                            if ! printf '%s\n' "$out6_rules" | grep -qE "^-A HOSTVPN_OUT6 .*-p ${proto} .*--dport ${p} .*-j (REJECT|DROP)"; then
+                                fail "HOSTVPN_OUT6 missing IPv6 ${proto}/${p} DNS/DoT REJECT"
                                 out6_body_ok=0
                             fi
                         done
                     done
                     if [[ "$out6_body_ok" -eq 1 ]]; then
                         OUT6_OK=1
-                        pass "IPv6 kill-switch DEVINFRA_OUT6 verified (pos-1 unconditional, IMDS-first, DNS/DoT REJECT, catch-all)"
+                        pass "IPv6 kill-switch HOSTVPN_OUT6 verified (pos-1 unconditional, IMDS-first, DNS/DoT REJECT, catch-all)"
                     else
                         KS_OK=0
                     fi
                 else
-                    fail "IPv6 kill-switch DEVINFRA_OUT6 is NOT unconditional rule #1 in ip6tables OUTPUT"
+                    fail "IPv6 kill-switch HOSTVPN_OUT6 is NOT unconditional rule #1 in ip6tables OUTPUT"
                     KS_OK=0
                 fi
 
                 if [[ "${DOCKER_MODE,,}" != "off" || -n "$BRIDGES" ]]; then
-                    if _first_rule_is_unconditional_jump "$IPT6_BIN" filter FORWARD DEVINFRA_FWD6 \
-                        && _last_rule_is_catchall_block "$IPT6_BIN" filter DEVINFRA_FWD6; then
-                        pass "IPv6 container FORWARD kill-switch DEVINFRA_FWD6 verified (pos-1 unconditional + catch-all)"
+                    if _first_rule_is_unconditional_jump "$IPT6_BIN" filter FORWARD HOSTVPN_FWD6 \
+                        && _last_rule_is_catchall_block "$IPT6_BIN" filter HOSTVPN_FWD6; then
+                        pass "IPv6 container FORWARD kill-switch HOSTVPN_FWD6 verified (pos-1 unconditional + catch-all)"
                     else
-                        fail "IPv6 container FORWARD chain DEVINFRA_FWD6 missing, not pos-1 unconditional, or lacking catch-all REJECT/DROP"
+                        fail "IPv6 container FORWARD chain HOSTVPN_FWD6 missing, not pos-1 unconditional, or lacking catch-all REJECT/DROP"
                         KS_OK=0
                     fi
                 fi
             fi
 
-            # Stale DEVINFRA_BS check
-            if "$IPT_BIN" -w 5 -t filter -S DEVINFRA_BS 2>/dev/null | grep -q '^-A DEVINFRA_BS '; then
+            # Stale HOSTVPN_BS check
+            if "$IPT_BIN" -w 5 -t filter -S HOSTVPN_BS 2>/dev/null | grep -q '^-A HOSTVPN_BS '; then
                 if [[ -f "${RUN_VPN_DIR}/bootstrap.lock" ]]; then
-                    warn "DEVINFRA_BS currently contains temporary bootstrap rules (bootstrap.lock present)"
+                    warn "HOSTVPN_BS currently contains temporary bootstrap rules (bootstrap.lock present)"
                 else
-                    fail "Stale DEVINFRA_BS rules present with no active bootstrap.lock"
+                    fail "Stale HOSTVPN_BS rules present with no active bootstrap.lock"
                     KS_OK=0
                 fi
             else
-                pass "DEVINFRA_BS bootstrap chain is clean (empty)"
+                pass "HOSTVPN_BS bootstrap chain is clean (empty)"
             fi
 
-            # Stale DEVINFRA_CP check
-            if "$IPT_BIN" -w 5 -t filter -S DEVINFRA_CP 2>/dev/null | grep -q '^-A DEVINFRA_CP '; then
+            # Stale HOSTVPN_CP check
+            if "$IPT_BIN" -w 5 -t filter -S HOSTVPN_CP 2>/dev/null | grep -q '^-A HOSTVPN_CP '; then
                 if [[ -f "${RUN_VPN_DIR}/captive_portal.lock" ]]; then
-                    warn "DEVINFRA_CP currently active (captive_portal.lock present)"
+                    warn "HOSTVPN_CP currently active (captive_portal.lock present)"
                 else
-                    fail "Stale DEVINFRA_CP rules present with no active captive_portal.lock"
+                    fail "Stale HOSTVPN_CP rules present with no active captive_portal.lock"
                     KS_OK=0
                 fi
             else
-                pass "DEVINFRA_CP captive-portal chain is clean (empty)"
+                pass "HOSTVPN_CP captive-portal chain is clean (empty)"
             fi
         else
             info "Kill-switch chain strict check skipped (mode=${MODE})"
@@ -886,10 +886,10 @@ run_diag_collection() {
     if command -v journalctl >/dev/null 2>&1; then
         local u_idx=0 u_name
         for u_name in \
-            "${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}" \
-            "devinfra-vpn-updater.service" \
-            "devinfra-vpn-watchdog.service" \
-            "devinfra-vpn-status.service"; do
+            "${HOST_VPN_SINGBOX_UNIT:-host-vpn-sing-box.service}" \
+            "host-vpn-updater.service" \
+            "host-vpn-watchdog.service" \
+            "host-vpn-status.service"; do
             (
                 journalctl -u "$u_name" -n 100 --no-pager -o short-iso > "${TMP_WORK}/jctl_${u_idx}.out" 2>/dev/null \
                     || echo "  (no journal entries or insufficient permissions)" > "${TMP_WORK}/jctl_${u_idx}.out"
@@ -1031,9 +1031,9 @@ run_diag_collection() {
     if [[ "$RUN_LIVE_PROBES" -eq 1 ]]; then
         local nat_delta=$(( DNS_NAT_AFTER - DNS_NAT_BEFORE ))
         if (( nat_delta > 0 )); then
-            pass "DEVINFRA_DNS_NAT packet counter incremented by +${nat_delta} (host :53 transparently redirected to :${DNS_LISTEN_PORT})"
+            pass "HOSTVPN_DNS_NAT packet counter incremented by +${nat_delta} (host :53 transparently redirected to :${DNS_LISTEN_PORT})"
         else
-            fail "DEVINFRA_DNS_NAT packet counter delta is ${nat_delta} (DNS queries were NOT intercepted by :${DNS_LISTEN_PORT}!)"
+            fail "HOSTVPN_DNS_NAT packet counter delta is ${nat_delta} (DNS queries were NOT intercepted by :${DNS_LISTEN_PORT}!)"
         fi
 
         if command -v dig >/dev/null 2>&1; then
@@ -1055,9 +1055,9 @@ run_diag_collection() {
             [[ -r "${TMP_WORK}/dig_leak.out" ]] && leak_out="$(< "${TMP_WORK}/dig_leak.out")"
             if [[ "$leak_out" == *"ANSWER SECTION"* ]]; then
                 if (( nat_delta > 0 )); then
-                    pass "dig @8.8.8.8 answered via transparent DEVINFRA_DNS_NAT intercept (delta=+${nat_delta})"
+                    pass "dig @8.8.8.8 answered via transparent HOSTVPN_DNS_NAT intercept (delta=+${nat_delta})"
                 else
-                    fail "dig @8.8.8.8 answered with DEVINFRA_DNS_NAT delta=0 (direct ISP DNS leak!)"
+                    fail "dig @8.8.8.8 answered with HOSTVPN_DNS_NAT delta=0 (direct ISP DNS leak!)"
                 fi
             elif [[ "$leak_out" =~ (status:\ SERVFAIL|status:\ REFUSED|connection\ timed\ out|no\ servers\ could\ be\ reached) ]]; then
                 warn "dig @8.8.8.8 returned timeout/SERVFAIL/REFUSED (NOT confirmed as firewall REJECT)"
@@ -1121,9 +1121,9 @@ with open(sys.argv[1], encoding="utf-8") as f:
         if [[ -n "$v6_ip" && "$v6_ip" == *:* ]]; then
             fail "IPv6 LEAK DETECTED! Public IPv6 returned in strict mode: ${v6_ip}"
         elif [[ "$v6_rc" == "7" && "$OUT6_OK" -eq 1 ]]; then
-            pass "Zero IPv6 leak: DEVINFRA_OUT6 armed and curl -6 rejected immediately (rc=7)"
+            pass "Zero IPv6 leak: HOSTVPN_OUT6 armed and curl -6 rejected immediately (rc=7)"
         elif [[ -z "$IP6_DEFAULT_ROUTE" && "$OUT6_OK" -eq 1 ]]; then
-            pass "Zero IPv6 leak: DEVINFRA_OUT6 armed and host has no IPv6 default route (curl rc=${v6_rc})"
+            pass "Zero IPv6 leak: HOSTVPN_OUT6 armed and host has no IPv6 default route (curl rc=${v6_rc})"
         else
             fail "IPv6 leak test unverified/inconclusive (OUT6_OK=${OUT6_OK}, curl -6 rc=${v6_rc}; expected rc=7)"
         fi
@@ -1157,7 +1157,7 @@ with open(sys.argv[1], encoding="utf-8") as f:
         info "Recent sing-box warnings/errors (${LOG_DIR}/sing-box.log):"
         grep -E 'WARN|ERROR|FATAL' "${LOG_DIR}/sing-box.log" | tail -n 8 | sed 's/^/    /' || true
     elif [[ -r "${TMP_WORK}/jctl_0.out" ]]; then
-        info "Recent devinfra-sing-box.service warnings/errors (journald):"
+        info "Recent host-vpn-sing-box.service warnings/errors (journald):"
         local _j0 _ew_cnt=0
         _j0="$(< "${TMP_WORK}/jctl_0.out")"
         while IFS= read -r _bln; do
@@ -1182,10 +1182,10 @@ with open(sys.argv[1], encoding="utf-8") as f:
     section "[Appendix A] systemd Journal Tails (4 units)"
     local unit u_idx=0
     for unit in \
-        "${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}" \
-        "devinfra-vpn-updater.service" \
-        "devinfra-vpn-watchdog.service" \
-        "devinfra-vpn-status.service"; do
+        "${HOST_VPN_SINGBOX_UNIT:-host-vpn-sing-box.service}" \
+        "host-vpn-updater.service" \
+        "host-vpn-watchdog.service" \
+        "host-vpn-status.service"; do
         printf '\n--- journalctl -u %s -n 100 ---\n' "$unit"
         if [[ -f "${TMP_WORK}/jctl_${u_idx}.out" ]]; then
             printf '%s\n' "$(< "${TMP_WORK}/jctl_${u_idx}.out")"
@@ -1196,10 +1196,10 @@ with open(sys.argv[1], encoding="utf-8") as f:
     done
 
     # --------------------------------------------------------------------------
-    # [Appendix C] Routing Tables, Policy Rules & Dedicated DEVINFRA_* Chains
+    # [Appendix C] Routing Tables, Policy Rules & Dedicated HOSTVPN_* Chains
     # ([Appendix B] Redacted Config & State Snapshots is appended in-process by --finalize-diag)
     # --------------------------------------------------------------------------
-    section "[Appendix C] Routing Tables & DEVINFRA_* Firewall Chains"
+    section "[Appendix C] Routing Tables & HOSTVPN_* Firewall Chains"
     if command -v ip >/dev/null 2>&1; then
         echo "--- ip -4 route show ---"
         printf '%s\n' "$IP4_ROUTES"
@@ -1211,30 +1211,30 @@ with open(sys.argv[1], encoding="utf-8") as f:
     fi
 
     if [[ "$FW_MODE" == "nftables" && -n "$NFT_BIN" && "$(id -u)" -eq 0 ]]; then
-        printf -- '--- %s list table inet devinfra_vpn ---\n' "$NFT_BIN"
+        printf -- '--- %s list table inet host_vpn ---\n' "$NFT_BIN"
         if [[ -n "$NFT_DUMP" ]]; then
             printf '%s\n' "$NFT_DUMP"
         else
-            "$NFT_BIN" list table inet devinfra_vpn 2>/dev/null || echo "  (table not present)"
+            "$NFT_BIN" list table inet host_vpn 2>/dev/null || echo "  (table not present)"
         fi
     elif [[ -n "$IPT_BIN" && "$(id -u)" -eq 0 ]]; then
         local ch
-        for ch in DEVINFRA_OUT DEVINFRA_BS DEVINFRA_CP DEVINFRA_FWD; do
+        for ch in HOSTVPN_OUT HOSTVPN_BS HOSTVPN_CP HOSTVPN_FWD; do
             printf -- '--- %s -S %s ---\n' "$IPT_BIN" "$ch"
             "$IPT_BIN" -w 5 -S "$ch" 2>/dev/null || echo "  (chain not present)"
         done
-        for ch in DEVINFRA_DNS_NAT DEVINFRA_MASQ; do
+        for ch in HOSTVPN_DNS_NAT HOSTVPN_MASQ; do
             printf -- '--- %s -t nat -S %s ---\n' "$IPT_BIN" "$ch"
             "$IPT_BIN" -w 5 -t nat -S "$ch" 2>/dev/null || echo "  (chain not present)"
         done
         if [[ -n "$IPT6_BIN" ]]; then
-            for ch in DEVINFRA_OUT6 DEVINFRA_FWD6; do
+            for ch in HOSTVPN_OUT6 HOSTVPN_FWD6; do
                 printf -- '--- %s -S %s ---\n' "$IPT6_BIN" "$ch"
                 "$IPT6_BIN" -w 5 -S "$ch" 2>/dev/null || echo "  (chain not present)"
             done
         fi
     else
-        echo "--- firewall rules (DEVINFRA_* / inet devinfra_vpn) ---"
+        echo "--- firewall rules (HOSTVPN_* / inet host_vpn) ---"
         echo "  (run with sudo to capture live firewall rules)"
     fi
 }

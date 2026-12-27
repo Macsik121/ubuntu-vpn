@@ -69,7 +69,7 @@ def _build_valid_nft_table(
     )
     cnt = "counter packets 12 bytes 768 " if with_counters else ""
     return (
-        "table inet devinfra_vpn {\n"
+        "table inet host_vpn {\n"
         "    chain bootstrap {\n"
         f"{bootstrap_rules}"
         "    }\n\n"
@@ -251,8 +251,8 @@ class TestStage3Net(unittest.TestCase):
                 self.assertNotIn("dns=1.1.1.1", res.stdout)
 
                 ruleset = nft_stdin_log.read_text(encoding="utf-8")
-                self.assertIn("add table inet devinfra_vpn", ruleset)
-                self.assertIn("flush table inet devinfra_vpn", ruleset)
+                self.assertIn("add table inet host_vpn", ruleset)
+                self.assertIn("flush table inet host_vpn", ruleset)
                 self.assertNotIn("flush ruleset", ruleset)
 
                 out_lines = _extract_nft_chain(ruleset, "output")
@@ -374,7 +374,7 @@ class TestStage3Net(unittest.TestCase):
             r_init = subprocess.run([str(bin_dir / "bash"), str(fake_lib / "vpn-ctl.sh"), "init"], env=env, capture_output=True, text=True)
             self.assertEqual(r_init.returncode, 0, r_init.stderr + r_init.stdout)
             self.assertIn("nftables", r_init.stdout)
-            self.assertIn("add table inet devinfra_vpn", nft_stdin.read_text(encoding="utf-8"))
+            self.assertIn("add table inet host_vpn", nft_stdin.read_text(encoding="utf-8"))
 
             # bootstrap-allow (with VPN_ALLOW_HTTP_SUB=1) and bootstrap-revoke on nftables
             nft_args.write_text("", encoding="utf-8")
@@ -384,9 +384,9 @@ class TestStage3Net(unittest.TestCase):
             r_bs = subprocess.run([str(bin_dir / "bash"), str(fake_lib / "vpn-ctl.sh"), "bootstrap-allow", "sub.example.com"], env=env_bs, capture_output=True, text=True)
             self.assertEqual(r_bs.returncode, 0, r_bs.stderr + r_bs.stdout)
             bs_rules = nft_stdin.read_text(encoding="utf-8")
-            self.assertIn("flush chain inet devinfra_vpn bootstrap", bs_rules)
-            self.assertIn("add rule inet devinfra_vpn bootstrap meta skuid 0 ip daddr 93.184.216.34 tcp dport 443 accept", bs_rules)
-            self.assertIn("add rule inet devinfra_vpn bootstrap meta skuid 0 ip daddr 93.184.216.34 tcp dport 80 accept", bs_rules)
+            self.assertIn("flush chain inet host_vpn bootstrap", bs_rules)
+            self.assertIn("add rule inet host_vpn bootstrap meta skuid 0 ip daddr 93.184.216.34 tcp dport 443 accept", bs_rules)
+            self.assertIn("add rule inet host_vpn bootstrap meta skuid 0 ip daddr 93.184.216.34 tcp dport 80 accept", bs_rules)
             bs_lock = run_dir / "bootstrap.lock"
             self.assertTrue(bs_lock.is_file())
             self.assertEqual(stat.S_IMODE(bs_lock.stat().st_mode), 0o600)
@@ -395,17 +395,17 @@ class TestStage3Net(unittest.TestCase):
             nft_args.write_text("", encoding="utf-8")
             r_rev = subprocess.run([str(bin_dir / "bash"), str(fake_lib / "vpn-ctl.sh"), "bootstrap-revoke"], env=env_bs, capture_output=True, text=True)
             self.assertEqual(r_rev.returncode, 0, r_rev.stderr + r_rev.stdout)
-            self.assertIn("flush chain inet devinfra_vpn bootstrap", nft_args.read_text(encoding="utf-8"))
+            self.assertIn("flush chain inet host_vpn bootstrap", nft_args.read_text(encoding="utf-8"))
             self.assertFalse(bs_lock.exists())
 
-            # teardown deletes table inet devinfra_vpn (never flush ruleset) and removes both locks
+            # teardown deletes table inet host_vpn (never flush ruleset) and removes both locks
             (run_dir / "bootstrap.lock").write_text(f"{os.getpid()} {int(time.time())} 60\n", encoding="utf-8")
             (run_dir / "captive_portal.lock").write_text(f"{os.getpid()} {int(time.time())} 180\n", encoding="utf-8")
             nft_args.write_text("", encoding="utf-8")
             r_td = subprocess.run([str(bin_dir / "bash"), str(fake_lib / "vpn-ctl.sh"), "teardown"], env=env, capture_output=True, text=True)
             self.assertEqual(r_td.returncode, 0, r_td.stderr + r_td.stdout)
             td_args = nft_args.read_text(encoding="utf-8")
-            self.assertIn("delete table inet devinfra_vpn", td_args)
+            self.assertIn("delete table inet host_vpn", td_args)
             self.assertNotIn("flush ruleset", td_args)
             self.assertFalse((run_dir / "bootstrap.lock").exists())
             self.assertFalse((run_dir / "captive_portal.lock").exists())
@@ -490,7 +490,7 @@ class TestStage3Net(unittest.TestCase):
             self.assertEqual(r_off.returncode, 0, r_off.stderr + r_off.stdout)
             self.assertFalse(cp_lock.exists())
             self.assertEqual((run_dir / "state").read_text(encoding="utf-8").strip(), "UP")
-            self.assertIn("flush chain inet devinfra_vpn captive_portal", nft_args.read_text(encoding="utf-8"))
+            self.assertIn("flush chain inet host_vpn captive_portal", nft_args.read_text(encoding="utf-8"))
             off_ruleset = nft_stdin.read_text(encoding="utf-8")
             self.assertEqual(_extract_nft_chain(off_ruleset, "captive_portal"), [])
             self.assertNotIn("meta nfproto ipv4 udp dport 53 return", _extract_nft_chain(off_ruleset, "dns_nat"))
@@ -509,7 +509,7 @@ class TestStage3Net(unittest.TestCase):
             self.assertEqual(snap_down["state"], "DOWN_STRICT")
             self.assertFalse(snap_down["clash_ok"])
 
-            # iptables parity: verify IMDS strictly above DEVINFRA_CP, DEVINFRA_CP strictly above :53 REJECT, and DNS_NAT RETURN bypass
+            # iptables parity: verify IMDS strictly above HOSTVPN_CP, HOSTVPN_CP strictly above :53 REJECT, and DNS_NAT RETURN bypass
             ipt_log = tmp / "ipt.log"
             _make_exec(bin_dir / "iptables-nft", f'#!/usr/bin/env bash\nprintf "IPT4 %s\\n" "$*" >> "{ipt_log}"\nexit 0\n')
             _make_exec(bin_dir / "ip6tables-nft", f'#!/usr/bin/env bash\nprintf "IPT6 %s\\n" "$*" >> "{ipt_log}"\nexit 0\n')
@@ -525,19 +525,19 @@ class TestStage3Net(unittest.TestCase):
             self.assertEqual(r_ipt.returncode, 0, r_ipt.stderr + r_ipt.stdout)
             logged = ipt_log.read_text(encoding="utf-8")
             last_imds = max(logged.find(f"-d {cidr}/32 -j REJECT") for cidr in V4_IMDS)
-            cp_jump = logged.find("-A DEVINFRA_OUT -j DEVINFRA_CP")
-            dns_rej = logged.find("-A DEVINFRA_OUT -p udp --dport 53 -j REJECT")
+            cp_jump = logged.find("-A HOSTVPN_OUT -j HOSTVPN_CP")
+            dns_rej = logged.find("-A HOSTVPN_OUT -p udp --dport 53 -j REJECT")
             self.assertGreater(cp_jump, last_imds)
             self.assertGreater(dns_rej, cp_jump)
-            self.assertIn("-A DEVINFRA_CP -p udp --dport 53 -j ACCEPT", logged)
-            self.assertIn("-A DEVINFRA_CP -p tcp --dport 53 -j ACCEPT", logged)
-            self.assertIn("-A DEVINFRA_CP -p tcp --dport 80 -j ACCEPT", logged)
-            self.assertIn("-A DEVINFRA_CP -p tcp --dport 443 -j ACCEPT", logged)
-            self.assertIn("-t nat -A DEVINFRA_DNS_NAT -p udp --dport 53 -j RETURN", logged)
-            self.assertIn("-t nat -A DEVINFRA_DNS_NAT -p tcp --dport 53 -j RETURN", logged)
+            self.assertIn("-A HOSTVPN_CP -p udp --dport 53 -j ACCEPT", logged)
+            self.assertIn("-A HOSTVPN_CP -p tcp --dport 53 -j ACCEPT", logged)
+            self.assertIn("-A HOSTVPN_CP -p tcp --dport 80 -j ACCEPT", logged)
+            self.assertIn("-A HOSTVPN_CP -p tcp --dport 443 -j ACCEPT", logged)
+            self.assertIn("-t nat -A HOSTVPN_DNS_NAT -p udp --dport 53 -j RETURN", logged)
+            self.assertIn("-t nat -A HOSTVPN_DNS_NAT -p tcp --dport 53 -j RETURN", logged)
             self.assertLess(
-                logged.find("-t nat -A DEVINFRA_DNS_NAT -p udp --dport 53 -j RETURN"),
-                logged.find("-t nat -A DEVINFRA_DNS_NAT -p udp --dport 53 -j REDIRECT"),
+                logged.find("-t nat -A HOSTVPN_DNS_NAT -p udp --dport 53 -j RETURN"),
+                logged.find("-t nat -A HOSTVPN_DNS_NAT -p udp --dport 53 -j REDIRECT"),
             )
 
     def test_watchdog_nftables_verify_and_reapers(self):
@@ -658,7 +658,7 @@ class TestStage3Net(unittest.TestCase):
             nft_cmd_log.write_text("", encoding="utf-8")
             ctl_cmd_log.write_text("", encoding="utf-8")
             subprocess.run(["bash", str(wd_harness), "reap-bs"], env=env, check=True)
-            self.assertIn("flush chain inet devinfra_vpn bootstrap", nft_cmd_log.read_text(encoding="utf-8"))
+            self.assertIn("flush chain inet host_vpn bootstrap", nft_cmd_log.read_text(encoding="utf-8"))
 
             nft_dump_file.write_text(
                 good.replace(
@@ -671,7 +671,7 @@ class TestStage3Net(unittest.TestCase):
             nft_cmd_log.write_text("", encoding="utf-8")
             ctl_cmd_log.write_text("", encoding="utf-8")
             subprocess.run(["bash", str(wd_harness), "reap-cp"], env=env, check=True)
-            self.assertIn("flush chain inet devinfra_vpn captive_portal", nft_cmd_log.read_text(encoding="utf-8"))
+            self.assertIn("flush chain inet host_vpn captive_portal", nft_cmd_log.read_text(encoding="utf-8"))
 
             # reap_bootstrap_chain on nftables: expired TTL and orphaned rules
             now = int(time.time())
@@ -681,7 +681,7 @@ class TestStage3Net(unittest.TestCase):
             subprocess.run(["bash", str(wd_harness), "reap-bs"], env=env, check=True)
             self.assertFalse((run_dir / "bootstrap.lock").exists())
             self.assertIn("bootstrap-revoke", ctl_cmd_log.read_text(encoding="utf-8"))
-            self.assertIn("flush chain inet devinfra_vpn bootstrap", nft_cmd_log.read_text(encoding="utf-8"))
+            self.assertIn("flush chain inet host_vpn bootstrap", nft_cmd_log.read_text(encoding="utf-8"))
 
             nft_dump_file.write_text(
                 _build_valid_nft_table(bootstrap_rules="        meta skuid 0 ip daddr 93.184.216.34 tcp dport 443 accept\n"),
@@ -690,7 +690,7 @@ class TestStage3Net(unittest.TestCase):
             nft_cmd_log.write_text("", encoding="utf-8")
             ctl_cmd_log.write_text("", encoding="utf-8")
             subprocess.run(["bash", str(wd_harness), "reap-bs"], env=env, check=True)
-            self.assertIn("flush chain inet devinfra_vpn bootstrap", nft_cmd_log.read_text(encoding="utf-8"))
+            self.assertIn("flush chain inet host_vpn bootstrap", nft_cmd_log.read_text(encoding="utf-8"))
 
             # reap_captive_portal_chain on nftables: active kept; expired, clock-skew, orphaned reaped
             cp_lock = run_dir / "captive_portal.lock"
@@ -717,22 +717,22 @@ class TestStage3Net(unittest.TestCase):
                 subprocess.run(["bash", str(wd_harness), "reap-cp"], env=env, check=True)
                 self.assertFalse(cp_lock.exists(), f"Should reap {bad_lock!r}")
                 self.assertIn("captive-portal off", ctl_cmd_log.read_text(encoding="utf-8"))
-                self.assertIn("flush chain inet devinfra_vpn captive_portal", nft_cmd_log.read_text(encoding="utf-8"))
+                self.assertIn("flush chain inet host_vpn captive_portal", nft_cmd_log.read_text(encoding="utf-8"))
 
             # Orphaned rules with no lockfile
             nft_cmd_log.write_text("", encoding="utf-8")
             ctl_cmd_log.write_text("", encoding="utf-8")
             subprocess.run(["bash", str(wd_harness), "reap-cp"], env=env, check=True)
             self.assertIn("captive-portal off", ctl_cmd_log.read_text(encoding="utf-8"))
-            self.assertIn("flush chain inet devinfra_vpn captive_portal", nft_cmd_log.read_text(encoding="utf-8"))
+            self.assertIn("flush chain inet host_vpn captive_portal", nft_cmd_log.read_text(encoding="utf-8"))
 
-            # Orphaned DEVINFRA_CP rules on iptables
+            # Orphaned HOSTVPN_CP rules on iptables
             ipt_log = tmp / "wd_ipt.log"
             _make_exec(
                 bin_dir / "iptables-nft",
                 f'#!/usr/bin/env bash\n'
                 f'printf "%s\\n" "$*" >> "{ipt_log}"\n'
-                f'if [[ "$*" == *"-S DEVINFRA_CP"* ]]; then echo "-A DEVINFRA_CP -p tcp --dport 80 -j ACCEPT"; fi\n'
+                f'if [[ "$*" == *"-S HOSTVPN_CP"* ]]; then echo "-A HOSTVPN_CP -p tcp --dport 80 -j ACCEPT"; fi\n'
                 f'exit 0\n',
             )
             env_ipt = env.copy()
@@ -740,7 +740,7 @@ class TestStage3Net(unittest.TestCase):
             ctl_cmd_log.write_text("", encoding="utf-8")
             subprocess.run(["bash", str(wd_harness), "reap-cp"], env=env_ipt, check=True)
             self.assertIn("captive-portal off", ctl_cmd_log.read_text(encoding="utf-8"))
-            self.assertIn("-F DEVINFRA_CP", ipt_log.read_text(encoding="utf-8"))
+            self.assertIn("-F HOSTVPN_CP", ipt_log.read_text(encoding="utf-8"))
 
     def test_diag_nftables_parity(self):
         with tempfile.TemporaryDirectory() as tmp_s:
@@ -802,9 +802,9 @@ class TestStage3Net(unittest.TestCase):
             r_ok = subprocess.run(["bash", str(DIAG_SH), "--no-save"], env=env, capture_output=True, text=True)
             self.assertNotIn("unsupported until Stage 3", r_ok.stdout)
             self.assertIn("[PASS] Native nftables firewall backend supported", r_ok.stdout)
-            self.assertIn("[PASS] nftables inet devinfra_vpn output verified", r_ok.stdout)
-            self.assertIn("[PASS] Transparent DNS NAT inet devinfra_vpn dns_nat verified", r_ok.stdout)
-            self.assertIn("[PASS] nftables container forward kill-switch inet devinfra_vpn forward verified", r_ok.stdout)
+            self.assertIn("[PASS] nftables inet host_vpn output verified", r_ok.stdout)
+            self.assertIn("[PASS] Transparent DNS NAT inet host_vpn dns_nat verified", r_ok.stdout)
+            self.assertIn("[PASS] nftables container forward kill-switch inet host_vpn forward verified", r_ok.stdout)
             self.assertIn("INCOMPLETE=0", r_ok.stdout)
 
             # Broken nftables ruleset (missing dns_nat redirect) fails honestly

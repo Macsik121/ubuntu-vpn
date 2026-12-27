@@ -236,10 +236,10 @@ class TestWave0DiagRedactionAndBundle(unittest.TestCase):
             for required in (
                 "[1/7]",
                 "[7/7]",
-                "devinfra-sing-box",
-                "devinfra-vpn-updater",
-                "devinfra-vpn-watchdog",
-                "devinfra-vpn-status",
+                "host-vpn-sing-box",
+                "host-vpn-updater",
+                "host-vpn-watchdog",
+                "host-vpn-status",
                 "vpn.env",
                 "config.active.json",
             ):
@@ -335,10 +335,10 @@ class TestWave0DiagRedactionAndBundle(unittest.TestCase):
             r_all = subprocess.run(["bash", ctl, "logs"], env=env, capture_output=True, text=True)
             self.assertEqual(r_all.returncode, 0, r_all.stderr + r_all.stdout)
             for unit in (
-                "devinfra-sing-box.service",
-                "devinfra-vpn-updater.service",
-                "devinfra-vpn-watchdog.service",
-                "devinfra-vpn-status.service",
+                "host-vpn-sing-box.service",
+                "host-vpn-updater.service",
+                "host-vpn-watchdog.service",
+                "host-vpn-status.service",
             ):
                 self.assertIn(unit, r_all.stdout)
             for sec in canaries:
@@ -352,7 +352,7 @@ class TestWave0DiagRedactionAndBundle(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(r_save.returncode, 0, r_save.stderr + r_save.stdout)
-            self.assertIn("devinfra-vpn-updater.service", r_save.stdout)
+            self.assertIn("host-vpn-updater.service", r_save.stdout)
             self.assertIn("-n 25", r_save.stdout)
             for sec in canaries:
                 self.assertNotIn(sec, r_save.stdout)

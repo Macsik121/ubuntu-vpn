@@ -331,7 +331,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise ValueError("Blocked insecure https->http redirect downgrade")
         if is_ssrf_host(new_origin[1]):
             raise ValueError("Blocked redirect to local or private address")
-        # F-P0-03: pin redirects to allowed bootstrap origins while DEVINFRA_BS is armed
+        # F-P0-03: pin redirects to allowed bootstrap origins while HOSTVPN_BS is armed
         if self._allowed_origins is not None and new_origin not in self._allowed_origins:
             raise ValueError("Blocked cross-origin redirect during scoped bootstrap window")
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -620,7 +620,7 @@ def ensure_device_hwid(state_dir: Optional[str] = None) -> str:
     """
     Return a stable per-host HWID for Happ / Remnawave HWID-protected subscriptions:
     1) Explicit VPN_SUB_HWID env override (if user wants to reuse an existing device slot)
-    2) Persisted /var/lib/devinfra-vpn/hwid (0600) so device slot never rotates
+    2) Persisted /var/lib/host-vpn/hwid (0600) so device slot never rotates
     3) Deterministic SHA-256 of /etc/machine-id (16 hex chars), persisted atomically
     """
     explicit = os.environ.get("VPN_SUB_HWID", "").strip()
@@ -770,7 +770,7 @@ def fetch_subscription_with_meta(
             elif is_truthy(resp_headers.get("x-hwid-not-supported")):
                 log(
                     "WARNING: Panel reported x-hwid-not-supported=true; verify VPN_SUB_SEND_HWID=auto/1 "
-                    "and VPN_SUB_USER_AGENT in /etc/devinfra-vpn/vpn.env."
+                    "and VPN_SUB_USER_AGENT in /etc/host-vpn/vpn.env."
                 )
         while True:
             if time.monotonic() >= deadline:

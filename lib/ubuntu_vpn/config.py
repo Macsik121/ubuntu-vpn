@@ -168,12 +168,12 @@ ACTIVE_NODE_META_FILENAME = "active_node.json"
 DEFAULT_SUB_USER_AGENT = "Happ/2.4.0"
 
 # Host FHS default paths (overridable via environment)
-RUN_VPN_DIR = os.environ.get("HOST_VPN_RUN_DIR", "/run/devinfra-vpn")
-STATE_DIR = os.environ.get("HOST_VPN_STATE_DIR", "/var/lib/devinfra-vpn")
-ETC_DIR = os.environ.get("HOST_VPN_ETC_DIR", "/etc/devinfra-vpn")
-SING_BOX_BIN = os.environ.get("SING_BOX_BIN", "/usr/local/lib/devinfra-vpn/sing-box")
+RUN_VPN_DIR = os.environ.get("HOST_VPN_RUN_DIR", "/run/host-vpn")
+STATE_DIR = os.environ.get("HOST_VPN_STATE_DIR", "/var/lib/host-vpn")
+ETC_DIR = os.environ.get("HOST_VPN_ETC_DIR", "/etc/host-vpn")
+SING_BOX_BIN = os.environ.get("SING_BOX_BIN", "/usr/local/lib/host-vpn/sing-box")
 VPN_CTL_BIN = os.environ.get("VPN_CTL_BIN", "/usr/local/bin/vpn-ctl")
-SINGBOX_UNIT = os.environ.get("HOST_VPN_SINGBOX_UNIT", "devinfra-sing-box.service")
+SINGBOX_UNIT = os.environ.get("HOST_VPN_SINGBOX_UNIT", "host-vpn-sing-box.service")
 
 INTERNAL_INFRA_EXACT_DOMAINS: Tuple[str, ...] = (
     "api.ip.sb",
@@ -317,7 +317,7 @@ def load_host_vpn_env(
     apply_to_environ: bool = True,
 ) -> Dict[str, str]:
     """
-    Safely parse `/etc/devinfra-vpn/vpn.env` without shell execution (OPS-04, CTL-12):
+    Safely parse `/etc/host-vpn/vpn.env` without shell execution (OPS-04, CTL-12):
     - Uses `os.lstat` (rejects symlinks and non-regular files).
     - Requires owner UID 0 and mode 0600 (no group/other bits) when running as root;
       mode not group/world-writable when non-root.
@@ -1065,7 +1065,7 @@ def file_sha256(path: str) -> str:
 
 def ensure_clash_secret(run_vpn_dir: Optional[str] = None) -> str:
     """
-    Create or return `/run/devinfra-vpn/clash_secret` strictly `0600 root:root` (D4, SUB-14).
+    Create or return `/run/host-vpn/clash_secret` strictly `0600 root:root` (D4, SUB-14).
     Never chowns to `vpnstatus` and never widens permissions to 0640.
     """
     base_dir = run_vpn_dir or RUN_VPN_DIR

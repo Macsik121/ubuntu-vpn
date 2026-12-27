@@ -100,7 +100,7 @@ def _build_doh_servers(doh_servers: Optional[Tuple[str, ...]] = None) -> List[Di
 def build_singbox_config(
     nodes: List[Dict[str, Any]],
     clash_secret: str,
-    cache_path: str = "/var/lib/devinfra-vpn/cache.db",
+    cache_path: str = "/var/lib/host-vpn/cache.db",
     mtu: int = 1280,
     proxy_only: bool = False,
     tun_iface: str = DEFAULT_TUN_IFACE,
@@ -359,7 +359,7 @@ def build_sfa_export_config(
 def harden_static_config(
     raw_cfg: Dict[str, Any],
     clash_secret: str,
-    cache_path: str = "/var/lib/devinfra-vpn/cache.db",
+    cache_path: str = "/var/lib/host-vpn/cache.db",
     tun_address: str = DEFAULT_TUN_ADDRESS,
     clash_port: int = 9090,
     dns_listen_port: int = 1053,
@@ -691,7 +691,7 @@ def rotate_caches_if_needed(
       2) Prunes diagnostic bundles in `<log_dir>/diag/diag-*` keeping the newest `keep_diag` (10) directories.
     """
     base_state = state_dir or STATE_DIR
-    base_log = log_dir or os.environ.get("HOST_VPN_LOG_DIR", "/var/log/devinfra-vpn")
+    base_log = log_dir or os.environ.get("HOST_VPN_LOG_DIR", "/var/log/host-vpn")
     if max_cache_bytes is None:
         raw_cap = os.environ.get("VPN_MAX_CACHE_DB_BYTES", "").strip()
         try:
@@ -752,11 +752,11 @@ def detect_init_restart_cmd() -> Optional[List[str]]:
     if backend == "systemd":
         return ["systemctl", "restart", SINGBOX_UNIT]
     if backend == "openrc":
-        return ["rc-service", "devinfra-sing-box", "restart"]
+        return ["rc-service", "host-vpn-sing-box", "restart"]
     if backend == "runit":
-        return ["sv", "restart", "devinfra-sing-box"]
+        return ["sv", "restart", "host-vpn-sing-box"]
     if backend == "supervisor":
-        return ["supervisorctl", "restart", "sing-box"]
+        return ["supervisorctl", "restart", "host-vpn-sing-box"]
     return None
 
 

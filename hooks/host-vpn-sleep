@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# systemd-sleep hook (/usr/lib/systemd/system-sleep/devinfra-vpn-sleep)
-# Cleanly recovers sing-box sockets, fwmark 0xff, DEVINFRA_* chains, and DNS after suspend/hibernate resume
+# systemd-sleep hook (/usr/lib/systemd/system-sleep/host-vpn-sleep)
+# Cleanly recovers sing-box sockets, fwmark 0xff, HOSTVPN_* chains, and DNS after suspend/hibernate resume
 # while strictly preserving the user's pinned selected_node and gating NTP on verified live kill-switch.
 set -euo pipefail
 
-export HOST_VPN_SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}"
+export HOST_VPN_SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-host-vpn-sing-box.service}"
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
-LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}"
 if [[ ! -r "${LIB_DIR}/adapters.sh" && -r "${SCRIPT_DIR}/../lib/adapters.sh" ]]; then
     LIB_DIR="$(cd "${SCRIPT_DIR}/../lib" && pwd)"
 fi
 
 log_err() {
     local msg="$*"
-    printf '[devinfra-vpn-sleep] %s\n' "$msg" >&2
+    printf '[host-vpn-sleep] %s\n' "$msg" >&2
     if command -v logger >/dev/null 2>&1; then
-        logger -t devinfra-vpn -p daemon.err "[sleep-hook] ${msg}" || true
+        logger -t host-vpn -p daemon.err "[sleep-hook] ${msg}" || true
     fi
 }
 
@@ -25,12 +25,12 @@ if [[ -r "${LIB_DIR}/adapters.sh" ]]; then
     # shellcheck source=/dev/null
     source "${LIB_DIR}/adapters.sh"
     sanitize_proxy_env
-    load_host_vpn_env "${HOST_VPN_ENV_FILE:-${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}/vpn.env}" \
+    load_host_vpn_env "${HOST_VPN_ENV_FILE:-${HOST_VPN_ETC_DIR:-/etc/host-vpn}/vpn.env}" \
         || log_err "Warning: failed to load vpn.env safely; continuing with existing env."
 fi
 
 PHASE="${1:-}"
-RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
 VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 CLASH_PORT="${VPN_CLASH_PORT:-9090}"
 CLASH_API_URL="${CLASH_API_URL:-http://127.0.0.1:${CLASH_PORT}}"
@@ -83,9 +83,9 @@ verify_live_killswitch() {
         esac
     fi
 
-    _first_unconditional_jump "$ipt4" filter OUTPUT DEVINFRA_OUT || return 1
+    _first_unconditional_jump "$ipt4" filter OUTPUT HOSTVPN_OUT || return 1
     if command -v "$ipt6" >/dev/null 2>&1; then
-        _first_unconditional_jump "$ipt6" filter OUTPUT DEVINFRA_OUT6 || return 1
+        _first_unconditional_jump "$ipt6" filter OUTPUT HOSTVPN_OUT6 || return 1
     fi
     return 0
 }

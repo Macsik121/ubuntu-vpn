@@ -305,7 +305,7 @@ if [[ ! -x "${ROOT_DIR}/.tools/sing-box" && -x "${ROOT_DIR}/scripts/ensure-singb
 fi
 
 SING_BOX_BIN=""
-for cand in "${ROOT_DIR}/.tools/sing-box" "${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}/sing-box" "$(command -v sing-box 2>/dev/null || true)"; do
+for cand in "${ROOT_DIR}/.tools/sing-box" "${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}/sing-box" "$(command -v sing-box 2>/dev/null || true)"; do
     if [[ -n "$cand" && -x "$cand" ]]; then
         SING_BOX_BIN="$cand"
         break

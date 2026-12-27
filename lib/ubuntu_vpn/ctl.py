@@ -392,7 +392,7 @@ def cmd_clash_list(args: List[str]) -> int:
                     pass
         sys.stderr.write(
             f"[vpn-ctl] ERROR: Clash API unreachable at {api_url} ({type(exc).__name__}). "
-            "Check: sudo journalctl -u devinfra-sing-box -n 20 --no-pager\n"
+            "Check: sudo journalctl -u host-vpn-sing-box -n 20 --no-pager\n"
         )
         return 1
 
@@ -984,8 +984,8 @@ def cmd_status(args: List[str]) -> int:
     """
     status_url = (args[0] if len(args) > 0 else "http://127.0.0.1:9099").rstrip("/")
     status_port = args[1] if len(args) > 1 else "9099"
-    run_dir = args[2] if len(args) > 2 else "/run/devinfra-vpn"
-    state_dir = args[3] if len(args) > 3 else "/var/lib/devinfra-vpn"
+    run_dir = args[2] if len(args) > 2 else "/run/host-vpn"
+    state_dir = args[3] if len(args) > 3 else "/var/lib/host-vpn"
     tun_iface = args[4] if len(args) > 4 else "sing-tun"
     refresh = (args[5] if len(args) > 5 else "0") == "1"
 
@@ -1057,7 +1057,7 @@ def cmd_status(args: List[str]) -> int:
 
 
 # ------------------------------------------------------------------------------
-# resolve-marked <host>: A-record lookup via SO_MARK=255 UDP DNS (bypasses DEVINFRA_DNS_NAT)
+# resolve-marked <host>: A-record lookup via SO_MARK=255 UDP DNS (bypasses HOSTVPN_DNS_NAT)
 # ------------------------------------------------------------------------------
 def _skip_name(buf: bytes, o: int) -> int:
     while o < len(buf):

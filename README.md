@@ -7,8 +7,8 @@ Standalone native Linux host VPN daemon built and **verified on Ubuntu** (`syste
 
 ### Key Architecture Highlights (v3.1 / Stage 2–4A)
 - **Full-Tunnel Hardening & Zero-Leak Defaults (`D1–D6`):** `route.final = "proxy-select"`, `dns.final = "dns-remote"`, `route.default_domain_resolver = "dns-remote"`, active `hijack-dns`, `VPN_IPV6_MODE=block` default (`ipv4_only` + `ip_version: 6 -> reject` + kernel IPv6 REJECT), `VPN_PROBE_NODES=0` default (no direct `SO_MARK=255` node probing unless opted in), and all 6 cloud/host metadata CIDRs hard-blocked strictly above `fwmark 0xff`, `bootstrap`, `captive-portal`, LAN, and Tailscale.
-- **Native `nftables` + Atomic `iptables` & Non-`systemd` Init Templates:** ships native atomic `nftables` (`table inet devinfra_vpn`) alongside atomic `iptables-restore` / `ip6tables-restore` (`iptables-nft` / `iptables-legacy`), dedicated `init/openrc/*`, `init/runit/*`, and `init/supervisor/devinfra-vpn.conf` templates, `elogind` sleep hook installation, and `OnFailure=devinfra-vpn-killswitch-failclosed.service` fail-closed fallback (never `ExecStop=teardown`).
-- **First-Class Multi-Subscription Engine & 2-Step `VPN_SUB_SEND_HWID=auto`:** run multiple subscriptions side-by-side via `/etc/devinfra-vpn/subscriptions.conf` (`0600`) or `VPN_SUBSCRIPTION_URLS` with per-source profiles (`auto|happ|nekobox|singbox|xray`), parallel resilient fetching, domain `(UA, format)` caching, per-source fallback cache, and **zero-config upgrade compatibility** with single-URL `VPN_SUBSCRIPTION_URL`. For plain `https://` URLs, `VPN_SUB_SEND_HWID=auto` runs **step 1 without `x-hwid`** and retries **step 2 with `Happ/...` + `x-hwid` + `Linux-Desktop`** only on Happ/HWID challenge, UA rejection, or 0 valid nodes (`happ://...` links start at step 2; **`nekobox` never receives HWID**).
+- **Native `nftables` + Atomic `iptables` & Non-`systemd` Init Templates:** ships native atomic `nftables` (`table inet host_vpn`) alongside atomic `iptables-restore` / `ip6tables-restore` (`iptables-nft` / `iptables-legacy`), dedicated `init/openrc/*`, `init/runit/*`, and `init/supervisor/host-vpn.conf` templates, `elogind` sleep hook installation, and `OnFailure=host-vpn-killswitch-failclosed.service` fail-closed fallback (never `ExecStop=teardown`).
+- **First-Class Multi-Subscription Engine & 2-Step `VPN_SUB_SEND_HWID=auto`:** run multiple subscriptions side-by-side via `/etc/host-vpn/subscriptions.conf` (`0600`) or `VPN_SUBSCRIPTION_URLS` with per-source profiles (`auto|happ|nekobox|singbox|xray`), parallel resilient fetching, domain `(UA, format)` caching, per-source fallback cache, and **zero-config upgrade compatibility** with single-URL `VPN_SUBSCRIPTION_URL`. For plain `https://` URLs, `VPN_SUB_SEND_HWID=auto` runs **step 1 without `x-hwid`** and retries **step 2 with `Happ/...` + `x-hwid` + `Linux-Desktop`** only on Happ/HWID challenge, UA rejection, or 0 valid nodes (`happ://...` links start at step 2; **`nekobox` never receives HWID**).
 - **Strict Protocol & TLS Matrix:** natively parses `XRAY_JSON` (with decoy-SNI `pinnedPeerCertSha256` bridge & `dialerProxy` chaining), `sing-box JSON`, `happ://add/...`, `vless` (filtering unsupported `mlkem768` encryption), `hysteria2`/`hy2`, `trojan`, `ss`, `vmess`, `tuic`, and `wireguard` (`sing-box 1.12` `endpoints`). Unpinned `allowInsecure: true` is always rejected when `VPN_ALLOW_INSECURE=0`.
 - **Tunnel-Only `locale_sync`, Browser Consistency Check & Isolated `vpnstatus`:** automatic fail-soft timezone sync over `socks5h://127.0.0.1:2080` (`locale_sync.py`), `vpn-ctl consistency` (`scripts/check-browser-consistency.sh`), `vpn-ctl captive-portal` (bounded TTL, max `600s`), and strictly isolated `vpnstatus` dashboard (`status-snapshot.json`, zero `systemd-journal` access, zero `clash_secret` reads).
 - **2-Phase VM-Safe `vpn-ctl urltest`, 500+ Server Catalog & Redacted Diagnostics:** Phase 1 runs a `1.2s` parallel TCP+DNS pre-filter before Phase 2 benchmarks live servers via ephemeral no-TUN `sing-box` (`generate_204`) with adaptive concurrency (`14 -> 8 -> 4`), disk TTL IP reputation cache (`24h entry_ip` vs `72h exit_ip*`), deterministic `node_id` single-node pinning (`VPN_SINGLE_NODE_MODE=1`, `VPN_AUTO_FAILOVER=0`), offline `status` (`< 0.3s`), and two-layer redacted `vpn-ctl diag` / `vpn-ctl logs`.
@@ -18,7 +18,7 @@ Standalone native Linux host VPN daemon built and **verified on Ubuntu** (`syste
 | Tier | Platforms | Verification |
 |---|---|---|
 | **Primary / Verified** | **Ubuntu** (`systemd` + `systemd-resolved` + `iptables-nft` / native `nftables` + NetworkManager) | **V3** — live Ubuntu VM tested (`vpn-ctl diag`, `whoerip.com`, `ipinfo.io/json`, `ipleak.net`, `dnsleaktest.com`) |
-| **Compatible (shipped adapters & templates)** | Debian, Fedora, Arch Linux, Alpine, Void, Gentoo (`systemd` / `openrc` / `runit` / `supervisor`; `iptables-nft` / `iptables-legacy` / native `nftables` `table inet devinfra_vpn`; `systemd-sleep` / `elogind` hooks) | **V2** — pluggable adapters, shipped templates & automated CI tests |
+| **Compatible (shipped adapters & templates)** | Debian, Fedora, Arch Linux, Alpine, Void, Gentoo (`systemd` / `openrc` / `runit` / `supervisor`; `iptables-nft` / `iptables-legacy` / native `nftables` `table inet host_vpn`; `systemd-sleep` / `elogind` hooks) | **V2** — pluggable adapters, shipped templates & automated CI tests |
 | **Out of scope** | `Clash/Mihomo YAML`, GUI desktop/mobile apps, third-party `pip` packages | Intentionally not shipped |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) ([Русская версия](docs/ARCHITECTURE.ru.md)) for the portable cross-Linux architectural blueprint, [`SECURITY.md`](SECURITY.md) for the hardened threat & isolation model, and [`docs/ROADMAP.md`](docs/ROADMAP.md) for the v3.0 architecture and SLO contract.
@@ -38,10 +38,10 @@ cd ubuntu-vpn
 sudo ./install.sh
 
 # 3. Configure single subscription in vpn.env OR multiple sources in subscriptions.conf (0600 root:root)
-sudo nano /etc/devinfra-vpn/vpn.env
+sudo nano /etc/host-vpn/vpn.env
 # Optional multi-subscription registry (Happ + NekoBox simultaneously):
-# sudo cp config/subscriptions.conf.example /etc/devinfra-vpn/subscriptions.conf
-# sudo chmod 600 /etc/devinfra-vpn/subscriptions.conf && sudo nano /etc/devinfra-vpn/subscriptions.conf
+# sudo cp config/subscriptions.conf.example /etc/host-vpn/subscriptions.conf
+# sudo chmod 600 /etc/host-vpn/subscriptions.conf && sudo nano /etc/host-vpn/subscriptions.conf
 
 # 4. Start the host VPN stack
 sudo vpn-ctl start
@@ -56,7 +56,7 @@ Open the local status dashboard in any browser: **`http://127.0.0.1:9099`** (dis
 
 ### Multi-Subscription Setup (`Happ` + `NekoBox`)
 
-Existing `/etc/devinfra-vpn/vpn.env` (`VPN_SUBSCRIPTION_URL=...`) continues to work after `sudo ./install.sh` with zero edits. To combine Happ/Remnawave and NekoBox subscriptions simultaneously, create `/etc/devinfra-vpn/subscriptions.conf` (`root:root`, `0600`):
+Existing `/etc/host-vpn/vpn.env` (`VPN_SUBSCRIPTION_URL=...`) continues to work after `sudo ./install.sh` with zero edits. To combine Happ/Remnawave and NekoBox subscriptions simultaneously, create `/etc/host-vpn/subscriptions.conf` (`root:root`, `0600`):
 
 ```ini
 # Format: name|url|profile|options
@@ -89,7 +89,7 @@ ubuntu-vpn/
 │   ├── ARCHITECTURE.ru.md                         # Cross-Linux portable daemon architecture & OS adaptation matrix (RU)
 │   └── ROADMAP.md                                 # v3.0 Definition of Done, SLOs, Waves 0-4 & Anti-Regression Contract
 ├── config/
-│   ├── vpn.env.example                            # Host configuration template -> /etc/devinfra-vpn/vpn.env (0600 root:root)
+│   ├── vpn.env.example                            # Host configuration template -> /etc/host-vpn/vpn.env (0600 root:root)
 │   ├── subscriptions.conf.example                 # Multi-subscription Sources Registry template (0600 root:root)
 │   └── config.json.example                        # Static sing-box 1.12 fallback config (stack=mixed, dns-in :1053)
 ├── lib/
@@ -97,29 +97,29 @@ ubuntu-vpn/
 │   │                                              #   builder, prober, reputation, catalog, redaction, locale_sync, ctl, cli)
 │   ├── adapters.sh                                # Pluggable OS adapters (Init, Dns, Firewall, Notify) + coexistence detectors
 │   ├── vpn-sub-updater.py                         # Backward-compatible Strangler Fig shim delegating to ubuntu_vpn
-│   ├── vpn-ctl.sh                                 # Thin system CLI (flock, DEVINFRA_* / inet devinfra_vpn, locale-sync, captive-portal)
+│   ├── vpn-ctl.sh                                 # Thin system CLI (flock, HOSTVPN_* / inet host_vpn, locale-sync, captive-portal)
 │   ├── vpn-watchdog.sh                            # Parallel L7 HTTPS watchdog + bootstrap & captive-portal TTL reapers
 │   ├── vpn-emergency-bypass.sh                    # Fixed-action Polkit pkexec emergency bypass helper (strict EUID==0)
 │   ├── vpn-status-server.py                       # Strictly isolated read-only status dashboard on 127.0.0.1:9099
 │   └── vpn-diag.sh                                # Fast parallel 7-step diagnostic suite with 0600 redacted bundles
 ├── polkit/
-│   └── io.devinfra.vpn.policy                     # Strict auth_admin Polkit policy for pkexec emergency bypass
+│   └── io.hostvpn.vpn.policy                     # Strict auth_admin Polkit policy for pkexec emergency bypass
 ├── init/
-│   ├── openrc/                                    # Shipped OpenRC service scripts (devinfra-*)
+│   ├── openrc/                                    # Shipped OpenRC service scripts (host-vpn-*)
 │   ├── runit/                                     # Shipped runit service directories + early-boot kill-switch script
 │   └── supervisor/
-│       └── devinfra-vpn.conf                      # Shipped supervisord program group template
+│       └── host-vpn.conf                      # Shipped supervisord program group template
 ├── systemd/
-│   ├── devinfra-vpn.target                        # Umbrella stack target
-│   ├── devinfra-vpn-killswitch.service            # Before=network-pre.target (0ms boot leak window)
-│   ├── devinfra-vpn-killswitch-failclosed.service # OnFailure emergency fail-closed lockdown (never ExecStop=teardown)
-│   ├── devinfra-sing-box.service                  # sing-box 1.12.8 service with cold-start updater & post-start hooks
-│   ├── devinfra-vpn-updater.service/.timer        # Periodic 6h catalog refresh (never drops pinned server)
-│   ├── devinfra-vpn-watchdog.service              # L7 watchdog daemon & TTL chain reaper
-│   └── devinfra-vpn-status.service                # Hardened unprivileged (vpnstatus) loopback dashboard (D4 isolated)
+│   ├── host-vpn.target                        # Umbrella stack target
+│   ├── host-vpn-killswitch.service            # Before=network-pre.target (0ms boot leak window)
+│   ├── host-vpn-killswitch-failclosed.service # OnFailure emergency fail-closed lockdown (never ExecStop=teardown)
+│   ├── host-vpn-sing-box.service                  # sing-box 1.12.8 service with cold-start updater & post-start hooks
+│   ├── host-vpn-updater.service/.timer        # Periodic 6h catalog refresh (never drops pinned server)
+│   ├── host-vpn-watchdog.service              # L7 watchdog daemon & TTL chain reaper
+│   └── host-vpn-status.service                # Hardened unprivileged (vpnstatus) loopback dashboard (D4 isolated)
 ├── hooks/
-│   ├── 90-devinfra-vpn                            # NetworkManager dispatcher hook (flock-safe firewall/DNS/rp_filter recovery)
-│   └── devinfra-vpn-sleep                         # systemd-sleep / elogind hook (preserves pinned node; gates NTP on live kill-switch)
+│   ├── 90-host-vpn                            # NetworkManager dispatcher hook (flock-safe firewall/DNS/rp_filter recovery)
+│   └── host-vpn-sleep                         # systemd-sleep / elogind hook (preserves pinned node; gates NTP on live kill-switch)
 ├── tests/
 │   ├── fixtures/                                  # Anonymized golden Happ, NekoBox, sing-box & adversarial payloads
 │   └── test_*.py                                  # Unit, Stage 2/3/4A, canary-redaction, real sing-box & benchmark suites
@@ -135,7 +135,7 @@ ubuntu-vpn/
 | `vpn-ctl status [--refresh]` | Offline server card (`< 0.3s`, zero GeoIP network wait) or live parallel exit-IP & reputation refresh (`--refresh`) |
 | `vpn-ctl consistency [--json\|--dry-run]` | Tunnel-only (`socks5h://127.0.0.1:2080`) check comparing exit IP timezone/country against host timezone, locale, DNS config (`default_domain_resolver`), and `VPN_IPV6_MODE` (`scripts/check-browser-consistency.sh`) |
 | `vpn-ctl check-ip` | Live non-cached explicit VPN/Proxy/Hosting/Tor/Mobile IP check (`ipapi.is` + `ip-api.com`) & Host-vs-IP timezone check |
-| `sudo vpn-ctl diag [--fast\|--full] [--no-save] [--out <path>]` | Parallel 7-step diagnostics (`≤ 5s` `--fast` default; `--full` adds parallel `ping -c 4`), `journalctl` tails & redacted snapshots saved to timestamped `/var/log/devinfra-vpn/diag/diag-YYYYMMDD-HHMMSS/diag-report.txt` (`0600`, `O_NOFOLLOW`, keep-last-10; `~/.local/state/ubuntu-vpn/diag/` without `sudo`). *Note:* commit `4627ef1` still updates a convenience `diag/latest` symlink; prefer the explicit timestamped path printed by `vpn-ctl diag` or `--out <path>` rather than relying on a predictable `diag/latest` symlink. |
+| `sudo vpn-ctl diag [--fast\|--full] [--no-save] [--out <path>]` | Parallel 7-step diagnostics (`≤ 5s` `--fast` default; `--full` adds parallel `ping -c 4`), `journalctl` tails & redacted snapshots saved to timestamped `/var/log/host-vpn/diag/diag-YYYYMMDD-HHMMSS/diag-report.txt` (`0600`, `O_NOFOLLOW`, keep-last-10; `~/.local/state/ubuntu-vpn/diag/` without `sudo`). *Note:* commit `4627ef1` still updates a convenience `diag/latest` symlink; prefer the explicit timestamped path printed by `vpn-ctl diag` or `--out <path>` rather than relying on a predictable `diag/latest` symlink. |
 | `sudo vpn-ctl logs [sing-box\|updater\|watchdog\|status\|all] [-n N] [-f] [--save]` | View, follow (`-f`), or save redacted `systemd` logs across all 4 VPN units |
 | `sudo vpn-ctl locale-sync [apply\|revert\|status]` | Tunnel-only fail-soft OS timezone (and opt-in locale) sync via `lib/ubuntu_vpn/locale_sync.py`; backs up original values once (`0600`) to `locale_sync.orig.json` and auto-reverts on `stop`/`direct`/`teardown`/`uninstall` |
 | `sudo vpn-ctl captive-portal [sec\|off\|status]` | Temporarily permit Wi-Fi login DNS/HTTP/HTTPS (default `180s`, max `600s`, auto-reaped by watchdog); all 6 IMDS CIDRs remain hard-blocked above captive portal |
@@ -158,7 +158,7 @@ ubuntu-vpn/
 If your pinned server or VPN goes down in `strict` mode, traffic stays strictly blocked to prevent IP leaks and a critical desktop alert appears. Switch manually (`sudo vpn-ctl select <num>` or `sudo vpn-ctl select --best`) or bypass intentionally to direct ISP internet after entering your administrator password:
 
 ```bash
-pkexec /usr/local/lib/devinfra-vpn/vpn-emergency-bypass.sh
+pkexec /usr/local/lib/host-vpn/vpn-emergency-bypass.sh
 ```
 
 To re-enable full VPN protection afterwards:
@@ -186,8 +186,8 @@ All generated `sing-box 1.12` configs enforce strict alignment between packet ro
 
 - **Defaults & Endpoint:** `VPN_SYNC_TIMEZONE=1` (enabled), `VPN_SYNC_LOCALE=0` (opt-in off so system language is never changed unexpectedly), and `VPN_GEOIP_API_URL=https://ipinfo.io/json` (HTTPS-only, SSRF-checked; falls back to `https://api.ipapi.is/` only when the default URL fails).
 - **Tunnel-Only & Fail-Soft:** queries run strictly through `curl -4 --proxy socks5h://127.0.0.1:${VPN_MIXED_PORT}` with ambient proxy variables stripped and are refused in `direct`/`STOPPED` state. GeoIP timeouts, invalid responses, or outages emit a warning and **never break VPN connectivity**.
-- **Once-Only Backup & Auto-Revert:** before making the first modification, the original timezone, locale, `/etc/localtime` symlink target, and `/etc/timezone` contents are saved **once** (never overwritten) to `/var/lib/devinfra-vpn/locale_sync.orig.json` (`0600`, `O_NOFOLLOW`) and automatically restored on `vpn-ctl stop`, `direct`, `teardown`, and `uninstall.sh`.
-- **Cross-Distro Mechanism:** uses `timedatectl` / `localectl` when `systemd` is active; otherwise atomically swaps the `/etc/localtime` symlink (validated inside `/usr/share/zoneinfo`), updates `/etc/timezone` when present as a regular file, and writes `LANG`/`LC_TIME` to `/run/devinfra-vpn/locale.env` (never overwriting `/etc/locale.conf` on non-`systemd` hosts or when a locale is not installed).
+- **Once-Only Backup & Auto-Revert:** before making the first modification, the original timezone, locale, `/etc/localtime` symlink target, and `/etc/timezone` contents are saved **once** (never overwritten) to `/var/lib/host-vpn/locale_sync.orig.json` (`0600`, `O_NOFOLLOW`) and automatically restored on `vpn-ctl stop`, `direct`, `teardown`, and `uninstall.sh`.
+- **Cross-Distro Mechanism:** uses `timedatectl` / `localectl` when `systemd` is active; otherwise atomically swaps the `/etc/localtime` symlink (validated inside `/usr/share/zoneinfo`), updates `/etc/timezone` when present as a regular file, and writes `LANG`/`LC_TIME` to `/run/host-vpn/locale.env` (never overwriting `/etc/locale.conf` on non-`systemd` hosts or when a locale is not installed).
 - **GNOME "Automatic Time Zone" (`geoclue`) Conflict Warning:** if GNOME's Automatic Time Zone is enabled, `geoclue` can silently revert timezone back to your physical location (dual management). Disable it in **GNOME Settings → System → Date & Time → Automatic Time Zone**, or run:
   ```bash
   gsettings set org.gnome.desktop.datetime automatic-timezone false
@@ -224,7 +224,7 @@ vpn-ctl consistency --dry-run # inspect planned checks without network access
 ## Public Wi-Fi, Host/VM & Cross-Distro Operations
 
 ### Untrusted Public Wi-Fi & Captive Portals
-- On cafes, airports, or hotel networks, set **`VPN_ALLOW_LAN=0`** in `/etc/devinfra-vpn/vpn.env` to block lateral access to RFC1918 subnets (or specify narrow trusted subnets in `VPN_LAN_ALLOW_CIDRS`, which rejects `/0`, public, and metadata CIDRs).
+- On cafes, airports, or hotel networks, set **`VPN_ALLOW_LAN=0`** in `/etc/host-vpn/vpn.env` to block lateral access to RFC1918 subnets (or specify narrow trusted subnets in `VPN_LAN_ALLOW_CIDRS`, which rejects `/0`, public, and metadata CIDRs).
 - To complete a Wi-Fi captive-portal login safely without dropping into `direct` mode:
   ```bash
   sudo vpn-ctl captive-portal 180     # default 180s, bounded max 600s; watchdog auto-reaps expired/skewed/orphaned locks
@@ -235,15 +235,15 @@ vpn-ctl consistency --dry-run # inspect planned checks without network access
 
 ### Ubuntu Host, VM & SSH/LAN Comfort
 - `VPN_ALLOW_LAN=1` is the default for comfortable host ↔ VM SSH/SCP and local LAN access, while **all 6 cloud/host metadata CIDRs** (`169.254.169.254/32`, `169.254.170.2/32`, `169.254.169.250/32`, `169.254.169.253/32`, `fd00:ec2::254/128`, `100.100.100.200/32`) remain hard-blocked strictly above `fwmark 0xff`, `bootstrap`, `captive-portal`, LAN, and Tailscale.
-- **Docker / Podman (`VPN_DOCKER_MODE=auto`):** automatically detects `docker0`, `br-*`, `podman*`, `virbr*`, excludes bridge subnets from TUN hijack (`route_exclude_address`), enforces loose `rp_filter=2`, and routes container egress cleanly through `sing-tun` (`DEVINFRA_FWD` / `table inet devinfra_vpn forward` + `MASQUERADE`).
+- **Docker / Podman (`VPN_DOCKER_MODE=auto`):** automatically detects `docker0`, `br-*`, `podman*`, `virbr*`, excludes bridge subnets from TUN hijack (`route_exclude_address`), enforces loose `rp_filter=2`, and routes container egress cleanly through `sing-tun` (`HOSTVPN_FWD` / `table inet host_vpn forward` + `MASQUERADE`).
 - **VirtualBox / VM NAT & Double-VPN:** `vpn-ctl urltest` uses VM-NAT-safe concurrency (`VPN_URLTEST_CONCURRENCY=14` with step-down on timeout bursts). Under nested host+guest VPNs, set `VPN_MTU=1200` and run `sudo vpn-ctl update && sudo vpn-ctl restart`.
 - **Tailscale / WireGuard (`VPN_COEXIST_VPN=safe`):** excludes `100.64.0.0/10` (minus `100.100.100.200/32`) when `tailscale*` is UP.
 - **Pre-existing system proxy:** internal scripts strip ambient `HTTP_PROXY`/`HTTPS_PROXY`; use `VPN_UPSTREAM_PROXY=http://...` or `socks5://...` to chain through a corporate proxy.
 
 ### Cross-Distro Init, Firewall & Sleep Hooks
 - Auto-detected via `lib/adapters.sh` (`VPN_INIT_BACKEND=auto`, `VPN_FW_BACKEND=auto`, `VPN_DNS_BACKEND=auto`, `VPN_NOTIFY_BACKEND=auto`).
-- Shipped native `nftables` (`table inet devinfra_vpn`) works without `iptables` wrappers; `iptables-nft` and `iptables-legacy` use atomic `iptables-restore` / `ip6tables-restore` inside dedicated `DEVINFRA_*` chains.
-- Shipped init templates cover `systemd` (`systemd/*`), `OpenRC` (`init/openrc/*`), `runit` (`init/runit/*`), and `supervisord` (`init/supervisor/devinfra-vpn.conf`); `install.sh` also deploys the sleep hook to `elogind` (`system-sleep`) when present.
+- Shipped native `nftables` (`table inet host_vpn`) works without `iptables` wrappers; `iptables-nft` and `iptables-legacy` use atomic `iptables-restore` / `ip6tables-restore` inside dedicated `HOSTVPN_*` chains.
+- Shipped init templates cover `systemd` (`systemd/*`), `OpenRC` (`init/openrc/*`), `runit` (`init/runit/*`), and `supervisord` (`init/supervisor/host-vpn.conf`); `install.sh` also deploys the sleep hook to `elogind` (`system-sleep`) when present.
 
 ### Key `vpn.env` Variables & Defaults
 
@@ -276,6 +276,8 @@ sudo ./install.sh       # SHA256-verifies & reuses sing-box 1.12.8; backs up & a
 sudo vpn-ctl restart
 ```
 
+Upgrading from a legacy `devinfra-vpn` installation requires zero manual steps: `sudo ./install.sh` automatically migrates `/etc/devinfra-vpn/vpn.env` and `/var/lib/devinfra-vpn/*` to `/etc/host-vpn/` and `/var/lib/host-vpn/` while retiring old `devinfra-*` units, hooks, Polkit policies, and `DEVINFRA_*` / `table inet devinfra_vpn` firewall rules.
+
 Run the full automated `V2` verification gate (LF-only, `+x`, Bash/Python syntax, stdlib-only check, Anti-Regression Red Lines, unit/Stage 2–4A/benchmark tests, and real `sing-box check -c`):
 
 ```bash
@@ -287,7 +289,7 @@ Run the full automated `V2` verification gate (LF-only, `+x`, Bash/Python syntax
 ## Uninstall
 
 ```bash
-sudo ./uninstall.sh          # removes services/chains/binaries, reverts locale_sync, preserves /etc/devinfra-vpn/vpn.env
+sudo ./uninstall.sh          # removes services/chains/binaries, reverts locale_sync, preserves /etc/host-vpn/vpn.env
 sudo ./uninstall.sh --purge  # removes everything including configs & state
 ```
 

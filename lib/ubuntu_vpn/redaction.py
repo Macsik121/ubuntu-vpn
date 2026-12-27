@@ -458,7 +458,7 @@ def save_diag_report_secure(
         return redacted, str(target)
 
     if os.geteuid() == 0:
-        log_root = Path(os.environ.get("HOST_VPN_LOG_DIR", "/var/log/devinfra-vpn"))
+        log_root = Path(os.environ.get("HOST_VPN_LOG_DIR", "/var/log/host-vpn"))
         diag_base = log_root / "diag"
         base_mode = 0o750
     else:

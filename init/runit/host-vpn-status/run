@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-export HOST_VPN_RUN_DIR="/run/devinfra-vpn"
-export HOST_VPN_STATE_DIR="/var/lib/devinfra-vpn"
-export HOST_VPN_LOG_DIR="/var/log/devinfra-vpn"
+export HOST_VPN_RUN_DIR="/run/host-vpn"
+export HOST_VPN_STATE_DIR="/var/lib/host-vpn"
+export HOST_VPN_LOG_DIR="/var/log/host-vpn"
 
-STATUS_ENV="/run/devinfra-vpn/status.env"
+STATUS_ENV="/run/host-vpn/status.env"
 if [ -r "$STATUS_ENV" ] && [ ! -L "$STATUS_ENV" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line%$(printf '\r')}"
@@ -19,7 +19,7 @@ if [ -r "$STATUS_ENV" ] && [ ! -L "$STATUS_ENV" ]; then
 fi
 
 if command -v chpst >/dev/null 2>&1; then
-    exec chpst -u vpnstatus:vpnstatus python3 -E -s /usr/local/lib/devinfra-vpn/vpn-status-server.py
+    exec chpst -u vpnstatus:vpnstatus python3 -E -s /usr/local/lib/host-vpn/vpn-status-server.py
 else
-    exec su -p -s /bin/sh vpnstatus -c 'exec python3 -E -s /usr/local/lib/devinfra-vpn/vpn-status-server.py'
+    exec su -p -s /bin/sh vpnstatus -c 'exec python3 -E -s /usr/local/lib/host-vpn/vpn-status-server.py'
 fi

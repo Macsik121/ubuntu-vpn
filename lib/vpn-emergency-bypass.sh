@@ -24,7 +24,7 @@ unset BASH_ENV ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH \
     HOST_VPN_LIB_DIR HOST_VPN_ETC_DIR HOST_VPN_ENV_FILE HOST_VPN_RUN_DIR \
     HOST_VPN_STATE_DIR HOST_VPN_LOG_DIR VPN_CTL_BIN VPN_PKEXEC_ALLOW_NONROOT_TEST \
     VPN_INIT_BACKEND VPN_DNS_BACKEND VPN_FW_BACKEND VPN_NOTIFY_BACKEND \
-    VPN_ADAPTER_DRY_RUN VPN_IPTABLES_BIN VPN_IP6TABLES_BIN \
+    VPN_ADAPTER_DRY_RUN VPN_IPTABLES_BIN VPN_IP6TABLES_BIN VPN_NFT_BIN \
     VPN_PKEXEC_BYPASS
 
 if [[ "$EUID" -ne 0 || "$(id -u)" -ne 0 ]]; then
@@ -34,7 +34,7 @@ fi
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 readonly HOST_VPN_LIB_DIR="$(dirname "$SCRIPT_PATH")"
-readonly HOST_VPN_ENV_FILE="/etc/devinfra-vpn/vpn.env"
+readonly HOST_VPN_ENV_FILE="/etc/host-vpn/vpn.env"
 
 VPN_CTL_RESOLVED="/usr/local/bin/vpn-ctl"
 if [[ ! -x "$VPN_CTL_RESOLVED" ]]; then
@@ -71,7 +71,7 @@ fi
 CALLER_UID="${PKEXEC_UID:-${SUDO_UID:-unknown}}"
 [[ "$CALLER_UID" =~ ^[0-9]+$ ]] || CALLER_UID="unknown"
 if command -v logger >/dev/null 2>&1; then
-    logger -t devinfra-vpn -p authpriv.notice \
+    logger -t host-vpn -p authpriv.notice \
         "Emergency VPN bypass authorized via pkexec by UID=${CALLER_UID}; switching host to DIRECT ISP egress." || true
 fi
 

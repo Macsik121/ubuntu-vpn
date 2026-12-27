@@ -12,14 +12,14 @@
 # ==============================================================================
 
 # Default FHS host paths (all overridable for unit tests or custom distros)
-HOST_VPN_ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
+HOST_VPN_ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/host-vpn}"
 HOST_VPN_ENV_FILE="${HOST_VPN_ENV_FILE:-${HOST_VPN_ETC_DIR}/vpn.env}"
-HOST_VPN_RUN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-HOST_VPN_STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
-HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
-HOST_VPN_LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
-HOST_VPN_SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}"
-HOST_VPN_TARGET_UNIT="${HOST_VPN_TARGET_UNIT:-devinfra-vpn.target}"
+HOST_VPN_RUN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+HOST_VPN_STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"
+HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}"
+HOST_VPN_LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}"
+HOST_VPN_SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-host-vpn-sing-box.service}"
+HOST_VPN_TARGET_UNIT="${HOST_VPN_TARGET_UNIT:-host-vpn.target}"
 
 # Strip inherited system proxy env vars so internal VPN tooling never loops or
 # breaks when the user has a pre-existing HTTP_PROXY/HTTPS_PROXY configured (D5).
@@ -224,7 +224,7 @@ _is_host_singbox_running() {
         if [[ -r "/proc/${pid}/cmdline" ]]; then
             local cmdline=""
             cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
-            if [[ "$cmdline" == *"${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"* || "$cmdline" == *"$expected_bin"* ]]; then
+            if [[ "$cmdline" == *"${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"* || "$cmdline" == *"$expected_bin"* ]]; then
                 return 0
             fi
         fi
@@ -241,9 +241,9 @@ init_restart_singbox() {
     fi
     case "$backend" in
         systemd)    systemctl restart "$HOST_VPN_SINGBOX_UNIT" ;;
-        openrc)     rc-service devinfra-sing-box restart ;;
-        runit)      sv restart devinfra-sing-box ;;
-        supervisor) supervisorctl restart sing-box ;;
+        openrc)     rc-service host-vpn-sing-box restart ;;
+        runit)      sv restart host-vpn-sing-box ;;
+        supervisor) supervisorctl restart host-vpn-sing-box ;;
         *)          return 1 ;;
     esac
 }
@@ -257,9 +257,9 @@ init_start_singbox() {
     fi
     case "$backend" in
         systemd)    systemctl start "$HOST_VPN_SINGBOX_UNIT" ;;
-        openrc)     rc-service devinfra-sing-box start ;;
-        runit)      sv up devinfra-sing-box ;;
-        supervisor) supervisorctl start sing-box ;;
+        openrc)     rc-service host-vpn-sing-box start ;;
+        runit)      sv up host-vpn-sing-box ;;
+        supervisor) supervisorctl start host-vpn-sing-box ;;
         *)          return 1 ;;
     esac
 }
@@ -273,9 +273,9 @@ init_stop_singbox() {
     fi
     case "$backend" in
         systemd)    systemctl stop "$HOST_VPN_SINGBOX_UNIT" ;;
-        openrc)     rc-service devinfra-sing-box stop ;;
-        runit)      sv down devinfra-sing-box ;;
-        supervisor) supervisorctl stop sing-box ;;
+        openrc)     rc-service host-vpn-sing-box stop ;;
+        runit)      sv down host-vpn-sing-box ;;
+        supervisor) supervisorctl stop host-vpn-sing-box ;;
         *)          return 1 ;;
     esac
 }
@@ -289,9 +289,9 @@ init_start_stack() {
     fi
     case "$backend" in
         systemd)    systemctl start "$HOST_VPN_TARGET_UNIT" ;;
-        openrc)     rc-service devinfra-vpn start ;;
-        runit)      sv up devinfra-sing-box devinfra-vpn-status devinfra-vpn-watchdog ;;
-        supervisor) supervisorctl start sing-box devinfra-vpn-status devinfra-vpn-watchdog ;;
+        openrc)     rc-service host-vpn start ;;
+        runit)      sv up host-vpn-sing-box host-vpn-status host-vpn-watchdog ;;
+        supervisor) supervisorctl start host-vpn-sing-box host-vpn-status host-vpn-watchdog ;;
         *)          return 1 ;;
     esac
 }
@@ -305,9 +305,9 @@ init_stop_stack() {
     fi
     case "$backend" in
         systemd)    systemctl stop "$HOST_VPN_TARGET_UNIT" ;;
-        openrc)     rc-service devinfra-vpn stop ;;
-        runit)      sv down devinfra-vpn-watchdog devinfra-vpn-status devinfra-sing-box ;;
-        supervisor) supervisorctl stop devinfra-vpn-watchdog devinfra-vpn-status sing-box ;;
+        openrc)     rc-service host-vpn stop ;;
+        runit)      sv down host-vpn-watchdog host-vpn-status host-vpn-sing-box ;;
+        supervisor) supervisorctl stop host-vpn-watchdog host-vpn-status host-vpn-sing-box ;;
         *)          return 1 ;;
     esac
 }
@@ -317,9 +317,9 @@ init_is_singbox_running() {
     backend="$(detect_init_backend)"
     case "$backend" in
         systemd)    systemctl is-active --quiet "$HOST_VPN_SINGBOX_UNIT" 2>/dev/null ;;
-        openrc)     rc-service devinfra-sing-box status >/dev/null 2>&1 ;;
-        runit)      sv status devinfra-sing-box 2>/dev/null | grep -q '^run:' ;;
-        supervisor) supervisorctl status sing-box 2>/dev/null | grep -q 'RUNNING' ;;
+        openrc)     rc-service host-vpn-sing-box status >/dev/null 2>&1 ;;
+        runit)      sv status host-vpn-sing-box 2>/dev/null | grep -q '^run:' ;;
+        supervisor) supervisorctl status host-vpn-sing-box 2>/dev/null | grep -q 'RUNNING' ;;
         *)          _is_host_singbox_running ;;
     esac
 }
@@ -584,7 +584,7 @@ dns_activate_tun() {
             local ipv6_mode="${VPN_IPV6_MODE:-block}"
             if [[ "${ipv6_mode,,}" == "tunnel" ]]; then
                 # Caller (vpn-ctl.sh) must enforce IPv6 DNS rejection or IPv6 NAT parity when tunneling IPv6.
-                echo "[adapters] NOTE: nat-redirect handles IPv4 :53; IPv6 DNS must be guarded by DEVINFRA_OUT6/NAT6 in VPN_IPV6_MODE=tunnel." >&2
+                echo "[adapters] NOTE: nat-redirect handles IPv4 :53; IPv6 DNS must be guarded by HOSTVPN_OUT6/NAT6 in VPN_IPV6_MODE=tunnel." >&2
             fi
             return 0
             ;;
@@ -900,13 +900,13 @@ notify_desktop_user() {
     if command -v runuser >/dev/null 2>&1; then
         runuser -u "$user" -- env "${env_args[@]}" \
             timeout 3 notify-send \
-            -a "devinfra-vpn" \
+            -a "host-vpn" \
             -u "$urgency" \
             -t "$expire_ms" \
-            -h "string:x-canonical-private-synchronous:devinfra-vpn" \
+            -h "string:x-canonical-private-synchronous:host-vpn" \
             -- "$safe_title" "$safe_body" >/dev/null 2>&1 || true
     elif command -v su >/dev/null 2>&1; then
-        su -s /bin/sh "$user" -c 'XDG_RUNTIME_DIR="$1" DBUS_SESSION_BUS_ADDRESS="$2" DISPLAY="$3" WAYLAND_DISPLAY="$4" timeout 3 notify-send -a devinfra-vpn -u "$5" -t "$6" -h "string:x-canonical-private-synchronous:devinfra-vpn" -- "$7" "$8"' \
+        su -s /bin/sh "$user" -c 'XDG_RUNTIME_DIR="$1" DBUS_SESSION_BUS_ADDRESS="$2" DISPLAY="$3" WAYLAND_DISPLAY="$4" timeout 3 notify-send -a host-vpn -u "$5" -t "$6" -h "string:x-canonical-private-synchronous:host-vpn" -- "$7" "$8"' \
             _ "/run/user/${uid}" "unix:path=${bus}" "$disp" "$wayland_disp" "$urgency" "$expire_ms" "$safe_title" "$safe_body" >/dev/null 2>&1 || true
     fi
 }

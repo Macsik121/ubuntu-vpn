@@ -20,7 +20,7 @@ if str(ROOT / "lib") not in sys.path:
 def find_singbox_binary() -> str:
     for cand in (
         str(ROOT / ".tools" / "sing-box"),
-        "/usr/local/lib/devinfra-vpn/sing-box",
+        "/usr/local/lib/host-vpn/sing-box",
         shutil.which("sing-box") or "",
     ):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
@@ -663,29 +663,29 @@ class TestServerReliabilityV301(unittest.TestCase):
                 'table="filter"; chain=""\n'
                 'while [ "$#" -gt 0 ]; do case "$1" in -t) table="$2"; shift 2 ;; -S) chain="$2"; shift 2 ;; -w) shift 2 ;; *) shift ;; esac; done\n'
                 'case "${table}:${chain}" in\n'
-                '  filter:OUTPUT) echo "-A OUTPUT -j DEVINFRA_OUT" ;;\n'
-                '  filter:DEVINFRA_OUT)\n'
+                '  filter:OUTPUT) echo "-A OUTPUT -j HOSTVPN_OUT" ;;\n'
+                '  filter:HOSTVPN_OUT)\n'
                 '    printf "%s\\n" \\\n'
-                '      "-A DEVINFRA_OUT -d 169.254.169.254/32 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -d 169.254.170.2/32 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -d 169.254.169.250/32 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -d 169.254.169.253/32 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -d 100.100.100.200/32 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -m mark --mark 0xff -j ACCEPT" \\\n'
-                '      "-A DEVINFRA_OUT -j DEVINFRA_BS" \\\n'
-                '      "-A DEVINFRA_OUT -p udp --dport 53 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -p tcp --dport 53 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -p udp --dport 853 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -p tcp --dport 853 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT -j REJECT" ;;\n'
-                '  filter:DEVINFRA_BS) echo "-N DEVINFRA_BS" ;;\n'
-                '  nat:OUTPUT) echo "-A OUTPUT -j DEVINFRA_DNS_NAT" ;;\n'
-                '  nat:DEVINFRA_DNS_NAT)\n'
+                '      "-A HOSTVPN_OUT -d 169.254.169.254/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 169.254.170.2/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 169.254.169.250/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 169.254.169.253/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -d 100.100.100.200/32 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -m mark --mark 0xff -j ACCEPT" \\\n'
+                '      "-A HOSTVPN_OUT -j HOSTVPN_BS" \\\n'
+                '      "-A HOSTVPN_OUT -p udp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -p tcp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -p udp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -p tcp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT -j REJECT" ;;\n'
+                '  filter:HOSTVPN_BS) echo "-N HOSTVPN_BS" ;;\n'
+                '  nat:OUTPUT) echo "-A OUTPUT -j HOSTVPN_DNS_NAT" ;;\n'
+                '  nat:HOSTVPN_DNS_NAT)\n'
                 '    printf "%s\\n" \\\n'
-                '      "-A DEVINFRA_DNS_NAT -p udp --dport 53 -j REDIRECT --to-ports 1053" \\\n'
-                '      "-A DEVINFRA_DNS_NAT -p tcp --dport 53 -j REDIRECT --to-ports 1053" ;;\n'
-                '  filter:FORWARD) echo "-A FORWARD -j DEVINFRA_FWD" ;;\n'
-                '  filter:DEVINFRA_FWD) echo "-A DEVINFRA_FWD -j REJECT" ;;\n'
+                '      "-A HOSTVPN_DNS_NAT -p udp --dport 53 -j REDIRECT --to-ports 1053" \\\n'
+                '      "-A HOSTVPN_DNS_NAT -p tcp --dport 53 -j REDIRECT --to-ports 1053" ;;\n'
+                '  filter:FORWARD) echo "-A FORWARD -j HOSTVPN_FWD" ;;\n'
+                '  filter:HOSTVPN_FWD) echo "-A HOSTVPN_FWD -j REJECT" ;;\n'
                 'esac\nexit 0\n',
                 encoding="utf-8",
             )
@@ -696,18 +696,18 @@ class TestServerReliabilityV301(unittest.TestCase):
                 'table="filter"; chain=""\n'
                 'while [ "$#" -gt 0 ]; do case "$1" in -t) table="$2"; shift 2 ;; -S) chain="$2"; shift 2 ;; -w) shift 2 ;; *) shift ;; esac; done\n'
                 'case "${table}:${chain}" in\n'
-                '  filter:OUTPUT) echo "-A OUTPUT -j DEVINFRA_OUT6" ;;\n'
-                '  filter:DEVINFRA_OUT6)\n'
+                '  filter:OUTPUT) echo "-A OUTPUT -j HOSTVPN_OUT6" ;;\n'
+                '  filter:HOSTVPN_OUT6)\n'
                 '    printf "%s\\n" \\\n'
-                '      "-A DEVINFRA_OUT6 -d fd00:ec2::254/128 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT6 -m mark --mark 0xff -j ACCEPT" \\\n'
-                '      "-A DEVINFRA_OUT6 -p udp --dport 53 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT6 -p tcp --dport 53 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT6 -p udp --dport 853 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT6 -p tcp --dport 853 -j REJECT" \\\n'
-                '      "-A DEVINFRA_OUT6 -j REJECT" ;;\n'
-                '  filter:FORWARD) echo "-A FORWARD -j DEVINFRA_FWD6" ;;\n'
-                '  filter:DEVINFRA_FWD6) echo "-A DEVINFRA_FWD6 -j REJECT" ;;\n'
+                '      "-A HOSTVPN_OUT6 -d fd00:ec2::254/128 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -m mark --mark 0xff -j ACCEPT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p udp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p tcp --dport 53 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p udp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -p tcp --dport 853 -j REJECT" \\\n'
+                '      "-A HOSTVPN_OUT6 -j REJECT" ;;\n'
+                '  filter:FORWARD) echo "-A FORWARD -j HOSTVPN_FWD6" ;;\n'
+                '  filter:HOSTVPN_FWD6) echo "-A HOSTVPN_FWD6 -j REJECT" ;;\n'
                 'esac\nexit 0\n',
                 encoding="utf-8",
             )
@@ -1031,7 +1031,7 @@ echo "STATE_FINAL=$(cat "{run_dir}/state")"
 
     def test_vpn_ctl_list_nonroot_inaccessible_state_dir_and_sleep_hook_ntp(self):
         ctl_sh = str(ROOT / "lib" / "vpn-ctl.sh")
-        sleep_hook = str(ROOT / "hooks" / "devinfra-vpn-sleep")
+        sleep_hook = str(ROOT / "hooks" / "host-vpn-sleep")
 
         # 1. Inaccessible STATE_DIR (simulating 0700 root:root) must report clear root requirement
         #    instead of misleading "Clash API secret not readable" for both `list` and `list --clean`.
@@ -1082,14 +1082,14 @@ echo "STATE_FINAL=$(cat "{run_dir}/state")"
             fake_ipt4 = mock_bin / "iptables-nft"
             fake_ipt4.write_text(
                 '#!/usr/bin/env bash\n'
-                'if [[ "$*" == *"-S OUTPUT"* ]]; then echo "-A OUTPUT -j DEVINFRA_OUT"; fi\nexit 0\n',
+                'if [[ "$*" == *"-S OUTPUT"* ]]; then echo "-A OUTPUT -j HOSTVPN_OUT"; fi\nexit 0\n',
                 encoding="utf-8",
             )
             os.chmod(fake_ipt4, 0o755)
             fake_ipt6 = mock_bin / "ip6tables-nft"
             fake_ipt6.write_text(
                 '#!/usr/bin/env bash\n'
-                'if [[ "$*" == *"-S OUTPUT"* ]]; then echo "-A OUTPUT -j DEVINFRA_OUT6"; fi\nexit 0\n',
+                'if [[ "$*" == *"-S OUTPUT"* ]]; then echo "-A OUTPUT -j HOSTVPN_OUT6"; fi\nexit 0\n',
                 encoding="utf-8",
             )
             os.chmod(fake_ipt6, 0o755)

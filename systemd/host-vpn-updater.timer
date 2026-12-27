@@ -1,0 +1,12 @@
+[Unit]
+Description=host-vpn — Periodic Subscription Refresh Timer (6h)
+PartOf=host-vpn.target
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target host-vpn.target

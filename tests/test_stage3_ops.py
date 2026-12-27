@@ -14,24 +14,24 @@ DEFAULT_SINGBOX = ROOT / ".tools" / "sing-box"
 FALLBACK_SINGBOX = Path("/home/dev/Downloads/ubuntu-vpn/.tools/sing-box")
 
 OPENRC_SERVICES = (
-    "devinfra-vpn-killswitch",
-    "devinfra-sing-box",
-    "devinfra-vpn-watchdog",
-    "devinfra-vpn-status",
-    "devinfra-vpn",
+    "host-vpn-killswitch",
+    "host-vpn-sing-box",
+    "host-vpn-watchdog",
+    "host-vpn-status",
+    "host-vpn",
 )
 RUNIT_SERVICES = (
-    "devinfra-sing-box",
-    "devinfra-vpn-watchdog",
-    "devinfra-vpn-status",
+    "host-vpn-sing-box",
+    "host-vpn-watchdog",
+    "host-vpn-status",
 )
 DEFAULT_PATHS = (
-    "/usr/local/lib/devinfra-vpn",
+    "/usr/local/lib/host-vpn",
     "/usr/local/bin",
-    "/etc/devinfra-vpn",
-    "/var/lib/devinfra-vpn",
-    "/run/devinfra-vpn",
-    "/var/log/devinfra-vpn",
+    "/etc/host-vpn",
+    "/var/lib/host-vpn",
+    "/run/host-vpn",
+    "/var/log/host-vpn",
 )
 
 
@@ -124,10 +124,10 @@ def _extract_killswitch_stop(text: str) -> str:
 class TestStage3OpsTemplatesAndInstall(unittest.TestCase):
     def test_template_static_permissions_line_endings_and_syntax(self):
         openrc_files = [ROOT / "init" / "openrc" / s for s in OPENRC_SERVICES]
-        runit_files = [ROOT / "init" / "runit" / "devinfra-vpn-killswitch.sh"] + [
+        runit_files = [ROOT / "init" / "runit" / "host-vpn-killswitch.sh"] + [
             ROOT / "init" / "runit" / s / "run" for s in RUNIT_SERVICES
         ]
-        sup_file = ROOT / "init" / "supervisor" / "devinfra-vpn.conf"
+        sup_file = ROOT / "init" / "supervisor" / "host-vpn.conf"
 
         for p in openrc_files:
             raw = p.read_bytes()
@@ -152,18 +152,18 @@ class TestStage3OpsTemplatesAndInstall(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(sup_file.stat().st_mode) & 0o111, 0, f"{sup_file} should not be executable")
         cp = configparser.ConfigParser()
         cp.read_string(raw_sup.decode("utf-8"))
-        for prog in ("program:sing-box", "program:devinfra-vpn-watchdog", "program:devinfra-vpn-status"):
+        for prog in ("program:host-vpn-sing-box", "program:host-vpn-watchdog", "program:host-vpn-status"):
             self.assertIn(prog, cp)
             cmd = cp[prog]["command"]
             parts = shlex.split(cmd)
             if len(parts) >= 3 and parts[0] == "/bin/sh" and parts[1] == "-c":
                 r = subprocess.run(["sh", "-n", "-c", parts[2]], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, f"sh -n failed in {prog}: {r.stderr}")
-        self.assertEqual(cp["program:devinfra-vpn-status"]["user"], "vpnstatus")
-        self.assertEqual(cp["program:sing-box"]["stdout_logfile_maxbytes"], "0")
+        self.assertEqual(cp["program:host-vpn-status"]["user"], "vpnstatus")
+        self.assertEqual(cp["program:host-vpn-sing-box"]["stdout_logfile_maxbytes"], "0")
         self.assertEqual(
-            cp["group:devinfra-vpn"]["programs"],
-            "sing-box,devinfra-vpn-watchdog,devinfra-vpn-status",
+            cp["group:host-vpn"]["programs"],
+            "host-vpn-sing-box,host-vpn-watchdog,host-vpn-status",
         )
 
     def test_install_dry_run_accepts_nftables_and_non_systemd_inits(self):
@@ -259,7 +259,7 @@ class TestStage3OpsTemplatesAndInstall(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(sb_log.stat().st_mode), 0o640)
 
                 # elogind sleep hook installed with +x
-                elogind_hook = dirs["elogind"] / "devinfra-vpn-sleep"
+                elogind_hook = dirs["elogind"] / "host-vpn-sleep"
                 self.assertTrue(elogind_hook.is_file())
                 self.assertTrue(os.access(elogind_hook, os.X_OK))
 
@@ -272,29 +272,29 @@ class TestStage3OpsTemplatesAndInstall(unittest.TestCase):
                         self.assertNotIn("\r", text)
                         for old in DEFAULT_PATHS:
                             self.assertNotIn(old, text, f"Untemplated path {old} in {svc}")
-                    ks = (dirs["openrc"] / "devinfra-vpn-killswitch").read_text(encoding="utf-8")
+                    ks = (dirs["openrc"] / "host-vpn-killswitch").read_text(encoding="utf-8")
                     self.assertIn("before net", ks)
                     self.assertIn(f"{dirs['bin']}/vpn-ctl init", ks)
                     stop_body = _extract_killswitch_stop(ks)
                     self.assertNotIn("teardown", stop_body)
-                    sb = (dirs["openrc"] / "devinfra-sing-box").read_text(encoding="utf-8")
-                    self.assertIn("need devinfra-vpn-killswitch net", sb)
+                    sb = (dirs["openrc"] / "host-vpn-sing-box").read_text(encoding="utf-8")
+                    self.assertIn("need host-vpn-killswitch net", sb)
                     self.assertIn("sync-config", sb)
                     self.assertIn("post-start", sb)
                     self.assertIn(f"{dirs['log']}/sing-box.log", sb)
                     self.assertIn("0640", sb)
-                    st = (dirs["openrc"] / "devinfra-vpn-status").read_text(encoding="utf-8")
+                    st = (dirs["openrc"] / "host-vpn-status").read_text(encoding="utf-8")
                     self.assertIn('command_user="vpnstatus:vpnstatus"', st)
                     self.assertIn(f"{dirs['run']}/status.env", st)
                     self.assertIn("-E -s", st)
-                    meta = (dirs["openrc"] / "devinfra-vpn").read_text(encoding="utf-8")
+                    meta = (dirs["openrc"] / "host-vpn").read_text(encoding="utf-8")
                     self.assertIn(
-                        "need devinfra-vpn-killswitch devinfra-sing-box devinfra-vpn-watchdog devinfra-vpn-status",
+                        "need host-vpn-killswitch host-vpn-sing-box host-vpn-watchdog host-vpn-status",
                         meta,
                     )
 
                 elif init_b == "runit":
-                    boot_sh = dirs["runit_boot"] / "devinfra-vpn-killswitch.sh"
+                    boot_sh = dirs["runit_boot"] / "host-vpn-killswitch.sh"
                     self.assertTrue(boot_sh.is_file())
                     self.assertEqual(stat.S_IMODE(boot_sh.stat().st_mode), 0o755)
                     boot_text = boot_sh.read_text(encoding="utf-8")
@@ -314,18 +314,18 @@ class TestStage3OpsTemplatesAndInstall(unittest.TestCase):
                         self.assertTrue(sv_link.is_symlink(), f"Missing symlink {sv_link}")
                         self.assertEqual(Path(os.readlink(sv_link)), dirs["runit"] / svc)
 
-                    sb_run = (dirs["runit"] / "devinfra-sing-box" / "run").read_text(encoding="utf-8")
+                    sb_run = (dirs["runit"] / "host-vpn-sing-box" / "run").read_text(encoding="utf-8")
                     self.assertIn("sync-config", sb_run)
                     self.assertIn("cache.db", sb_run)
                     self.assertIn("post-start", sb_run)
                     self.assertIn(f"exec {dirs['lib']}/sing-box run -c {dirs['state']}/config.active.json >> {dirs['log']}/sing-box.log 2>&1", sb_run)
-                    st_run = (dirs["runit"] / "devinfra-vpn-status" / "run").read_text(encoding="utf-8")
+                    st_run = (dirs["runit"] / "host-vpn-status" / "run").read_text(encoding="utf-8")
                     self.assertIn("chpst -u vpnstatus:vpnstatus", st_run)
                     self.assertIn("vpnstatus", st_run)
                     self.assertIn(f"{dirs['run']}/status.env", st_run)
 
                 elif init_b == "supervisor":
-                    conf = dirs["supervisor"] / "devinfra-vpn.conf"
+                    conf = dirs["supervisor"] / "host-vpn.conf"
                     self.assertTrue(conf.is_file())
                     self.assertEqual(stat.S_IMODE(conf.stat().st_mode), 0o644)
                     text = conf.read_text(encoding="utf-8")
@@ -333,9 +333,9 @@ class TestStage3OpsTemplatesAndInstall(unittest.TestCase):
                         self.assertNotIn(old, text, f"Untemplated path {old} in supervisor conf")
                     cp = configparser.ConfigParser()
                     cp.read_string(text)
-                    self.assertEqual(cp["program:devinfra-vpn-status"]["user"], "vpnstatus")
-                    self.assertEqual(cp["program:sing-box"]["stdout_logfile"], f"{dirs['log']}/sing-box.log")
-                    self.assertEqual(cp["group:devinfra-vpn"]["programs"], "sing-box,devinfra-vpn-watchdog,devinfra-vpn-status")
+                    self.assertEqual(cp["program:host-vpn-status"]["user"], "vpnstatus")
+                    self.assertEqual(cp["program:host-vpn-sing-box"]["stdout_logfile"], f"{dirs['log']}/sing-box.log")
+                    self.assertEqual(cp["group:host-vpn"]["programs"], "host-vpn-sing-box,host-vpn-watchdog,host-vpn-status")
 
                 # Staged uninstall removes non-systemd templates and elogind hook
                 r_un = subprocess.run(
@@ -351,8 +351,8 @@ class TestStage3OpsTemplatesAndInstall(unittest.TestCase):
                 for svc in RUNIT_SERVICES:
                     self.assertFalse((dirs["runit"] / svc).exists())
                     self.assertFalse((dirs["runit_sv"] / svc).exists())
-                self.assertFalse((dirs["runit_boot"] / "devinfra-vpn-killswitch.sh").exists())
-                self.assertFalse((dirs["supervisor"] / "devinfra-vpn.conf").exists())
+                self.assertFalse((dirs["runit_boot"] / "host-vpn-killswitch.sh").exists())
+                self.assertFalse((dirs["supervisor"] / "host-vpn.conf").exists())
 
     def test_install_skips_elogind_when_dir_absent_and_rolls_back_locale_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -367,7 +367,7 @@ class TestStage3OpsTemplatesAndInstall(unittest.TestCase):
             locale_bak = dirs["state"] / "locale_sync.orig.json"
             locale_bak.write_text('{"schema_version": 1, "timezone": "UTC"}\n', encoding="utf-8")
             os.chmod(locale_bak, 0o600)
-            old_openrc = dirs["openrc"] / "devinfra-vpn-killswitch"
+            old_openrc = dirs["openrc"] / "host-vpn-killswitch"
             old_openrc.write_text("#!/sbin/openrc-run\n# old-version\n", encoding="utf-8")
             os.chmod(old_openrc, 0o755)
             bad_sb = dirs["lib"] / "sing-box"
@@ -387,7 +387,7 @@ class TestStage3OpsTemplatesAndInstall(unittest.TestCase):
             self.assertIn("old-version", old_openrc.read_text(encoding="utf-8"))
             self.assertFalse(dirs["elogind"].exists())
 
-    def test_uninstall_cleans_nft_devinfra_cp_locale_fallback_and_non_systemd_services(self):
+    def test_uninstall_cleans_nft_hostvpn_cp_locale_fallback_and_non_systemd_services(self):
         for init_b in ("openrc", "runit", "supervisor"):
             with self.subTest(init_backend=init_b), tempfile.TemporaryDirectory() as tmp:
                 stage = Path(tmp)
@@ -426,15 +426,15 @@ class TestStage3OpsTemplatesAndInstall(unittest.TestCase):
                 _make_logger_stub(dirs["mock_bin"], "supervisorctl", log_file)
 
                 # Seed hooks, templates, locale_sync.orig.json, fake vpn-ctl, fake ubuntu_vpn/ctl.py
-                elogind_hook = dirs["elogind"] / "devinfra-vpn-sleep"
+                elogind_hook = dirs["elogind"] / "host-vpn-sleep"
                 _write_exec(elogind_hook, "#!/bin/sh\n")
                 for svc in OPENRC_SERVICES:
                     _write_exec(dirs["openrc"] / svc, "#!/sbin/openrc-run\n")
                 for svc in RUNIT_SERVICES:
                     _write_exec(dirs["runit"] / svc / "run", "#!/bin/sh\n")
                     (dirs["runit_sv"] / svc).symlink_to(dirs["runit"] / svc)
-                _write_exec(dirs["runit_boot"] / "devinfra-vpn-killswitch.sh", "#!/bin/sh\n")
-                (dirs["supervisor"] / "devinfra-vpn.conf").write_text("[group:devinfra-vpn]\n", encoding="utf-8")
+                _write_exec(dirs["runit_boot"] / "host-vpn-killswitch.sh", "#!/bin/sh\n")
+                (dirs["supervisor"] / "host-vpn.conf").write_text("[group:host-vpn]\n", encoding="utf-8")
 
                 locale_bak = dirs["state"] / "locale_sync.orig.json"
                 locale_bak.write_text('{"schema_version": 1, "timezone": "UTC"}\n', encoding="utf-8")
@@ -480,28 +480,28 @@ class TestStage3OpsTemplatesAndInstall(unittest.TestCase):
                 self.assertIn("ctl.py|locale-sync revert", calls)
                 self.assertFalse(locale_bak.exists())
                 # Native nftables table deletion (NEVER flush ruleset!)
-                self.assertIn("nft|delete table inet devinfra_vpn", calls)
+                self.assertIn("nft|delete table inet host_vpn", calls)
                 self.assertNotIn("flush ruleset", calls)
-                # DEVINFRA_CP chain cleanup and NEVER -F OUTPUT
-                self.assertIn("iptables-nft|-w 5 -t filter -F DEVINFRA_CP", calls)
-                self.assertIn("iptables-nft|-w 5 -t filter -X DEVINFRA_CP", calls)
+                # HOSTVPN_CP chain cleanup and NEVER -F OUTPUT
+                self.assertIn("iptables-nft|-w 5 -t filter -F HOSTVPN_CP", calls)
+                self.assertIn("iptables-nft|-w 5 -t filter -X HOSTVPN_CP", calls)
                 self.assertNotIn("-F OUTPUT", calls)
 
                 if init_b == "openrc":
-                    self.assertIn("rc-service|devinfra-sing-box stop", calls)
-                    self.assertIn("rc-update|del devinfra-vpn-killswitch boot", calls)
+                    self.assertIn("rc-service|host-vpn-sing-box stop", calls)
+                    self.assertIn("rc-update|del host-vpn-killswitch boot", calls)
                 elif init_b == "runit":
-                    self.assertIn(f"sv|down {dirs['runit_sv']}/devinfra-sing-box", calls)
+                    self.assertIn(f"sv|down {dirs['runit_sv']}/host-vpn-sing-box", calls)
                 elif init_b == "supervisor":
-                    self.assertIn("supervisorctl|stop devinfra-vpn:", calls)
+                    self.assertIn("supervisorctl|stop host-vpn:", calls)
                     self.assertIn("supervisorctl|reread", calls)
                     self.assertIn("supervisorctl|update", calls)
 
                 # All templates removed
                 self.assertFalse(elogind_hook.exists())
                 self.assertFalse(dirs["lib"].exists())
-                self.assertFalse((dirs["supervisor"] / "devinfra-vpn.conf").exists())
-                self.assertFalse((dirs["runit_boot"] / "devinfra-vpn-killswitch.sh").exists())
+                self.assertFalse((dirs["supervisor"] / "host-vpn.conf").exists())
+                self.assertFalse((dirs["runit_boot"] / "host-vpn-killswitch.sh").exists())
 
     def test_uninstall_fails_closed_when_teardown_fails(self):
         with tempfile.TemporaryDirectory() as tmp:

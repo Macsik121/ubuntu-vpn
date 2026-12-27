@@ -234,15 +234,15 @@ class TestWave4LifecycleAndBenchmark(unittest.TestCase):
                 }
             )
 
-            nm_hook = str(ROOT / "hooks" / "90-devinfra-vpn")
-            sleep_hook = str(ROOT / "hooks" / "devinfra-vpn-sleep")
+            nm_hook = str(ROOT / "hooks" / "90-host-vpn")
+            sleep_hook = str(ROOT / "hooks" / "host-vpn-sleep")
 
             # 1. Ignoring lo and sing-tun
             r_lo = subprocess.run(["bash", nm_hook, "lo", "up"], env=env, capture_output=True, text=True)
             self.assertEqual(r_lo.returncode, 0)
             self.assertFalse(ipt_log.exists())
 
-            # 2. New Docker bridge 'br-99887766 up' re-arms DEVINFRA_FWD + rp_filter=2 on bridge/default/all/sing-tun
+            # 2. New Docker bridge 'br-99887766 up' re-arms HOSTVPN_FWD + rp_filter=2 on bridge/default/all/sing-tun
             #    while preserving state='UP' and selected_node='Pinned-DE-01'!
             r_br = subprocess.run(["bash", nm_hook, "br-99887766", "up"], env=env, capture_output=True, text=True)
             self.assertEqual(r_br.returncode, 0, r_br.stderr + r_br.stdout)
@@ -263,7 +263,7 @@ class TestWave4LifecycleAndBenchmark(unittest.TestCase):
 
             r_post = subprocess.run(["bash", sleep_hook, "post"], env=env, capture_output=True, text=True)
             self.assertEqual(r_post.returncode, 0, r_post.stderr + r_post.stdout)
-            self.assertTrue(ipt_log.exists(), "Expected sleep 'post' hook to re-arm DEVINFRA_* rules via vpn-ctl restart")
+            self.assertTrue(ipt_log.exists(), "Expected sleep 'post' hook to re-arm HOSTVPN_* rules via vpn-ctl restart")
             self.assertEqual((state_dir / "selected_node").read_text(encoding="utf-8").strip(), "Pinned-DE-01")
 
             # 4. In DIRECT mode, both hooks are strict no-ops

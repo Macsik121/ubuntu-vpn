@@ -1,11 +1,11 @@
 """
 Inter-process synchronization (`fcntl.flock`) and batch bootstrap-allow windowing.
 
-- `ctl.lock`     (/run/devinfra-vpn/ctl.lock): exclusive lock for mutating control-plane
+- `ctl.lock`     (/run/host-vpn/ctl.lock): exclusive lock for mutating control-plane
                  operations (`update`, `select`, `init`, `strict`, `direct`, `fallback`, `proxy`).
                  Supports safe ancestor->child re-entrancy via `VPN_CTL_LOCK_OWNER` so direct
                  subprocesses (`vpn-ctl` -> `ubuntu_vpn`) never deadlock against their parent.
-- `metrics.lock` (/run/devinfra-vpn/metrics.lock): short exclusive lock combined with an
+- `metrics.lock` (/run/host-vpn/metrics.lock): short exclusive lock combined with an
                  in-process `RLock` for atomic read-modify-write on `nodes.metrics.json`,
                  `sources.state.json`, and `ip_reputation_cache.json`.
 """
@@ -32,16 +32,20 @@ class LockTimeoutError(RuntimeError):
     """Raised when an inter-process flock cannot be acquired within the deadline."""
 
 
+class UnsafeLockDirError(PermissionError):
+    """Raised when a lock directory violates symlink/type/owner safety checks."""
+
+
 def _ensure_safe_dir(path: str, mode: int = 0o700, *, check_owner: bool = False) -> None:
     if os.path.lexists(path):
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode):
-            raise PermissionError(f"Refusing symlink lock directory: {path}")
+            raise UnsafeLockDirError(f"Refusing symlink lock directory: {path}")
         if not stat.S_ISDIR(st.st_mode):
-            raise PermissionError(f"Lock path is not a directory: {path}")
+            raise UnsafeLockDirError(f"Lock path is not a directory: {path}")
         if check_owner:
             if st.st_uid != os.geteuid():
-                raise PermissionError(f"Lock directory {path} owned by UID {st.st_uid}, expected {os.geteuid()}")
+                raise UnsafeLockDirError(f"Lock directory {path} owned by UID {st.st_uid}, expected {os.geteuid()}")
             cur_mode = stat.S_IMODE(st.st_mode)
             if (cur_mode & 0o077) != 0:
                 os.chmod(path, mode)
@@ -49,22 +53,22 @@ def _ensure_safe_dir(path: str, mode: int = 0o700, *, check_owner: bool = False)
         os.makedirs(path, mode=mode, exist_ok=True)
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise PermissionError(f"Unsafe lock directory created: {path}")
+            raise UnsafeLockDirError(f"Unsafe lock directory created: {path}")
         if check_owner:
             os.chmod(path, mode)
 
 
 def _resolve_lock_dir(run_dir: Optional[str] = None) -> str:
-    candidate = (run_dir or os.environ.get("HOST_VPN_RUN_DIR") or "/run/devinfra-vpn").strip()
+    candidate = (run_dir or os.environ.get("HOST_VPN_RUN_DIR") or "/run/host-vpn").strip()
     try:
         _ensure_safe_dir(candidate, mode=0o750, check_owner=False)
         if os.access(candidate, os.W_OK | os.X_OK):
             return candidate
-    except PermissionError:
+    except UnsafeLockDirError:
         raise
     except OSError:
         pass
-    fallback = os.path.join(tempfile.gettempdir(), f"devinfra-vpn-locks-{os.geteuid()}")
+    fallback = os.path.join(tempfile.gettempdir(), f"host-vpn-locks-{os.geteuid()}")
     _ensure_safe_dir(fallback, mode=0o700, check_owner=True)
     return fallback
 
@@ -237,7 +241,7 @@ def bootstrap_hosts_window(
     """
     Open a single batched `bootstrap-allow` window across all unique subscription hosts
     BEFORE parallel workers start, and revoke ONCE in `finally` after all workers finish.
-    Eliminates per-worker `iptables -F DEVINFRA_BS` race conditions.
+    Eliminates per-worker `iptables -F HOSTVPN_BS` race conditions.
     """
     unique_hosts = normalize_bootstrap_hosts(hosts)
     if not unique_hosts:

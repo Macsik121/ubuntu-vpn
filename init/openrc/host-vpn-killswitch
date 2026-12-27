@@ -1,7 +1,7 @@
 #!/sbin/openrc-run
 
-name="devinfra-vpn-killswitch"
-description="devinfra-vpn — Host-Safe Boot Kill-Switch (0ms boot leak window)"
+name="host-vpn-killswitch"
+description="host-vpn — Host-Safe Boot Kill-Switch (0ms boot leak window)"
 
 depend() {
     before net firewall
@@ -9,7 +9,7 @@ depend() {
 }
 
 start() {
-    ebegin "Arming devinfra-vpn kill-switch"
+    ebegin "Arming host-vpn kill-switch"
     /usr/local/bin/vpn-ctl init
     eend $?
 }
@@ -17,6 +17,6 @@ start() {
 stop() {
     # Fail-closed parity with systemd: keep firewall rules armed on stop.
     # Direct ISP bypass is allowed only via explicit 'vpn-ctl direct'.
-    ewarn "devinfra-vpn-killswitch: leaving firewall rules armed on stop (fail-closed)"
+    ewarn "host-vpn-killswitch: leaving firewall rules armed on stop (fail-closed)"
     return 0
 }

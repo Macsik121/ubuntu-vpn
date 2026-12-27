@@ -2,10 +2,10 @@
 # ==============================================================================
 # host-vpn — L7 Tunnel Watchdog & Auto-Failover Daemon (D2, D3, D4, OPS-06/07/15)
 #
-# - Verifies host-safe firewall invariants (DEVINFRA_OUT, DEVINFRA_OUT6, IMDS
-#   REJECT ordering, DNS_NAT, DEVINFRA_FWD/FWD6, fwmark 0xff) BEFORE any L7 probe.
+# - Verifies host-safe firewall invariants (HOSTVPN_OUT, HOSTVPN_OUT6, IMDS
+#   REJECT ordering, DNS_NAT, HOSTVPN_FWD/FWD6, fwmark 0xff) BEFORE any L7 probe.
 # - Actively reaps expired/skewed/dead 3-field bootstrap.lock (PID ts ttl) and
-#   DEVINFRA_BS rules.
+#   HOSTVPN_BS rules.
 # - Blocks direct curl probes whenever ks_ok=0 or fallback tunnel is unrouted.
 # - Publishes non-secret read-only status-snapshot.json (0640 root:vpnstatus).
 # - Strictly enforces HTTP 204 HTTPS-only probes with SIGTERM cleanup trap.
@@ -21,10 +21,10 @@ HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-$SCRIPT_DIR}"
 source "${HOST_VPN_LIB_DIR}/adapters.sh"
 
 sanitize_proxy_env
-load_host_vpn_env "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn/vpn.env}" || true
+load_host_vpn_env "${HOST_VPN_ENV_FILE:-/etc/host-vpn/vpn.env}" || true
 
-RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"
 VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 [[ -x "$VPN_CTL_BIN" ]] || VPN_CTL_BIN="${HOST_VPN_LIB_DIR}/vpn-ctl.sh"
 
@@ -40,14 +40,14 @@ NOTIFY_COOLDOWN="${VPN_NOTIFY_COOLDOWN:-600}"
 AUTO_FAILOVER="${VPN_AUTO_FAILOVER:-0}"
 BYPASS_HELPER="${HOST_VPN_LIB_DIR}/vpn-emergency-bypass.sh"
 
-OUT_CHAIN="DEVINFRA_OUT"
-OUT6_CHAIN="DEVINFRA_OUT6"
-BS_CHAIN="DEVINFRA_BS"
-CP_CHAIN="DEVINFRA_CP"
-FWD_CHAIN="DEVINFRA_FWD"
-FWD6_CHAIN="DEVINFRA_FWD6"
-DNS_NAT_CHAIN="DEVINFRA_DNS_NAT"
-NFT_TABLE="devinfra_vpn"
+OUT_CHAIN="HOSTVPN_OUT"
+OUT6_CHAIN="HOSTVPN_OUT6"
+BS_CHAIN="HOSTVPN_BS"
+CP_CHAIN="HOSTVPN_CP"
+FWD_CHAIN="HOSTVPN_FWD"
+FWD6_CHAIN="HOSTVPN_FWD6"
+DNS_NAT_CHAIN="HOSTVPN_DNS_NAT"
+NFT_TABLE="host_vpn"
 FWMARK="0xff"
 CAPTIVE_PORTAL_MAX_TTL=600
 FW_MODE=""
@@ -754,7 +754,7 @@ verify_strict_firewall() {
         fi
     done
 
-    # 4. IPv4 filter FORWARD (fail-closed DEVINFRA_FWD when DOCKER_MODE != off)
+    # 4. IPv4 filter FORWARD (fail-closed HOSTVPN_FWD when DOCKER_MODE != off)
     if [[ "${DOCKER_MODE,,}" != "off" ]]; then
         if ! _first_rule_is_unconditional_jump "$IPT4" filter FORWARD "$FWD_CHAIN"; then
             KS_ERROR_REASON="${FWD_CHAIN} is not unconditional rule #1 in IPv4 FORWARD"

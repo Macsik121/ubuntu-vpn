@@ -25,12 +25,18 @@ SING_BOX_BIN_SHA256_AMD64="89126dde6342a6847254ae6062d3fcc5f509f89c10d35ab08da3c
 # While empty, existing arm64 binaries fail closed and must be extracted from the verified tarball.
 SING_BOX_BIN_SHA256_ARM64=""
 
-ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}"
-LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+ETC_DIR="${HOST_VPN_ETC_DIR:-/etc/host-vpn}"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}"
 BIN_DIR="${HOST_VPN_BIN_DIR:-/usr/local/bin}"
-STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
-RUN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/devinfra-vpn}"
+STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"
+RUN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+LOG_DIR="${HOST_VPN_LOG_DIR:-/var/log/host-vpn}"
+# === BEGIN LEGACY DEVINFRA MIGRATION (D7 / Red Line #7) ===
+LEGACY_ETC_DIR="${HOST_VPN_LEGACY_ETC_DIR:-/etc/devinfra-vpn}"
+LEGACY_STATE_DIR="${HOST_VPN_LEGACY_STATE_DIR:-/var/lib/devinfra-vpn}"
+LEGACY_LIB_DIR="${HOST_VPN_LEGACY_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+LEGACY_RUN_DIR="${HOST_VPN_LEGACY_RUN_DIR:-/run/devinfra-vpn}"
+# === END LEGACY DEVINFRA MIGRATION ===
 SYSTEMD_DIR="${HOST_VPN_SYSTEMD_DIR:-/etc/systemd/system}"
 OPENRC_DIR="${HOST_VPN_OPENRC_DIR:-/etc/init.d}"
 RUNIT_DIR="${HOST_VPN_RUNIT_DIR:-/etc/sv}"
@@ -51,26 +57,26 @@ else
 fi
 
 SYSTEMD_UNITS=(
-    devinfra-vpn.target
-    devinfra-vpn-killswitch.service
-    devinfra-vpn-killswitch-failclosed.service
-    devinfra-sing-box.service
-    devinfra-vpn-updater.service
-    devinfra-vpn-updater.timer
-    devinfra-vpn-watchdog.service
-    devinfra-vpn-status.service
+    host-vpn.target
+    host-vpn-killswitch.service
+    host-vpn-killswitch-failclosed.service
+    host-vpn-sing-box.service
+    host-vpn-updater.service
+    host-vpn-updater.timer
+    host-vpn-watchdog.service
+    host-vpn-status.service
 )
 OPENRC_SERVICES=(
-    devinfra-vpn-killswitch
-    devinfra-sing-box
-    devinfra-vpn-watchdog
-    devinfra-vpn-status
-    devinfra-vpn
+    host-vpn-killswitch
+    host-vpn-sing-box
+    host-vpn-watchdog
+    host-vpn-status
+    host-vpn
 )
 RUNIT_SERVICES=(
-    devinfra-sing-box
-    devinfra-vpn-watchdog
-    devinfra-vpn-status
+    host-vpn-sing-box
+    host-vpn-watchdog
+    host-vpn-status
 )
 
 DRY_RUN=0
@@ -110,6 +116,7 @@ done
 
 # Validate path overrides contain no newlines or control characters (safe templating)
 for _p in "$ETC_DIR" "$LIB_DIR" "$BIN_DIR" "$STATE_DIR" "$RUN_DIR" "$LOG_DIR" \
+    "$LEGACY_ETC_DIR" "$LEGACY_STATE_DIR" "$LEGACY_LIB_DIR" "$LEGACY_RUN_DIR" \
     "$SYSTEMD_DIR" "$OPENRC_DIR" "$RUNIT_DIR" "$RUNIT_SV_DIR" "$RUNIT_BOOT_DIR" \
     "$SUPERVISOR_DIR" "$POLKIT_DIR" "$NM_HOOK_DIR" "$SLEEP_HOOK_DIR" "$ELOGIND_HOOK_DIR"; do
     if [[ "$_p" != /* || "$_p" == "/" || "$_p" == *$'\n'* || "$_p" == *$'\r'* ]]; then
@@ -127,7 +134,7 @@ echo "=================================================================="
 
 # 1. Preflight checks
 ALLOW_STAGE_NONROOT=0
-if [[ "${VPN_INSTALL_ALLOW_NONROOT:-0}" == "1" && "$LIB_DIR" != "/usr/local/lib/devinfra-vpn" && "$ETC_DIR" != "/etc/devinfra-vpn" ]]; then
+if [[ "${VPN_INSTALL_ALLOW_NONROOT:-0}" == "1" && "$LIB_DIR" != "/usr/local/lib/host-vpn" && "$ETC_DIR" != "/etc/host-vpn" ]]; then
     ALLOW_STAGE_NONROOT=1
 fi
 if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 && "$ALLOW_STAGE_NONROOT" -ne 1 ]]; then
@@ -235,12 +242,12 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  - scripts, adapters & ubuntu_vpn package -> ${LIB_DIR}/ + symlink ${BIN_DIR}/vpn-ctl"
     echo "  - config template    -> ${ETC_DIR}/vpn.env (0600 root:root)"
     echo "  - log isolation      -> ${LOG_DIR}/sing-box.log (0640 root:vpnstatus, no systemd-journal)"
-    echo "  - Polkit policy      -> ${POLKIT_DIR}/io.devinfra.vpn.policy (templated exec.path)"
+    echo "  - Polkit policy      -> ${POLKIT_DIR}/io.hostvpn.vpn.policy (templated exec.path)"
     case "$INIT_BACKEND" in
-        systemd)    echo "  - systemd units      -> ${SYSTEMD_DIR}/devinfra-vpn* (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
-        openrc)     echo "  - OpenRC services    -> ${OPENRC_DIR}/devinfra-* (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
-        runit)      echo "  - runit services     -> ${RUNIT_DIR}/devinfra-* + ${RUNIT_BOOT_DIR}/devinfra-vpn-killswitch.sh (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
-        supervisor) echo "  - supervisor config  -> ${SUPERVISOR_DIR}/devinfra-vpn.conf (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
+        systemd)    echo "  - systemd units      -> ${SYSTEMD_DIR}/host-vpn* (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
+        openrc)     echo "  - OpenRC services    -> ${OPENRC_DIR}/host-vpn-* (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
+        runit)      echo "  - runit services     -> ${RUNIT_DIR}/host-vpn-* + ${RUNIT_BOOT_DIR}/host-vpn-killswitch.sh (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
+        supervisor) echo "  - supervisor config  -> ${SUPERVISOR_DIR}/host-vpn.conf (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
         *)          echo "  - init templates     -> none (init=${INIT_BACKEND}, fw=${FW_BACKEND})" ;;
     esac
     echo "  - roaming/sleep hooks-> ${NM_HOOK_DIR} & ${SLEEP_HOOK_DIR}$([[ -d "$ELOGIND_HOOK_DIR" ]] && printf ' & %s' "$ELOGIND_HOOK_DIR")"
@@ -315,6 +322,163 @@ if [[ "$(id -u)" -eq 0 ]]; then
     chown root:vpnstatus "$SINGBOX_LOG"
 fi
 chmod 0640 "$SINGBOX_LOG"
+
+# === BEGIN LEGACY DEVINFRA MIGRATION (D7 / Red Line #7) ===
+# 3a. Zero-config legacy devinfra -> host-vpn migration (fail closed on symlinks, never overwrite existing files)
+for _leg_check in \
+    "$LEGACY_ETC_DIR" \
+    "${LEGACY_ETC_DIR}/vpn.env" \
+    "${LEGACY_ETC_DIR}/subscriptions.conf" \
+    "${LEGACY_ETC_DIR}/config.json" \
+    "$LEGACY_STATE_DIR"; do
+    if [[ -L "$_leg_check" ]]; then
+        echo "[install] ERROR: Refusing legacy migration symlink at ${_leg_check}." >&2
+        exit 1
+    fi
+done
+if [[ -d "$LEGACY_STATE_DIR" ]]; then
+    _leg_sym="$(find "$LEGACY_STATE_DIR" -mindepth 1 -maxdepth 1 -type l -print -quit 2>/dev/null || true)"
+    if [[ -n "$_leg_sym" ]]; then
+        echo "[install] ERROR: Refusing symlink inside legacy state directory: ${_leg_sym}." >&2
+        exit 1
+    fi
+fi
+
+_legacy_copy_atomic() {
+    local src="$1"
+    local dst="$2"
+    local mode_oct="$3"
+    local rewrite_state_from="${4:-}"
+    local rewrite_state_to="${5:-}"
+    local require_root_safe="${6:-0}"
+    if [[ -L "$src" ]]; then
+        echo "[install] ERROR: Refusing legacy symlink at ${src}." >&2
+        exit 1
+    fi
+    if [[ ! -f "$src" || -e "$dst" || -L "$dst" ]]; then
+        return 0
+    fi
+    python3 -E -s - "$src" "$dst" "$mode_oct" "$rewrite_state_from" "$rewrite_state_to" "$require_root_safe" <<'PY'
+import json
+import os
+import stat
+import sys
+import tempfile
+
+src, dst, mode_str, old_state, new_state, req_root_safe = sys.argv[1:7]
+mode = int(mode_str, 8)
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+o_cloexec = getattr(os, "O_CLOEXEC", 0)
+o_nonblock = getattr(os, "O_NONBLOCK", 0)
+
+in_fd = os.open(src, os.O_RDONLY | o_nofollow | o_cloexec | o_nonblock)
+try:
+    st = os.fstat(in_fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"[install] ERROR: Legacy source is not a regular file: {src}")
+    if req_root_safe == "1" and os.geteuid() == 0:
+        if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            raise SystemExit(
+                f"[install] ERROR: Refusing legacy config not owned by root or writable by group/other: {src}"
+            )
+    chunks = []
+    while True:
+        buf = os.read(in_fd, 65536)
+        if not buf:
+            break
+        chunks.append(buf)
+    data = b"".join(chunks)
+finally:
+    os.close(in_fd)
+
+if old_state and new_state:
+    text = data.decode("utf-8")
+    new_prefix = new_state.rstrip("/")
+    new_val = json.dumps(f"{new_prefix}/cache.db")[1:-1]
+    for prefix in dict.fromkeys((old_state.rstrip("/"), "/var/lib/devinfra-vpn")):
+        if prefix and prefix != new_prefix:
+            old_val = json.dumps(f"{prefix}/cache.db")[1:-1]
+            text = text.replace(old_val, new_val)
+    data = text.encode("utf-8")
+
+dst_dir = os.path.dirname(dst)
+tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(dst)}.tmp.", dir=dst_dir)
+try:
+    os.fchmod(tmp_fd, mode)
+    if os.geteuid() == 0:
+        os.fchown(tmp_fd, 0, 0)
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        written += os.write(tmp_fd, view[written:])
+    os.fsync(tmp_fd)
+    os.close(tmp_fd)
+    tmp_fd = -1
+    if os.path.lexists(dst):
+        os.unlink(tmp_path)
+        sys.exit(0)
+    os.replace(tmp_path, dst)
+except BaseException:
+    if tmp_fd >= 0:
+        os.close(tmp_fd)
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+PY
+}
+
+# Migrate legacy config files (0600, never overwrite existing destination)
+if [[ -d "$LEGACY_ETC_DIR" && "$LEGACY_ETC_DIR" != "$ETC_DIR" ]]; then
+    for _leg_cfg in vpn.env subscriptions.conf config.json; do
+        _lsrc="${LEGACY_ETC_DIR}/${_leg_cfg}"
+        _ldst="${ETC_DIR}/${_leg_cfg}"
+        if [[ -f "$_lsrc" && ! -e "$_ldst" && ! -L "$_ldst" ]]; then
+            _legacy_copy_atomic "$_lsrc" "$_ldst" 0600 "" "" 1
+            echo "[install] Migrated legacy ${_lsrc} -> ${_ldst} (0600)."
+        fi
+    done
+fi
+
+# Migrate legacy state files (0600 secrets/state, 0644 non-secret caches)
+if [[ -d "$LEGACY_STATE_DIR" && "$LEGACY_STATE_DIR" != "$STATE_DIR" ]]; then
+    for _leg_sf in \
+        hwid selected_node nodes.catalog.json config.active.json \
+        config.last-good.json sources.state.json sources.cache.json \
+        nodes.uris.txt locale_sync.orig.json; do
+        _lsrc="${LEGACY_STATE_DIR}/${_leg_sf}"
+        _ldst="${STATE_DIR}/${_leg_sf}"
+        if [[ -L "$_lsrc" ]]; then
+            echo "[install] ERROR: Refusing legacy symlink at ${_lsrc}." >&2
+            exit 1
+        fi
+        if [[ -f "$_lsrc" && ! -e "$_ldst" && ! -L "$_ldst" ]]; then
+            if [[ "$_leg_sf" == "config.active.json" || "$_leg_sf" == "config.last-good.json" ]]; then
+                _legacy_copy_atomic "$_lsrc" "$_ldst" 0600 "$LEGACY_STATE_DIR" "$STATE_DIR"
+            else
+                _legacy_copy_atomic "$_lsrc" "$_ldst" 0600
+            fi
+            echo "[install] Migrated legacy ${_lsrc} -> ${_ldst} (0600)."
+        fi
+    done
+    for _leg_cf in nodes.metrics.json ip_reputation_cache.json; do
+        _lsrc="${LEGACY_STATE_DIR}/${_leg_cf}"
+        _ldst="${STATE_DIR}/${_leg_cf}"
+        if [[ -L "$_lsrc" ]]; then
+            echo "[install] ERROR: Refusing legacy symlink at ${_lsrc}." >&2
+            exit 1
+        fi
+        if [[ -f "$_lsrc" && ! -e "$_ldst" && ! -L "$_ldst" ]]; then
+            _legacy_copy_atomic "$_lsrc" "$_ldst" 0644
+            echo "[install] Migrated legacy ${_lsrc} -> ${_ldst} (0644)."
+        fi
+    done
+fi
+# NOTE: Legacy service stop/disable, file retirement, and devinfra_vpn/DEVINFRA_* teardown are
+# deferred to Step 10b (after Step 4, Step 9 validation, and Step 10 install succeed) so a failed
+# upgrade never leaves the host fail-open without its legacy kill-switch.
+# === END LEGACY DEVINFRA MIGRATION ===
 
 # 3b. Unified EXIT cleanup & full upgrade backup/rollback (OPS-09)
 SINGBOX_TMPDIR=""
@@ -393,7 +557,7 @@ cleanup_or_rollback_upgrade() {
 trap cleanup_or_rollback_upgrade EXIT
 
 _NEED_BACKUP=0
-if [[ -f "${LIB_DIR}/vpn-ctl.sh" || -f "${LIB_DIR}/sing-box" || -f "${STATE_DIR}/config.active.json" || -f "${ETC_DIR}/vpn.env" || -f "${POLKIT_DIR}/io.devinfra.vpn.policy" ]]; then
+if [[ -f "${LIB_DIR}/vpn-ctl.sh" || -f "${LIB_DIR}/sing-box" || -f "${STATE_DIR}/config.active.json" || -f "${ETC_DIR}/vpn.env" || -f "${POLKIT_DIR}/io.hostvpn.vpn.policy" ]]; then
     _NEED_BACKUP=1
 fi
 for _u in "${SYSTEMD_UNITS[@]}"; do
@@ -405,9 +569,9 @@ done
 for _svc in "${RUNIT_SERVICES[@]}"; do
     [[ -e "${RUNIT_DIR}/${_svc}/run" || -e "${RUNIT_SV_DIR}/${_svc}" || -L "${RUNIT_SV_DIR}/${_svc}" ]] && _NEED_BACKUP=1
 done
-[[ -e "${RUNIT_BOOT_DIR}/devinfra-vpn-killswitch.sh" ]] && _NEED_BACKUP=1
-[[ -e "${SUPERVISOR_DIR}/devinfra-vpn.conf" ]] && _NEED_BACKUP=1
-[[ -e "${ELOGIND_HOOK_DIR}/devinfra-vpn-sleep" ]] && _NEED_BACKUP=1
+[[ -e "${RUNIT_BOOT_DIR}/host-vpn-killswitch.sh" ]] && _NEED_BACKUP=1
+[[ -e "${SUPERVISOR_DIR}/host-vpn.conf" ]] && _NEED_BACKUP=1
+[[ -e "${ELOGIND_HOOK_DIR}/host-vpn-sleep" ]] && _NEED_BACKUP=1
 
 if [[ "$_NEED_BACKUP" -eq 1 ]]; then
     UPGRADE_BACKUP_DIR="$(mktemp -d "${STATE_DIR}/.upgrade-backup.XXXXXX")"
@@ -428,10 +592,10 @@ if [[ "$_NEED_BACKUP" -eq 1 ]]; then
     for _bf in "${BIN_BACKUP_FILES[@]}"; do
         _backup_one_file "${BIN_DIR}/${_bf}" "bin/${_bf}"
     done
-    _backup_one_file "${POLKIT_DIR}/io.devinfra.vpn.policy" "polkit/io.devinfra.vpn.policy"
-    _backup_one_file "${NM_HOOK_DIR}/90-devinfra-vpn" "hooks/90-devinfra-vpn"
-    _backup_one_file "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep" "hooks/devinfra-vpn-sleep"
-    _backup_one_file "${ELOGIND_HOOK_DIR}/devinfra-vpn-sleep" "hooks/elogind-devinfra-vpn-sleep"
+    _backup_one_file "${POLKIT_DIR}/io.hostvpn.vpn.policy" "polkit/io.hostvpn.vpn.policy"
+    _backup_one_file "${NM_HOOK_DIR}/90-host-vpn" "hooks/90-host-vpn"
+    _backup_one_file "${SLEEP_HOOK_DIR}/host-vpn-sleep" "hooks/host-vpn-sleep"
+    _backup_one_file "${ELOGIND_HOOK_DIR}/host-vpn-sleep" "hooks/elogind-host-vpn-sleep"
     for _u in "${SYSTEMD_UNITS[@]}"; do
         _backup_one_file "${SYSTEMD_DIR}/${_u}" "systemd/${_u}"
     done
@@ -442,8 +606,8 @@ if [[ "$_NEED_BACKUP" -eq 1 ]]; then
         _backup_one_file "${RUNIT_DIR}/${_svc}/run" "runit/${_svc}/run"
         _backup_one_file "${RUNIT_SV_DIR}/${_svc}" "runit-sv/${_svc}"
     done
-    _backup_one_file "${RUNIT_BOOT_DIR}/devinfra-vpn-killswitch.sh" "runit-boot/devinfra-vpn-killswitch.sh"
-    _backup_one_file "${SUPERVISOR_DIR}/devinfra-vpn.conf" "supervisor/devinfra-vpn.conf"
+    _backup_one_file "${RUNIT_BOOT_DIR}/host-vpn-killswitch.sh" "runit-boot/host-vpn-killswitch.sh"
+    _backup_one_file "${SUPERVISOR_DIR}/host-vpn.conf" "supervisor/host-vpn.conf"
 fi
 
 # Helper: atomic XML/path-templated file installation via Python literal replacement (no sed injection)
@@ -467,12 +631,12 @@ with open(src, "r", encoding="utf-8") as f:
     text = f.read()
 
 replacements = [
-    ("/usr/local/lib/devinfra-vpn", lib_dir),
+    ("/usr/local/lib/host-vpn", lib_dir),
     ("/usr/local/bin", bin_dir),
-    ("/etc/devinfra-vpn", etc_dir),
-    ("/var/lib/devinfra-vpn", state_dir),
-    ("/run/devinfra-vpn", run_dir),
-    ("/var/log/devinfra-vpn", log_dir),
+    ("/etc/host-vpn", etc_dir),
+    ("/var/lib/host-vpn", state_dir),
+    ("/run/host-vpn", run_dir),
+    ("/var/log/host-vpn", log_dir),
 ]
 for old, new in replacements:
     rep = xml_escape_fn(new, {'"': "&quot;", "'": "&apos;"}) if do_xml == "1" else new
@@ -661,19 +825,19 @@ fi
 # 7. Install Polkit policy with atomically templated exec.path (V3-NEW-23)
 if [[ -d "$(dirname "$POLKIT_DIR")" ]]; then
     install -d -m 0755 "$POLKIT_DIR"
-    install_templated_file "${SCRIPT_DIR}/polkit/io.devinfra.vpn.policy" "${POLKIT_DIR}/io.devinfra.vpn.policy" 0644 1
+    install_templated_file "${SCRIPT_DIR}/polkit/io.hostvpn.vpn.policy" "${POLKIT_DIR}/io.hostvpn.vpn.policy" 0644 1
 fi
 
 # 8. Install roaming & sleep hooks
 if [[ -d "$NM_HOOK_DIR" ]]; then
-    install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/hooks/90-devinfra-vpn" "${NM_HOOK_DIR}/90-devinfra-vpn"
+    install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/hooks/90-host-vpn" "${NM_HOOK_DIR}/90-host-vpn"
 fi
 if [[ -d "$(dirname "$SLEEP_HOOK_DIR")" ]]; then
     install -d -m 0755 "$SLEEP_HOOK_DIR"
-    install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/hooks/devinfra-vpn-sleep" "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep"
+    install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/hooks/host-vpn-sleep" "${SLEEP_HOOK_DIR}/host-vpn-sleep"
 fi
 if [[ -d "$ELOGIND_HOOK_DIR" ]]; then
-    install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/hooks/devinfra-vpn-sleep" "${ELOGIND_HOOK_DIR}/devinfra-vpn-sleep"
+    install -m 0755 "${OWNER_ARGS[@]}" "${SCRIPT_DIR}/hooks/host-vpn-sleep" "${ELOGIND_HOOK_DIR}/host-vpn-sleep"
 fi
 
 # 9. Post-upgrade validation gate (`vpn-ctl sync-config` / `init` + `sing-box check -c`) before committing upgrade
@@ -713,8 +877,8 @@ case "$INIT_BACKEND" in
             done
             systemctl daemon-reload
             if [[ "$NO_ENABLE" -eq 0 ]]; then
-                systemctl enable devinfra-vpn.target devinfra-vpn-killswitch.service devinfra-vpn-updater.timer
-                echo "[install] Enabled systemd autostart (devinfra-vpn.target + Before=network-pre.target kill-switch)."
+                systemctl enable host-vpn.target host-vpn-killswitch.service host-vpn-updater.timer
+                echo "[install] Enabled systemd autostart (host-vpn.target + Before=network-pre.target kill-switch)."
             fi
         fi
         ;;
@@ -724,12 +888,12 @@ case "$INIT_BACKEND" in
                 install_templated_file "${SCRIPT_DIR}/init/openrc/${svc}" "${OPENRC_DIR}/${svc}" 0755 0
             done
             if [[ "$NO_ENABLE" -eq 0 && "$(id -u)" -eq 0 ]] && command -v rc-update >/dev/null 2>&1; then
-                rc-update add devinfra-vpn-killswitch boot || true
-                rc-update add devinfra-sing-box default || true
-                rc-update add devinfra-vpn-watchdog default || true
-                rc-update add devinfra-vpn-status default || true
-                rc-update add devinfra-vpn default || true
-                echo "[install] Enabled OpenRC autostart (devinfra-vpn-killswitch in boot; VPN stack in default)."
+                rc-update add host-vpn-killswitch boot || true
+                rc-update add host-vpn-sing-box default || true
+                rc-update add host-vpn-watchdog default || true
+                rc-update add host-vpn-status default || true
+                rc-update add host-vpn default || true
+                echo "[install] Enabled OpenRC autostart (host-vpn-killswitch in boot; VPN stack in default)."
             fi
         fi
         ;;
@@ -741,7 +905,7 @@ case "$INIT_BACKEND" in
             done
         fi
         if [[ -d "$RUNIT_BOOT_DIR" ]]; then
-            install_templated_file "${SCRIPT_DIR}/init/runit/devinfra-vpn-killswitch.sh" "${RUNIT_BOOT_DIR}/devinfra-vpn-killswitch.sh" 0755 0
+            install_templated_file "${SCRIPT_DIR}/init/runit/host-vpn-killswitch.sh" "${RUNIT_BOOT_DIR}/host-vpn-killswitch.sh" 0755 0
         fi
         if [[ "$NO_ENABLE" -eq 0 && -d "$RUNIT_DIR" && -d "$RUNIT_SV_DIR" ]]; then
             for svc in "${RUNIT_SERVICES[@]}"; do
@@ -752,11 +916,11 @@ case "$INIT_BACKEND" in
         ;;
     supervisor)
         if [[ -d "$SUPERVISOR_DIR" ]]; then
-            install_templated_file "${SCRIPT_DIR}/init/supervisor/devinfra-vpn.conf" "${SUPERVISOR_DIR}/devinfra-vpn.conf" 0644 0
+            install_templated_file "${SCRIPT_DIR}/init/supervisor/host-vpn.conf" "${SUPERVISOR_DIR}/host-vpn.conf" 0644 0
             if [[ "$NO_ENABLE" -eq 0 && "$(id -u)" -eq 0 ]] && command -v supervisorctl >/dev/null 2>&1; then
                 supervisorctl reread || true
                 supervisorctl update || true
-                echo "[install] Reloaded Supervisor configuration (devinfra-vpn group)."
+                echo "[install] Reloaded Supervisor configuration (host-vpn group)."
             fi
         fi
         ;;
@@ -764,6 +928,167 @@ case "$INIT_BACKEND" in
         echo "[install] Staging/no-init mode (${INIT_BACKEND}); init templates left in ${SCRIPT_DIR}/systemd/ and ${SCRIPT_DIR}/init/."
         ;;
 esac
+
+# === BEGIN LEGACY DEVINFRA MIGRATION (D7 / Red Line #7) ===
+# 10b. Retire legacy services, hooks/Polkit/units, and devinfra_vpn/DEVINFRA_* firewall rules
+# only AFTER Step 4, Step 9 validation, and Step 10 template installation succeed.
+if [[ "$ALLOW_STAGE_NONROOT" -ne 1 ]]; then
+    if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl stop \
+            devinfra-vpn.target \
+            devinfra-sing-box.service \
+            devinfra-vpn-watchdog.service \
+            devinfra-vpn-status.service \
+            devinfra-vpn-updater.timer \
+            devinfra-vpn-updater.service \
+            devinfra-vpn-killswitch.service \
+            devinfra-vpn-killswitch-failclosed.service 2>/dev/null || true
+        systemctl disable \
+            devinfra-vpn.target \
+            devinfra-vpn-killswitch.service \
+            devinfra-sing-box.service \
+            devinfra-vpn-watchdog.service \
+            devinfra-vpn-status.service \
+            devinfra-vpn-updater.timer 2>/dev/null || true
+    fi
+    if [[ -d /run/openrc ]] && command -v rc-service >/dev/null 2>&1; then
+        for _leg_svc in devinfra-vpn devinfra-vpn-watchdog devinfra-vpn-status devinfra-sing-box devinfra-vpn-killswitch; do
+            rc-service "$_leg_svc" stop 2>/dev/null || true
+        done
+    fi
+    if command -v rc-update >/dev/null 2>&1; then
+        for _leg_svc in devinfra-vpn devinfra-vpn-watchdog devinfra-vpn-status devinfra-sing-box; do
+            rc-update del "$_leg_svc" default 2>/dev/null || true
+        done
+        rc-update del devinfra-vpn-killswitch boot 2>/dev/null || true
+    fi
+    if command -v sv >/dev/null 2>&1; then
+        for _leg_svc in devinfra-sing-box devinfra-vpn-watchdog devinfra-vpn-status; do
+            sv down "${RUNIT_SV_DIR}/${_leg_svc}" 2>/dev/null || sv down "$_leg_svc" 2>/dev/null || true
+        done
+    fi
+    if command -v supervisorctl >/dev/null 2>&1; then
+        supervisorctl stop devinfra-vpn: 2>/dev/null || true
+    fi
+fi
+
+_leg_had_nullglob=0
+if shopt -q nullglob; then
+    _leg_had_nullglob=1
+fi
+shopt -s nullglob
+_leg_retire_files=(
+    "${NM_HOOK_DIR}/90-devinfra-vpn"
+    "${SLEEP_HOOK_DIR}/devinfra-vpn-sleep"
+    "${ELOGIND_HOOK_DIR}/devinfra-vpn-sleep"
+    "${POLKIT_DIR}/io.devinfra.vpn.policy"
+    "${SYSTEMD_DIR}/devinfra-vpn.target"
+    "${SYSTEMD_DIR}/devinfra-sing-box.service"
+    "${SYSTEMD_DIR}/devinfra-vpn-killswitch.service"
+    "${SYSTEMD_DIR}/devinfra-vpn-killswitch-failclosed.service"
+    "${SYSTEMD_DIR}/devinfra-vpn-updater.service"
+    "${SYSTEMD_DIR}/devinfra-vpn-updater.timer"
+    "${SYSTEMD_DIR}/devinfra-vpn-watchdog.service"
+    "${SYSTEMD_DIR}/devinfra-vpn-status.service"
+    "${OPENRC_DIR}"/devinfra-vpn*
+    "${OPENRC_DIR}/devinfra-sing-box"
+    "${RUNIT_BOOT_DIR}/devinfra-vpn-killswitch.sh"
+    "${SUPERVISOR_DIR}/devinfra-vpn.conf"
+)
+_leg_retire_dirs=(
+    "${RUNIT_SV_DIR}"/devinfra-*
+    "${RUNIT_DIR}"/devinfra-*
+)
+if [[ "$_leg_had_nullglob" -eq 0 ]]; then
+    shopt -u nullglob
+fi
+_leg_systemd_retired=0
+if [[ "${#_leg_retire_files[@]}" -gt 0 ]]; then
+    for _leg_path in "${_leg_retire_files[@]}"; do
+        if [[ -e "$_leg_path" || -L "$_leg_path" ]]; then
+            rm -f -- "$_leg_path"
+            [[ "$_leg_path" == "${SYSTEMD_DIR}/"* ]] && _leg_systemd_retired=1
+            echo "[install] Retired legacy file: ${_leg_path}"
+        fi
+    done
+fi
+if [[ "${#_leg_retire_dirs[@]}" -gt 0 ]]; then
+    for _leg_dir in "${_leg_retire_dirs[@]}"; do
+        if [[ -L "$_leg_dir" ]]; then
+            rm -f -- "$_leg_dir"
+            echo "[install] Retired legacy runit symlink: ${_leg_dir}"
+        elif [[ -e "$_leg_dir" ]]; then
+            rm -rf -- "$_leg_dir"
+            echo "[install] Retired legacy runit entry: ${_leg_dir}"
+        fi
+    done
+fi
+if [[ "$_leg_systemd_retired" -eq 1 && "$ALLOW_STAGE_NONROOT" -ne 1 && -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload 2>/dev/null || true
+fi
+
+# Retire legacy nftables table and DEVINFRA_* chains (never flush ruleset or -F OUTPUT!)
+if [[ "$ALLOW_STAGE_NONROOT" -ne 1 || "${VPN_INSTALL_TEST_LEGACY_FW_CLEANUP:-0}" == "1" ]]; then
+    _leg_nft="${VPN_NFT_BIN:-nft}"
+    if command -v "$_leg_nft" >/dev/null 2>&1; then
+        "$_leg_nft" delete table inet devinfra_vpn 2>/dev/null || true
+    fi
+
+    _leg_delete_chains() {
+        local bin="$1" table="$2"
+        shift 2
+        command -v "$bin" >/dev/null 2>&1 || return 0
+        local ch
+        for ch in "$@"; do
+            if "$bin" -w 5 -t "$table" -S "$ch" >/dev/null 2>&1; then
+                "$bin" -w 5 -t "$table" -F "$ch" 2>/dev/null || true
+                "$bin" -w 5 -t "$table" -X "$ch" 2>/dev/null || true
+            fi
+        done
+    }
+
+    _leg_ipt4=""
+    for _cand in "${VPN_IPTABLES_BIN:-}" iptables-nft iptables-legacy iptables; do
+        [[ -n "$_cand" ]] && command -v "$_cand" >/dev/null 2>&1 && { _leg_ipt4="$_cand"; break; }
+    done
+    _leg_ipt6=""
+    if [[ -n "${VPN_IP6TABLES_BIN:-}" ]]; then
+        _leg_ipt6="$VPN_IP6TABLES_BIN"
+    else
+        case "$_leg_ipt4" in
+            *iptables-nft)    _leg_ipt6="${_leg_ipt4/iptables-nft/ip6tables-nft}" ;;
+            *iptables-legacy) _leg_ipt6="${_leg_ipt4/iptables-legacy/ip6tables-legacy}" ;;
+            *)                _leg_ipt6="ip6tables" ;;
+        esac
+    fi
+    if [[ -n "$_leg_ipt4" ]]; then
+        for _leg_pair in "OUTPUT:DEVINFRA_OUT" "FORWARD:DEVINFRA_FWD"; do
+            _lp="${_leg_pair%%:*}"
+            _lc="${_leg_pair#*:}"
+            while "$_leg_ipt4" -w 5 -t filter -D "$_lp" -j "$_lc" 2>/dev/null; do :; done
+        done
+        for _leg_pair in "OUTPUT:DEVINFRA_DNS_NAT" "POSTROUTING:DEVINFRA_MASQ"; do
+            _lp="${_leg_pair%%:*}"
+            _lc="${_leg_pair#*:}"
+            while "$_leg_ipt4" -w 5 -t nat -D "$_lp" -j "$_lc" 2>/dev/null; do :; done
+        done
+        while "$_leg_ipt4" -w 5 -t mangle -D FORWARD -j DEVINFRA_MSS 2>/dev/null; do :; done
+        _leg_delete_chains "$_leg_ipt4" filter DEVINFRA_OUT DEVINFRA_BS DEVINFRA_CP DEVINFRA_FWD DEVINFRA_PROBE
+        _leg_delete_chains "$_leg_ipt4" nat DEVINFRA_DNS_NAT DEVINFRA_MASQ
+        _leg_delete_chains "$_leg_ipt4" mangle DEVINFRA_MSS
+    fi
+    if [[ -n "$_leg_ipt6" ]] && command -v "$_leg_ipt6" >/dev/null 2>&1; then
+        for _leg_pair in "OUTPUT:DEVINFRA_OUT6" "FORWARD:DEVINFRA_FWD6"; do
+            _lp="${_leg_pair%%:*}"
+            _lc="${_leg_pair#*:}"
+            while "$_leg_ipt6" -w 5 -t filter -D "$_lp" -j "$_lc" 2>/dev/null; do :; done
+        done
+        while "$_leg_ipt6" -w 5 -t mangle -D FORWARD -j DEVINFRA_MSS6 2>/dev/null; do :; done
+        _leg_delete_chains "$_leg_ipt6" filter DEVINFRA_OUT6 DEVINFRA_FWD6
+        _leg_delete_chains "$_leg_ipt6" mangle DEVINFRA_MSS6
+    fi
+fi
+# === END LEGACY DEVINFRA MIGRATION ===
 
 UPGRADE_COMMITTED=1
 

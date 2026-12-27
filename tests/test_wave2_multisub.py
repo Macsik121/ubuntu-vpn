@@ -274,7 +274,7 @@ class TestWave2MultiSubscription(unittest.TestCase):
 
             def fake_fetch_run1(url, *, use_fwmark=False, user_agent_override=None, send_hwid=None, **kwargs):
                 nonlocal parallel_overlap_confirmed
-                # F-P0-03: cold-start fetches inside DEVINFRA_BS bootstrap window MUST keep use_fwmark=False
+                # F-P0-03: cold-start fetches inside HOSTVPN_BS bootstrap window MUST keep use_fwmark=False
                 self.assertFalse(use_fwmark)
                 if "happ.example.com" in url:
                     try:
@@ -471,8 +471,8 @@ class TestWave2MultiSubscription(unittest.TestCase):
             str(ROOT / ".tools" / "sing-box")
             if (ROOT / ".tools" / "sing-box").is_file()
             else (
-                "/usr/local/lib/devinfra-vpn/sing-box"
-                if os.path.isfile("/usr/local/lib/devinfra-vpn/sing-box")
+                "/usr/local/lib/host-vpn/sing-box"
+                if os.path.isfile("/usr/local/lib/host-vpn/sing-box")
                 else (shutil.which("sing-box") or "")
             )
         )

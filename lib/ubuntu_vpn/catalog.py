@@ -363,7 +363,7 @@ def extract_node_metadata(
 ) -> Dict[str, Any]:
     """
     Build strictly NON-SECRET metadata about the active VPN node for `vpn-ctl status`
-    and the unprivileged read-only status dashboard (/run/devinfra-vpn/active_node.json).
+    and the unprivileged read-only status dashboard (/run/host-vpn/active_node.json).
     NEVER includes uuid, password, public_key, short_id, or obfs secrets.
     """
     ob = outbound if isinstance(outbound, dict) else {}
@@ -428,7 +428,7 @@ def persist_selected_node(
     state_dir: Optional[str] = None,
     run_vpn_dir: Optional[str] = None,
 ) -> None:
-    """Persist selected node to BOTH /var/lib/devinfra-vpn/selected_node (reboot-safe) and /run/devinfra-vpn/selected_node."""
+    """Persist selected node to BOTH /var/lib/host-vpn/selected_node (reboot-safe) and /run/host-vpn/selected_node."""
     cleaned = (tag or "").strip()
     if not cleaned or cleaned == "direct":
         return
@@ -496,7 +496,7 @@ def sync_active_node_metadata_from_disk(
     state_dir: Optional[str] = None,
     run_vpn_dir: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Reconstruct non-secret /run/devinfra-vpn/active_node.json from disk (e.g. after reboot)."""
+    """Reconstruct non-secret /run/host-vpn/active_node.json from disk (e.g. after reboot)."""
     base_state = state_dir or STATE_DIR
     base_run = run_vpn_dir or RUN_VPN_DIR
     cfg_path = active_path or os.path.join(base_state, "config.active.json")
@@ -546,7 +546,7 @@ def sync_active_node_metadata_from_disk(
         or default_tag
     )
     if selected_saved and selected_saved != "direct":
-        # Restore /run/devinfra-vpn/selected_node after reboot if only persistent file existed
+        # Restore /run/host-vpn/selected_node after reboot if only persistent file existed
         if not read_text_file(os.path.join(base_run, "selected_node")):
             try:
                 os.makedirs(base_run, exist_ok=True)
@@ -589,8 +589,8 @@ def get_preferred_selected_node(
 ) -> str:
     """
     Read the user's preferred node so periodic refreshes & reboots NEVER reset manual selection (ST-2).
-    Priority: 1) /run/devinfra-vpn/selected_node (written by vpn-ctl select)
-              2) /var/lib/devinfra-vpn/selected_node (persisted across reboot)
+    Priority: 1) /run/host-vpn/selected_node (written by vpn-ctl select)
+              2) /var/lib/host-vpn/selected_node (persisted across reboot)
               3) existing proxy-select.default in config.active.json
     """
     base_run = run_vpn_dir or RUN_VPN_DIR

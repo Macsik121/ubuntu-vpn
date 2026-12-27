@@ -2,8 +2,8 @@
 ubuntu-vpn Multi-Subscription Sources Registry & Per-Source State Persistence.
 
 Supports simultaneous subscriptions (e.g. Happ/Remnawave + NekoBox) via:
-  1. `/etc/devinfra-vpn/subscriptions.conf` (`0600`, `name|url|profile|options`)
-  2. `VPN_SUBSCRIPTION_URLS` in `/etc/devinfra-vpn/vpn.env`
+  1. `/etc/host-vpn/subscriptions.conf` (`0600`, `name|url|profile|options`)
+  2. `VPN_SUBSCRIPTION_URLS` in `/etc/host-vpn/vpn.env`
   3. `VPN_SUBSCRIPTION_URL` (100% zero-config backwards compatibility with v2.1.4)
 """
 
@@ -190,7 +190,7 @@ def load_configured_sources(
     used_names: set[str] = set()
     has_multi_registry = False
 
-    # 1. /etc/devinfra-vpn/subscriptions.conf
+    # 1. /etc/host-vpn/subscriptions.conf
     conf_path = os.path.join(base_etc, SOURCES_CONF_FILENAME)
     if os.path.lexists(conf_path):
         has_multi_registry = True
@@ -781,7 +781,7 @@ def fetch_all_configured_sources(
             src = batch[0]
             cached_ua = str((sources_state.get(source_state_key(src)) or {}).get("ua") or "")
             try:
-                # F-P0-03: NEVER bypass DEVINFRA_BS with use_fwmark=True during bootstrap window
+                # F-P0-03: NEVER bypass HOSTVPN_BS with use_fwmark=True during bootstrap window
                 res_map[src.name] = fetch_and_parse_source(
                     src,
                     use_fwmark=False,
@@ -830,7 +830,7 @@ def fetch_all_configured_sources(
         try:
             rc = bootstrap_fn(action, *hosts)
             if rc is False:
-                log(f"ERROR: {action} failed for {', '.join(hosts) if hosts else 'DEVINFRA_BS'}")
+                log(f"ERROR: {action} failed for {', '.join(hosts) if hosts else 'HOSTVPN_BS'}")
                 return False
             return True
         except Exception as exc:
@@ -867,7 +867,7 @@ def fetch_all_configured_sources(
                 first_err = next(iter(errors_by_name.values()))
                 log(
                     f"Tunnel fetch failed ({first_err}); retrying once via scoped "
-                    f"bootstrap-allow (DEVINFRA_BS) for {', '.join(retry_hosts)}"
+                    f"bootstrap-allow (HOSTVPN_BS) for {', '.join(retry_hosts)}"
                 )
                 if _call_bootstrap("bootstrap-allow", *retry_hosts):
                     bootstrap_opened = True

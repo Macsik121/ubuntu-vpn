@@ -17,7 +17,7 @@ if [[ -r "${SCRIPT_DIR}/adapters.sh" ]]; then
 elif [[ -r "${SCRIPT_DIR}/../lib/adapters.sh" ]]; then
     _DEFAULT_LIB_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)/lib"
 else
-    _DEFAULT_LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+    _DEFAULT_LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}"
 fi
 
 HOST_VPN_LIB_DIR="${HOST_VPN_LIB_DIR:-$_DEFAULT_LIB_DIR}"
@@ -37,14 +37,14 @@ elif [[ -d "${_DEFAULT_LIB_DIR}/ubuntu_vpn" ]]; then
 elif [[ -d "${SCRIPT_DIR}/../lib/ubuntu_vpn" ]]; then
     UVPN_PKG_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)/lib"
 else
-    UVPN_PKG_DIR="/usr/local/lib/devinfra-vpn"
+    UVPN_PKG_DIR="/usr/local/lib/host-vpn"
 fi
 
 # shellcheck source=/dev/null
 source "$ADAPTERS_FILE"
 
 sanitize_proxy_env
-load_host_vpn_env "${HOST_VPN_ENV_FILE:-/etc/devinfra-vpn/vpn.env}" || true
+load_host_vpn_env "${HOST_VPN_ENV_FILE:-/etc/host-vpn/vpn.env}" || true
 
 DRY_RUN=0
 JSON_OUT=0
@@ -76,8 +76,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
-STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/devinfra-vpn}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
+STATE_DIR="${HOST_VPN_STATE_DIR:-/var/lib/host-vpn}"
 MIXED_PORT="${VPN_MIXED_PORT:-2080}"
 IPV6_MODE_RAW="${VPN_IPV6_MODE:-block}"
 IPV6_MODE="${IPV6_MODE_RAW,,}"

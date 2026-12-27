@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# NetworkManager dispatcher hook (/etc/NetworkManager/dispatcher.d/90-devinfra-vpn)
-# Re-arms host-safe DEVINFRA_* chains, fwmark 0xff, rp_filter=2 (including virbr* / Docker / Podman bridges),
+# NetworkManager dispatcher hook (/etc/NetworkManager/dispatcher.d/90-host-vpn)
+# Re-arms host-safe HOSTVPN_* chains, fwmark 0xff, rp_filter=2 (including virbr* / Docker / Podman bridges),
 # and TUN DNS on Wi-Fi/Ethernet roaming or DHCP renewal without altering selected_node.
 set -euo pipefail
 
-export HOST_VPN_SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-devinfra-sing-box.service}"
+export HOST_VPN_SINGBOX_UNIT="${HOST_VPN_SINGBOX_UNIT:-host-vpn-sing-box.service}"
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
-LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/devinfra-vpn}"
+LIB_DIR="${HOST_VPN_LIB_DIR:-/usr/local/lib/host-vpn}"
 if [[ ! -r "${LIB_DIR}/adapters.sh" && -r "${SCRIPT_DIR}/../lib/adapters.sh" ]]; then
     LIB_DIR="$(cd "${SCRIPT_DIR}/../lib" && pwd)"
 fi
 
 log_err() {
     local msg="$*"
-    printf '[90-devinfra-vpn] %s\n' "$msg" >&2
+    printf '[90-host-vpn] %s\n' "$msg" >&2
     if command -v logger >/dev/null 2>&1; then
-        logger -t devinfra-vpn -p daemon.err "[nm-hook] ${msg}" || true
+        logger -t host-vpn -p daemon.err "[nm-hook] ${msg}" || true
     fi
 }
 
@@ -25,14 +25,14 @@ if [[ -r "${LIB_DIR}/adapters.sh" ]]; then
     # shellcheck source=/dev/null
     source "${LIB_DIR}/adapters.sh"
     sanitize_proxy_env
-    load_host_vpn_env "${HOST_VPN_ENV_FILE:-${HOST_VPN_ETC_DIR:-/etc/devinfra-vpn}/vpn.env}" \
+    load_host_vpn_env "${HOST_VPN_ENV_FILE:-${HOST_VPN_ETC_DIR:-/etc/host-vpn}/vpn.env}" \
         || log_err "Warning: failed to load vpn.env safely; continuing with existing env."
 fi
 
 IFACE="${1:-}"
 ACTION="${2:-}"
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
-RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/devinfra-vpn}"
+RUN_VPN_DIR="${HOST_VPN_RUN_DIR:-/run/host-vpn}"
 VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 CLASH_PORT="${VPN_CLASH_PORT:-9090}"
 CLASH_API_URL="${CLASH_API_URL:-http://127.0.0.1:${CLASH_PORT}}"

@@ -233,11 +233,49 @@ class TestWave1LockingAndBatchBootstrap(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             logged_rules = ipt_log.read_text(encoding="utf-8")
-            # DEVINFRA_BS flushed only once (plus probe chain) and rules added for BOTH hosts!
-            self.assertEqual(logged_rules.count("-t filter -F DEVINFRA_BS"), 1)
-            self.assertIn("-A DEVINFRA_BS", logged_rules)
+            # HOSTVPN_BS flushed only once (plus probe chain) and rules added for BOTH hosts!
+            self.assertEqual(logged_rules.count("-t filter -F HOSTVPN_BS"), 1)
+            self.assertIn("-A HOSTVPN_BS", logged_rules)
             self.assertIn("sub1.example.com", res.stdout)
             self.assertIn("sub2.example.net", res.stdout)
+
+    def test_resolve_lock_dir_fallback_on_eacces_and_rejects_symlink(self):
+        from unittest import mock
+        from ubuntu_vpn.locking import UnsafeLockDirError, _resolve_lock_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target_dir = base / "real_target"
+            target_dir.mkdir()
+            sym_dir = base / "symlink_run_dir"
+            sym_dir.symlink_to(target_dir)
+
+            # Symlinked run_dir MUST still fail closed with UnsafeLockDirError (subclass of PermissionError)
+            with self.assertRaises(UnsafeLockDirError):
+                _resolve_lock_dir(str(sym_dir))
+            with self.assertRaises(PermissionError):
+                _resolve_lock_dir(str(sym_dir))
+
+            # Unprivileged PermissionError(EACCES) from os.makedirs MUST fall back to user-owned lock dir
+            fake_tmp = base / "fallback_tmp"
+            fake_tmp.mkdir()
+            missing_root_dir = "/nonexistent_root_owned/host-vpn"
+            real_makedirs = os.makedirs
+
+            def fake_makedirs(path, mode=0o777, exist_ok=False):
+                if path == missing_root_dir:
+                    raise PermissionError(13, "Permission denied", path)
+                return real_makedirs(path, mode=mode, exist_ok=exist_ok)
+
+            with (
+                mock.patch("ubuntu_vpn.locking.os.makedirs", side_effect=fake_makedirs),
+                mock.patch("ubuntu_vpn.locking.tempfile.gettempdir", return_value=str(fake_tmp)),
+            ):
+                resolved = _resolve_lock_dir(missing_root_dir)
+                expected = str(fake_tmp / f"host-vpn-locks-{os.geteuid()}")
+                self.assertEqual(resolved, expected)
+                self.assertTrue(Path(resolved).is_dir())
+                self.assertEqual(os.stat(resolved).st_mode & 0o777, 0o700)
 
 
 if __name__ == "__main__":
