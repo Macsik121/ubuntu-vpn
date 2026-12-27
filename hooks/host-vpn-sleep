@@ -58,19 +58,224 @@ _first_unconditional_jump() {
         | grep -qx -- "-A ${chain} -j ${target}"
 }
 
+_nft_extract_chain() {
+    local dump="$1"
+    local chain="$2"
+    printf '%s\n' "$dump" | awk -v target="$chain" '
+        function delta_braces(s,   tmp, o, c) {
+            tmp = s; o = gsub(/\{/, "{", tmp)
+            tmp = s; c = gsub(/\}/, "}", tmp)
+            return o - c
+        }
+        function emit_inline(s,   n, i, bdepth, ch, buf) {
+            bdepth = 0
+            buf = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                ch = substr(s, i, 1)
+                if (ch == "{") bdepth++
+                else if (ch == "}" && bdepth > 0) bdepth--
+                if (ch == ";" && bdepth == 0) {
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", buf)
+                    if (buf != "") print buf
+                    buf = ""
+                } else {
+                    buf = buf ch
+                }
+            }
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", buf)
+            if (buf != "") print buf
+        }
+        !in_chain && $0 ~ ("^[[:space:]]*chain[[:space:]]+" target "[[:space:]]*\\{") {
+            pos = index($0, "{")
+            rest = substr($0, pos + 1)
+            d = delta_braces($0)
+            if (d <= 0) {
+                sub(/\}[[:space:]]*$/, "", rest)
+                emit_inline(rest)
+                next
+            }
+            in_chain = 1
+            depth = d
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
+            if (rest != "") emit_inline(rest)
+            next
+        }
+        in_chain {
+            d = delta_braces($0)
+            if (depth + d <= 0) {
+                line = $0
+                sub(/\}[[:space:]]*$/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if (line != "") emit_inline(line)
+                in_chain = 0
+                next
+            }
+            depth += d
+            print
+        }
+    '
+}
+
+_nft_flatten_rules() {
+    local rules="$1"
+    printf '%s\n' "$rules" | awk '
+        function delta_braces(s,   tmp, o, c) {
+            tmp = s; o = gsub(/\{/, "{", tmp)
+            tmp = s; c = gsub(/\}/, "}", tmp)
+            return o - c
+        }
+        function emit_stmt(s,   n, i, ch, bdepth, out) {
+            bdepth = 0; out = ""; n = length(s)
+            for (i = 1; i <= n; i++) {
+                ch = substr(s, i, 1)
+                if (ch == "{") bdepth++
+                else if (ch == "}" && bdepth > 0) bdepth--
+                if (ch == ";" && bdepth == 0) {
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", out)
+                    if (out != "") print out
+                    out = ""
+                } else {
+                    out = out ch
+                }
+            }
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", out)
+            if (out != "") print out
+        }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "" || line ~ /^#/) next
+            if (buf == "") {
+                buf = line
+            } else {
+                buf = buf " " line
+            }
+            depth += delta_braces(line)
+            if (depth <= 0) {
+                emit_stmt(buf)
+                buf = ""
+                depth = 0
+            }
+        }
+        END {
+            if (buf != "") emit_stmt(buf)
+        }
+    '
+}
+
+_nft_verify_imds_before_allows() {
+    local rules
+    rules="$(_nft_flatten_rules "$1")"
+    local first_allow_line=0
+    local lineno=0
+    local line cidr
+    local -a v4_imds=("169.254.169.254" "169.254.170.2" "169.254.169.250" "169.254.169.253" "100.100.100.200")
+    local -a v6_imds=("fd00:ec2::254")
+    declare -A imds_line=()
+
+    while IFS= read -r line; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$line" || "$line" == \#* || "$line" == type\ * || "$line" == policy\ * ]] && continue
+        lineno=$((lineno + 1))
+
+        if [[ "$first_allow_line" -eq 0 ]]; then
+            if [[ "$line" =~ (^|[[:space:]])(accept|jump)([[:space:]]|$) ]]; then
+                first_allow_line="$lineno"
+            fi
+        fi
+
+        if [[ "$line" =~ (reject|drop) ]]; then
+            if [[ "$line" =~ (^|[[:space:]])ip[[:space:]]+daddr[[:space:]] ]]; then
+                for cidr in "${v4_imds[@]}"; do
+                    if [[ "$line" =~ (^|[^0-9.])${cidr//./\\.}(/32)?([^0-9.]|$) ]]; then
+                        [[ -z "${imds_line[$cidr]+x}" ]] && imds_line["$cidr"]="$lineno"
+                    fi
+                done
+            fi
+            if [[ "$line" =~ (^|[[:space:]])ip6[[:space:]]+daddr[[:space:]] ]]; then
+                for cidr in "${v6_imds[@]}"; do
+                    if [[ "$line" =~ (^|[^0-9a-fA-F:])${cidr}(/128)?([^0-9a-fA-F:]|$) ]]; then
+                        [[ -z "${imds_line[$cidr]+x}" ]] && imds_line["$cidr"]="$lineno"
+                    fi
+                done
+            fi
+        fi
+    done <<< "$rules"
+
+    for cidr in "${v4_imds[@]}" "${v6_imds[@]}"; do
+        local pos="${imds_line[$cidr]:-0}"
+        [[ "$pos" -gt 0 ]] || return 1
+        if [[ "$first_allow_line" -gt 0 && "$pos" -ge "$first_allow_line" ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+_nft_last_rule_is_catchall_block() {
+    local rules
+    rules="$(_nft_flatten_rules "$1")"
+    local last=""
+    last="$(printf '%s\n' "$rules" | awk '
+        /^[[:space:]]*(#|$)/ { next }
+        /^[[:space:]]*(type|policy)[[:space:]]+/ { next }
+        { r = $0 }
+        END { print r }
+    ')"
+    [[ "$last" =~ ^[[:space:]]*(counter([[:space:]]+packets[[:space:]]+[0-9]+[[:space:]]+bytes[[:space:]]+[0-9]+)?[[:space:]]+)?(reject|drop)([[:space:]]|$) ]]
+}
+
 verify_live_killswitch() {
     local st
     st="$(read_state)"
     [[ "$st" != "KILLSWITCH_ERROR" ]] || return 1
 
-    local ipt4="" ipt6="" cand
-    if [[ -n "${VPN_IPTABLES_BIN:-}" ]]; then
-        ipt4="$VPN_IPTABLES_BIN"
-    else
-        for cand in iptables-nft iptables-legacy iptables; do
-            command -v "$cand" >/dev/null 2>&1 && { ipt4="$cand"; break; }
-        done
+    local fw_b="auto"
+    if declare -F detect_fw_backend >/dev/null 2>&1; then
+        fw_b="$(detect_fw_backend 2>/dev/null)" || fw_b="auto"
     fi
+
+    local use_nft=0
+    local nft_bin="${VPN_NFT_BIN:-nft}"
+    case "$fw_b" in
+        nftables|nftables-only|nft|*/nft)
+            use_nft=1
+            [[ "$fw_b" == */nft && -z "${VPN_NFT_BIN:-}" ]] && nft_bin="$fw_b"
+            ;;
+    esac
+
+    local ipt4="" ipt6="" cand
+    if [[ "$use_nft" -eq 0 ]]; then
+        if [[ -n "${VPN_IPTABLES_BIN:-}" ]]; then
+            ipt4="$VPN_IPTABLES_BIN"
+        else
+            for cand in iptables-nft iptables-legacy iptables; do
+                command -v "$cand" >/dev/null 2>&1 && { ipt4="$cand"; break; }
+            done
+        fi
+        if { [[ -z "$ipt4" ]] || ! command -v "$ipt4" >/dev/null 2>&1; } \
+            && [[ -z "${VPN_IPTABLES_BIN:-}" ]] \
+            && command -v "$nft_bin" >/dev/null 2>&1; then
+            use_nft=1
+        fi
+    fi
+
+    if [[ "$use_nft" -eq 1 ]]; then
+        command -v "$nft_bin" >/dev/null 2>&1 || return 1
+        local tbl out_body fwd_body
+        tbl="$("$nft_bin" list table inet host_vpn 2>/dev/null)" || return 1
+        out_body="$(_nft_extract_chain "$tbl" "output")"
+        [[ -n "$out_body" ]] || return 1
+        fwd_body="$(_nft_extract_chain "$tbl" "forward")"
+        [[ -n "$fwd_body" ]] || return 1
+        _nft_verify_imds_before_allows "$out_body" || return 1
+        _nft_last_rule_is_catchall_block "$out_body" || return 1
+        _nft_last_rule_is_catchall_block "$fwd_body" || return 1
+        return 0
+    fi
+
     [[ -n "$ipt4" ]] && command -v "$ipt4" >/dev/null 2>&1 || return 1
 
     if [[ -n "${VPN_IP6TABLES_BIN:-}" ]]; then

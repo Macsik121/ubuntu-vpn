@@ -72,7 +72,7 @@ fi
 # ------------------------------------------------------------------------------
 echo "[2/6] Checking executable (+x) bits..."
 EXEC_BAD=()
-for f in install.sh uninstall.sh scripts/*.sh lib/*.sh lib/vpn-sub-updater.py lib/vpn-status-server.py hooks/*; do
+for f in install.sh uninstall.sh scripts/*.sh lib/*.sh lib/vpn-sub-updater.py lib/vpn-status-server.py hooks/* init/openrc/* init/runit/*/run init/runit/host-vpn-killswitch.sh; do
     [[ -f "$f" ]] || continue
     if [[ ! -x "$f" ]]; then
         EXEC_BAD+=("$f")
@@ -96,6 +96,24 @@ if bash -n "${BASH_FILES[@]}"; then
     pass "bash -n passed (${#BASH_FILES[@]} shell scripts)"
 else
     fail "bash -n failed"
+fi
+
+RUNIT_SH_FILES=(
+    init/runit/host-vpn-sing-box/run
+    init/runit/host-vpn-watchdog/run
+    init/runit/host-vpn-status/run
+    init/runit/host-vpn-killswitch.sh
+)
+RUNIT_SH_OK=1
+for rf in "${RUNIT_SH_FILES[@]}"; do
+    if ! sh -n "$rf"; then
+        RUNIT_SH_OK=0
+    fi
+done
+if [[ "$RUNIT_SH_OK" -eq 1 ]]; then
+    pass "sh -n passed (4 POSIX runit scripts)"
+else
+    fail "sh -n failed on runit scripts"
 fi
 
 if command -v shellcheck >/dev/null 2>&1; then
@@ -320,7 +338,11 @@ if [[ -n "$SING_BOX_BIN" ]]; then
         fail "Real sing-box check -c config/config.json.example failed"
     fi
 else
-    warn "Local sing-box binary not found (.tools/sing-box) — skipping live sing-box check"
+    if [[ "${REQUIRE_SINGBOX_CHECK:-0}" == "1" ]]; then
+        fail "REQUIRE_SINGBOX_CHECK=1 set, but sing-box binary not found"
+    else
+        warn "Local sing-box binary not found (.tools/sing-box) — skipping live sing-box check"
+    fi
 fi
 
 echo "=================================================================="
