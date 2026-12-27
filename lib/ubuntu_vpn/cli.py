@@ -29,6 +29,8 @@ from ubuntu_vpn.config import (
 from ubuntu_vpn.redaction import (
     build_diag_appendix_b,
     insert_diag_appendix_b,
+    redact_env_content,
+    redact_json_content,
     redact_text,
     save_diag_report_secure,
 )

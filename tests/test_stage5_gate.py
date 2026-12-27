@@ -394,6 +394,35 @@ class TestStage5GateAndParity(unittest.TestCase):
         self.assertEqual(bare_excepts, [], "Bare except: (E722) found:\n" + "\n".join(bare_excepts))
         self.assertEqual(unused_imports, [], "Unused top-level imports (F401) found:\n" + "\n".join(unused_imports))
 
+    def test_cli_redact_env_and_redact_json_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            env_f = base / "vpn.env"
+            env_f.write_text(
+                "VPN_SUBSCRIPTION_URL=https://sub.example.com/secret_token_12345\nVPN_FAIL_MODE=strict\n",
+                encoding="utf-8",
+            )
+            json_f = base / "cfg.json"
+            json_f.write_text('{"uuid": "11111111-2222-3333-4444-555555555555", "tag": "node-1"}\n', encoding="utf-8")
+
+            r_env = subprocess.run(
+                [sys.executable, "-E", "-s", str(ROOT / "lib" / "vpn-sub-updater.py"), f"--redact-env={env_f}"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_env.returncode, 0, r_env.stderr)
+            self.assertNotIn("secret_token_12345", r_env.stdout)
+            self.assertIn("VPN_FAIL_MODE=strict", r_env.stdout)
+
+            r_json = subprocess.run(
+                [sys.executable, "-E", "-s", str(ROOT / "lib" / "vpn-sub-updater.py"), f"--redact-json={json_f}"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_json.returncode, 0, r_json.stderr)
+            self.assertNotIn("11111111-2222-3333-4444-555555555555", r_json.stdout)
+            self.assertIn('"node-1"', r_json.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
