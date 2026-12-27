@@ -549,22 +549,26 @@ class TestServerReliabilityV301(unittest.TestCase):
         from ubuntu_vpn import catalog, ctl
 
         # 1. Two-attempt probe-egress recovers when cold-DNS wave 1 fails and wave 2 returns 204
-        #    (ignore_cleanup_errors: straggler fake-curl probes may still touch files during rmtree)
+        #    (uses kernel-released fcntl.flock so killed/straggler probes can never deadlock a lock dir)
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             counter_file = Path(tmp) / "calls"
-            lock_dir = Path(tmp) / "lk"
+            lock_file = Path(tmp) / "calls.lock"
             fake_curl = Path(tmp) / "curl"
             fake_curl.write_text(
-                "#!/usr/bin/env bash\n"
-                # Bounded spin-lock: straggler probes must not loop forever once tmp is cleaned up
-                f'for _ in $(seq 300); do mkdir "{lock_dir}" 2>/dev/null && break; '
-                f'[[ -d "{tmp}" ]] || {{ printf "000"; exit 28; }}; sleep 0.01; done\n'
-                f'n=0; [[ -f "{counter_file}" ]] && n=$(cat "{counter_file}")\n'
-                "n=$((n + 1))\n"
-                f'printf "%s" "$n" > "{counter_file}"\n'
-                f'rmdir "{lock_dir}"\n'
-                'if (( n <= 2 )); then printf "000"; exit 28; fi\n'
-                'printf "204"\n',
+                f"#!{sys.executable}\n"
+                "import fcntl, sys\n"
+                "from pathlib import Path\n"
+                f"cnt_p = Path({str(counter_file)!r})\n"
+                f"lk_p = Path({str(lock_file)!r})\n"
+                "with open(lk_p, 'a+') as lf:\n"
+                "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
+                "    n = int(cnt_p.read_text().strip()) if cnt_p.is_file() and cnt_p.read_text().strip() else 0\n"
+                "    n += 1\n"
+                "    cnt_p.write_text(str(n))\n"
+                "if n <= 2:\n"
+                "    sys.stdout.write('000')\n"
+                "    sys.exit(28)\n"
+                "sys.stdout.write('204')\n",
                 encoding="utf-8",
             )
             os.chmod(fake_curl, 0o755)
